@@ -1,0 +1,412 @@
+import Database from '@tauri-apps/plugin-sql';
+
+export interface SqlExecutor {
+  execute(query: string, bindValues?: unknown[]): Promise<{ rowsAffected: number; lastInsertId?: number }>;
+  select<T>(query: string, bindValues?: unknown[]): Promise<T>;
+}
+
+const STORAGE_KEY = 'siapbk_browser_db_v1';
+const ALL_TABLES = [
+  'school_settings',
+  'students',
+  'akpd_questions',
+  'akpd_responses',
+  'sociometry_sessions',
+  'other_assessments',
+  'rpl_documents',
+  'counseling_records',
+  'student_inbox',
+  'behavior_logs',
+  'home_visits',
+  'guest_book',
+  'generated_letters',
+] as const;
+
+type RowRecord = Record<string, unknown>;
+interface BrowserStoreState {
+  seq: Record<string, number>;
+  tables: Record<string, RowRecord[]>;
+}
+
+let dbPromise: Promise<SqlExecutor> | null = null;
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+function nowSqlite(): string {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function extractBalancedParens(input: string, openIdx: number): { inner: string; endIdx: number } {
+  let depth = 0;
+  let inQuote = false;
+  for (let i = openIdx; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "'" && input[i - 1] !== '\\') {
+      inQuote = !inQuote;
+      continue;
+    }
+    if (!inQuote) {
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          return { inner: input.slice(openIdx + 1, i), endIdx: i };
+        }
+      }
+    }
+  }
+  throw new Error('Kueri SQL memiliki tanda kurung yang tidak seimbang.');
+}
+
+function splitTopLevelCsv(input: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let inQuote = false;
+  let depth = 0;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "'" && input[i - 1] !== '\\') {
+      inQuote = !inQuote;
+      current += ch;
+      continue;
+    }
+    if (!inQuote) {
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (ch === ',' && depth === 0) {
+        parts.push(current.trim());
+        current = '';
+        continue;
+      }
+    }
+    current += ch;
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+function resolveExpr(expr: string, bindValues: unknown[]): unknown {
+  const trimmed = expr.trim();
+  if (/^\$\d+$/.test(trimmed)) {
+    return bindValues[Number(trimmed.slice(1)) - 1];
+  }
+  if (/^datetime\('now'\)$/i.test(trimmed)) {
+    return nowSqlite();
+  }
+  if (/^null$/i.test(trimmed)) return null;
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+    return Number(trimmed);
+  }
+  return trimmed;
+}
+
+function matchesWhere(row: RowRecord, whereClause: string | undefined, bindValues: unknown[]): boolean {
+  if (!whereClause) return true;
+  const w = whereClause.trim();
+
+  if (/^id\s*=\s*1$/i.test(w)) return Number(row.id) === 1;
+
+  const lowerAndMatch = w.match(
+    /^lower\((\w+)\)\s*=\s*lower\((\$\d+)\)\s+AND\s+lower\((\w+)\)\s*=\s*lower\((\$\d+)\)$/i,
+  );
+  if (lowerAndMatch) {
+    const [, c1, p1, c2, p2] = lowerAndMatch;
+    const v1 = String(resolveExpr(p1, bindValues) ?? '').toLowerCase();
+    const v2 = String(resolveExpr(p2, bindValues) ?? '').toLowerCase();
+    return String(row[c1] ?? '').toLowerCase() === v1 && String(row[c2] ?? '').toLowerCase() === v2;
+  }
+
+  const orEqMatch = w.match(/^(\w+)\s*=\s*'([^']*)'\s+OR\s+(\w+)\s*=\s*(\$\d+)$/i);
+  if (orEqMatch) {
+    const [, c1, lit1, c2, p2] = orEqMatch;
+    const v2 = resolveExpr(p2, bindValues);
+    return row[c1] === lit1 || row[c2] === v2;
+  }
+
+  const simpleEq = w.match(/^(\w+)\s*=\s*(\$\d+|'[^']*'|\d+)$/i);
+  if (simpleEq) {
+    const [, col, rhs] = simpleEq;
+    return row[col] === resolveExpr(rhs, bindValues);
+  }
+
+  return true;
+}
+
+function applyRowDefaults(table: string, row: RowRecord): RowRecord {
+  const ts = nowSqlite();
+  if (table === 'school_settings') {
+    return {
+      department_name: '',
+      school_name: 'SMA Negeri 1 Nusantara',
+      npsn: '',
+      education_level: 'SMA',
+      address: '',
+      phone_email: '',
+      logo_base64: '',
+      principal_name: '',
+      principal_nip: '',
+      coordinator_name: '',
+      counselor_name: '',
+      counselor_nip: '',
+      counselors_json: '[]',
+      pin_hash: '',
+      auto_lock_minutes: 5,
+      letter_counter: 0,
+      updated_at: ts,
+      ...row,
+    };
+  }
+  if (table === 'students') return { created_at: ts, ...row };
+  if (table === 'akpd_responses') return { submitted_at: ts, ...row };
+  if (table === 'sociometry_sessions' || table === 'rpl_documents' || table === 'student_inbox') {
+    return { created_at: ts, ...row };
+  }
+  if (table === 'other_assessments') return { taken_at: ts, ...row };
+  return row;
+}
+
+function parseInsertStatement(q: string) {
+  const headMatch = q.match(/^INSERT\s+(?:(OR\s+IGNORE)\s+)?INTO\s+(\w+)\s*\(/i);
+  if (!headMatch) return null;
+
+  const orIgnore = Boolean(headMatch[1]);
+  const table = headMatch[2];
+  const colsParen = extractBalancedParens(q, headMatch[0].length - 1);
+  const afterCols = q.slice(colsParen.endIdx + 1);
+  const valsKwMatch = afterCols.match(/^\s*VALUES\s*\(/i);
+  if (!valsKwMatch) return null;
+
+  const valsOpenIdx = colsParen.endIdx + 1 + valsKwMatch[0].length - 1;
+  const valsParen = extractBalancedParens(q, valsOpenIdx);
+  const tail = q.slice(valsParen.endIdx + 1).trim();
+
+  let conflictColsRaw: string | undefined;
+  let doUpdateRaw: string | undefined;
+  if (tail) {
+    const conflictMatch = tail.match(/^ON\s+CONFLICT\s*\(([^)]+)\)\s+DO\s+UPDATE\s+SET\s+([\s\S]+)$/i);
+    if (!conflictMatch) return null;
+    conflictColsRaw = conflictMatch[1];
+    doUpdateRaw = conflictMatch[2];
+  }
+
+  return {
+    orIgnore,
+    table,
+    cols: splitTopLevelCsv(colsParen.inner),
+    valTokens: splitTopLevelCsv(valsParen.inner),
+    conflictColsRaw,
+    doUpdateRaw,
+  };
+}
+
+// shortcut: penyimpanan fallback localStorage untuk browser biasa (localhost:1420); kueri JOIN kompleks butuh SQLite Tauri.
+export function createBrowserLocalDb(storageKey = STORAGE_KEY): SqlExecutor {
+  const memoryFallback: BrowserStoreState = { seq: {}, tables: {} };
+
+  const loadState = (): BrowserStoreState => {
+    let state: BrowserStoreState | null = null;
+    try {
+      if (typeof globalThis.localStorage !== 'undefined') {
+        const raw = globalThis.localStorage.getItem(storageKey);
+        if (raw) state = JSON.parse(raw) as BrowserStoreState;
+      }
+    } catch {
+      state = null;
+    }
+    const base = state ?? memoryFallback;
+    for (const t of ALL_TABLES) {
+      if (!Array.isArray(base.tables[t])) base.tables[t] = [];
+      if (typeof base.seq[t] !== 'number') base.seq[t] = 0;
+    }
+    return base;
+  };
+
+  const saveState = (state: BrowserStoreState) => {
+    memoryFallback.seq = state.seq;
+    memoryFallback.tables = state.tables;
+    try {
+      if (typeof globalThis.localStorage !== 'undefined') {
+        globalThis.localStorage.setItem(storageKey, JSON.stringify(state));
+      }
+    } catch {
+      // Abaikan jika kuota localStorage penuh; tetap simpan di memori sesi.
+    }
+  };
+
+  return {
+    async execute(rawQuery: string, bindValues: unknown[] = []) {
+      const q = rawQuery.replace(/\s+/g, ' ').trim().replace(/;$/, '');
+      if (/^PRAGMA\b/i.test(q)) return { rowsAffected: 0, lastInsertId: 0 };
+
+      const state = loadState();
+      const parsedInsert = parseInsertStatement(q);
+      if (parsedInsert) {
+        const { orIgnore, table, cols, valTokens, conflictColsRaw, doUpdateRaw } = parsedInsert;
+        const rows = state.tables[table] ?? [];
+        const newRow: RowRecord = {};
+        cols.forEach((col, i) => {
+          newRow[col] = resolveExpr(valTokens[i] ?? 'NULL', bindValues);
+        });
+
+        if (orIgnore && newRow.id !== undefined && rows.some((r) => r.id === newRow.id)) {
+          return { rowsAffected: 0, lastInsertId: 0 };
+        }
+
+        if (conflictColsRaw && doUpdateRaw) {
+          const conflictCols = splitTopLevelCsv(conflictColsRaw);
+          const existingIdx = rows.findIndex((r) => conflictCols.every((c) => r[c] === newRow[c]));
+          if (existingIdx >= 0) {
+            const target = { ...rows[existingIdx] };
+            for (const assign of splitTopLevelCsv(doUpdateRaw)) {
+              const eqIdx = assign.indexOf('=');
+              if (eqIdx < 0) continue;
+              const k = assign.slice(0, eqIdx).trim();
+              const rhs = assign.slice(eqIdx + 1).trim();
+              if (/^excluded\.(\w+)$/i.test(rhs)) {
+                target[k] = newRow[rhs.replace(/^excluded\./i, '')];
+              } else {
+                target[k] = resolveExpr(rhs, bindValues);
+              }
+            }
+            rows[existingIdx] = target;
+            state.tables[table] = rows;
+            saveState(state);
+            return { rowsAffected: 1, lastInsertId: Number(target.id ?? 0) };
+          }
+        }
+
+        if (table === 'students') {
+          const nisn = String(newRow.nisn ?? '').trim();
+          if (nisn && rows.some((r) => String(r.nisn ?? '').trim() === nisn)) {
+            throw new Error(`UNIQUE constraint failed: students.nisn (${nisn})`);
+          }
+        }
+
+        let assignedId = Number(newRow.id ?? 0);
+        if (newRow.id === undefined && table !== 'akpd_questions') {
+          assignedId = (state.seq[table] ?? 0) + 1;
+          state.seq[table] = assignedId;
+          newRow.id = assignedId;
+        } else if (typeof newRow.id === 'number') {
+          state.seq[table] = Math.max(state.seq[table] ?? 0, newRow.id);
+        }
+
+        rows.push(applyRowDefaults(table, newRow));
+        state.tables[table] = rows;
+        saveState(state);
+        return { rowsAffected: 1, lastInsertId: assignedId };
+      }
+
+      const updateMatch = q.match(/^UPDATE\s+(\w+)\s+SET\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+))?$/i);
+      if (updateMatch) {
+        const [, table, setRaw, whereRaw] = updateMatch;
+        const rows = state.tables[table] ?? [];
+        const assignments = splitTopLevelCsv(setRaw);
+        let changed = 0;
+
+        for (let i = 0; i < rows.length; i++) {
+          if (!matchesWhere(rows[i], whereRaw, bindValues)) continue;
+          const updated = { ...rows[i] };
+          for (const assign of assignments) {
+            const eqIdx = assign.indexOf('=');
+            if (eqIdx < 0) continue;
+            const col = assign.slice(0, eqIdx).trim();
+            const rhs = assign.slice(eqIdx + 1).trim();
+            updated[col] = resolveExpr(rhs, bindValues);
+          }
+          rows[i] = updated;
+          changed += 1;
+        }
+
+        state.tables[table] = rows;
+        saveState(state);
+        return { rowsAffected: changed, lastInsertId: 0 };
+      }
+
+      const deleteMatch = q.match(/^DELETE\s+FROM\s+(\w+)(?:\s+WHERE\s+([\s\S]+))?$/i);
+      if (deleteMatch) {
+        const [, table, whereRaw] = deleteMatch;
+        const rows = state.tables[table] ?? [];
+        if (!whereRaw) {
+          state.tables[table] = [];
+          saveState(state);
+          return { rowsAffected: rows.length, lastInsertId: 0 };
+        }
+        const kept = rows.filter((r) => !matchesWhere(r, whereRaw, bindValues));
+        const removed = rows.length - kept.length;
+        state.tables[table] = kept;
+        saveState(state);
+        return { rowsAffected: removed, lastInsertId: 0 };
+      }
+
+      throw new Error(`Query tidak didukung di mode browser: ${q}`);
+    },
+
+    async select<T>(rawQuery: string, bindValues: unknown[] = []): Promise<T> {
+      const q = rawQuery.replace(/\s+/g, ' ').trim().replace(/;$/, '');
+      const match = q.match(
+        /^SELECT\s+([\s\S]+?)\s+FROM\s+(\w+)(?:\s+WHERE\s+([\s\S]+?))?(?:\s+ORDER\s+BY\s+([\s\S]+?))?(?:\s+LIMIT\s+(\d+))?$/i,
+      );
+      if (!match) {
+        throw new Error(`SELECT tidak didukung di mode browser: ${q}`);
+      }
+
+      const [, colsRaw, table, whereRaw, orderRaw, limitRaw] = match;
+      const state = loadState();
+      let rows = (state.tables[table] ?? []).filter((r) => matchesWhere(r, whereRaw, bindValues));
+
+      if (orderRaw) {
+        const specs = splitTopLevelCsv(orderRaw).map((s) => {
+          const [col, dir] = s.trim().split(/\s+/);
+          return { col, desc: /^DESC$/i.test(dir ?? '') };
+        });
+        rows = rows.slice().sort((a, b) => {
+          for (const { col, desc } of specs) {
+            const va = a[col];
+            const vb = b[col];
+            if (va === vb) continue;
+            if (typeof va === 'number' && typeof vb === 'number') {
+              return desc ? vb - va : va - vb;
+            }
+            const cmp = String(va ?? '').localeCompare(String(vb ?? ''));
+            if (cmp !== 0) return desc ? -cmp : cmp;
+          }
+          return 0;
+        });
+      }
+
+      if (limitRaw) rows = rows.slice(0, Number(limitRaw));
+
+      if (colsRaw.trim() === '*') {
+        return rows.map((r) => ({ ...r })) as T;
+      }
+
+      const selectedCols = splitTopLevelCsv(colsRaw);
+      return rows.map((r) => {
+        const projected: RowRecord = {};
+        for (const c of selectedCols) projected[c] = r[c];
+        return projected;
+      }) as T;
+    },
+  };
+}
+
+export async function getDb(): Promise<SqlExecutor> {
+  if (!dbPromise) {
+    dbPromise = (async () => {
+      if (isTauriRuntime()) {
+        const db = await Database.load('sqlite:siapbk.db');
+        await db.execute('PRAGMA foreign_keys = ON;');
+        return db;
+      }
+      return createBrowserLocalDb();
+    })();
+  }
+  return dbPromise;
+}

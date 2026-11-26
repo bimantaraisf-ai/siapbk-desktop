@@ -1,0 +1,242 @@
+import type { EducationLevel, ServiceComponent, ServiceDomain } from '../data/bkInstruments';
+
+export type NavKey =
+  | 'beranda'
+  | 'siswa'
+  | 'asesmen'
+  | 'program'
+  | 'layanan'
+  | 'persuratan'
+  | 'laporan'
+  | 'pengaturan';
+
+export interface CounselorEntry {
+  id: string;
+  name: string;
+  nip: string;
+  classes: string;
+}
+
+export interface SchoolSettings {
+  id: number;
+  department_name: string;
+  school_name: string;
+  npsn: string;
+  education_level: 'SMP' | 'SMA';
+  address: string;
+  phone_email: string;
+  logo_base64: string;
+  principal_name: string;
+  principal_nip: string;
+  coordinator_name: string;
+  counselor_name: string;
+  counselor_nip: string;
+  counselors_json: string;
+  pin_hash: string;
+  auto_lock_minutes: number;
+  letter_counter: number;
+  updated_at?: string;
+}
+
+export interface Student {
+  id: number;
+  nisn: string;
+  full_name: string;
+  gender: 'L' | 'P';
+  class_name: string;
+  grade_level: string;
+  birth_place_date: string;
+  address: string;
+  parent_name: string;
+  parent_phone: string;
+  family_condition: string;
+  is_kip: number;
+  risk_flag: number;
+  status: 'Aktif' | 'Lulus' | 'Pindah';
+  created_at?: string;
+}
+
+export interface AkpdQuestionRow {
+  id: string;
+  level: EducationLevel;
+  domain: ServiceDomain;
+  item_number: number;
+  statement: string;
+  skkpd_aspect: string;
+  default_rpl_topic: string;
+  recommended_component: ServiceComponent;
+  is_critical: number;
+}
+
+export interface AkpdResponse {
+  id: number;
+  academic_year: string;
+  student_id: number;
+  answers_json: string;
+  score_pribadi: number;
+  score_sosial: number;
+  score_belajar: number;
+  score_karier: number;
+  submitted_at: string;
+}
+
+export interface SociometryChoice {
+  studentId: number;
+  chosenIds: number[];
+  rejectedIds: number[];
+}
+
+export interface SociometrySession {
+  id: number;
+  academic_year: string;
+  class_name: string;
+  criteria_question: string;
+  max_choices: number;
+  choices_json: string;
+  created_at: string;
+}
+
+export interface OtherAssessment {
+  id: number;
+  student_id: number;
+  assessment_type: 'VAK' | 'RIASEC' | 'DCM';
+  result_summary: string;
+  detail_json: string;
+  taken_at: string;
+}
+
+export interface RplSteps {
+  apersepsi: string;
+  inti: string;
+  penutup: string;
+  durasi: string;
+}
+
+export interface RplEvaluation {
+  proses: string;
+  hasil: string;
+}
+
+export interface RplDocument {
+  id: number;
+  academic_year: string;
+  semester: 'Ganjil' | 'Genap';
+  target_class: string;
+  service_component: ServiceComponent;
+  service_domain: ServiceDomain;
+  topic: string;
+  skkpd_goal: string;
+  purpose: string;
+  method: string;
+  media: string;
+  steps_json: string;
+  lkpd_text: string;
+  evaluation_json: string;
+  created_at: string;
+}
+
+export type CounselingServiceType =
+  | 'Individu'
+  | 'Kelompok'
+  | 'Konsultasi'
+  | 'Mediasi'
+  | 'Advokasi';
+
+export interface CounselingRecord {
+  id: number;
+  student_id: number;
+  session_date: string;
+  session_number: number;
+  service_type: CounselingServiceType;
+  referral_source: string;
+  symptoms: string;
+  diagnosis: string;
+  counseling_approach: string;
+  summary: string;
+  follow_up_plan: string;
+  next_session_date: string;
+}
+
+export type StudentInboxStatus = 'Baru' | 'Dijadwalkan' | 'Selesai';
+
+export interface StudentInboxItem {
+  id: number;
+  student_name: string;
+  class_name: string;
+  category: string;
+  message: string;
+  preferred_time: string;
+  status: StudentInboxStatus;
+  created_at: string;
+}
+
+export type BehaviorCategory = 'Pelanggaran' | 'Prestasi';
+
+export interface BehaviorLog {
+  id: number;
+  student_id: number;
+  log_date: string;
+  category: BehaviorCategory;
+  description: string;
+  points: number;
+  action_taken: string;
+}
+
+export interface HomeVisit {
+  id: number;
+  student_id: number;
+  visit_date: string;
+  attendees: string;
+  family_condition: string;
+  findings: string;
+  agreement: string;
+  photo_path: string;
+}
+
+export type VisitorRole = 'Orang Tua' | 'Wali Kelas' | 'Guru Mapel' | 'Tamu';
+
+export interface GuestBookEntry {
+  id: number;
+  visit_date: string;
+  visitor_name: string;
+  visitor_role: VisitorRole;
+  related_student_id: number | null;
+  purpose: string;
+  follow_up: string;
+}
+
+export type OfficialLetterType =
+  | 'PANGGILAN_ORTU'
+  | 'INFORMED_CONSENT'
+  | 'HOME_VISIT'
+  | 'KONFERENSI_KASUS'
+  | 'ALIH_TANGAN'
+  | 'REKOMENDASI';
+
+export interface LetterContentPayload {
+  title: string;
+  subject: string;
+  recipientLine: string;
+  opening: string;
+  details: Array<{ label: string; value: string }>;
+  bodyParagraphs: string[];
+  closing: string;
+  includePrincipalSignature?: boolean;
+  includeRecipientSignature?: boolean;
+  recipientSignatureLabel?: string;
+}
+
+export interface GeneratedLetter {
+  id: number;
+  letter_number: string;
+  letter_type: OfficialLetterType;
+  student_id: number | null;
+  issue_date: string;
+  content_json: string;
+}
+
+export interface EarlyWarningItem {
+  student: Student;
+  reasons: string[];
+  severity: 'high' | 'medium';
+}

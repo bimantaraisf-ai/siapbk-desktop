@@ -1,0 +1,184 @@
+-- Skema database SQLite lokal SiapBK Desktop (13 tabel terpadu sesuai PRD §5)
+
+CREATE TABLE IF NOT EXISTS school_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  department_name TEXT NOT NULL DEFAULT '',
+  school_name TEXT NOT NULL DEFAULT 'SMA Negeri 1 Nusantara',
+  npsn TEXT NOT NULL DEFAULT '',
+  education_level TEXT NOT NULL DEFAULT 'SMA',
+  address TEXT NOT NULL DEFAULT '',
+  phone_email TEXT NOT NULL DEFAULT '',
+  logo_base64 TEXT NOT NULL DEFAULT '',
+  principal_name TEXT NOT NULL DEFAULT '',
+  principal_nip TEXT NOT NULL DEFAULT '',
+  coordinator_name TEXT NOT NULL DEFAULT '',
+  counselor_name TEXT NOT NULL DEFAULT '',
+  counselor_nip TEXT NOT NULL DEFAULT '',
+  counselors_json TEXT NOT NULL DEFAULT '[]',
+  pin_hash TEXT NOT NULL DEFAULT '',
+  auto_lock_minutes INTEGER NOT NULL DEFAULT 5,
+  letter_counter INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS students (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  nisn TEXT NOT NULL DEFAULT '',
+  full_name TEXT NOT NULL,
+  gender TEXT NOT NULL DEFAULT 'L',
+  class_name TEXT NOT NULL,
+  grade_level TEXT NOT NULL DEFAULT '',
+  birth_place_date TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  parent_name TEXT NOT NULL DEFAULT '',
+  parent_phone TEXT NOT NULL DEFAULT '',
+  family_condition TEXT NOT NULL DEFAULT '',
+  is_kip INTEGER NOT NULL DEFAULT 0,
+  risk_flag INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'Aktif',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_students_nisn_unique
+  ON students(nisn)
+  WHERE trim(nisn) <> '';
+CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_name);
+
+CREATE TABLE IF NOT EXISTS akpd_questions (
+  id TEXT PRIMARY KEY,
+  level TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  item_number INTEGER NOT NULL,
+  statement TEXT NOT NULL,
+  skkpd_aspect TEXT NOT NULL,
+  default_rpl_topic TEXT NOT NULL,
+  recommended_component TEXT NOT NULL DEFAULT 'Layanan Dasar',
+  is_critical INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS akpd_responses (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  academic_year TEXT NOT NULL,
+  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  answers_json TEXT NOT NULL DEFAULT '[]',
+  score_pribadi INTEGER NOT NULL DEFAULT 0,
+  score_sosial INTEGER NOT NULL DEFAULT 0,
+  score_belajar INTEGER NOT NULL DEFAULT 0,
+  score_karier INTEGER NOT NULL DEFAULT 0,
+  submitted_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_akpd_year_student
+  ON akpd_responses(academic_year, student_id);
+
+CREATE TABLE IF NOT EXISTS sociometry_sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  academic_year TEXT NOT NULL,
+  class_name TEXT NOT NULL,
+  criteria_question TEXT NOT NULL,
+  max_choices INTEGER NOT NULL DEFAULT 3,
+  choices_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_sociometry_class
+  ON sociometry_sessions(academic_year, class_name);
+
+CREATE TABLE IF NOT EXISTS other_assessments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  assessment_type TEXT NOT NULL,
+  result_summary TEXT NOT NULL,
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  taken_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_other_assessments_student
+  ON other_assessments(student_id, assessment_type);
+
+CREATE TABLE IF NOT EXISTS rpl_documents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  academic_year TEXT NOT NULL,
+  semester TEXT NOT NULL,
+  target_class TEXT NOT NULL,
+  service_component TEXT NOT NULL,
+  service_domain TEXT NOT NULL,
+  topic TEXT NOT NULL,
+  skkpd_goal TEXT NOT NULL,
+  purpose TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL,
+  media TEXT NOT NULL,
+  steps_json TEXT NOT NULL DEFAULT '{}',
+  lkpd_text TEXT NOT NULL DEFAULT '',
+  evaluation_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_rpl_period
+  ON rpl_documents(academic_year, semester);
+
+CREATE TABLE IF NOT EXISTS counseling_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  session_date TEXT NOT NULL,
+  session_number INTEGER NOT NULL DEFAULT 1,
+  service_type TEXT NOT NULL,
+  referral_source TEXT NOT NULL DEFAULT '',
+  symptoms TEXT NOT NULL DEFAULT '' ,
+  diagnosis TEXT NOT NULL DEFAULT '',
+  counseling_approach TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  follow_up_plan TEXT NOT NULL DEFAULT '',
+  next_session_date TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS student_inbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  student_name TEXT NOT NULL,
+  class_name TEXT NOT NULL,
+  category TEXT NOT NULL,
+  message TEXT NOT NULL,
+  preferred_time TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'Baru',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS behavior_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  log_date TEXT NOT NULL,
+  category TEXT NOT NULL,
+  description TEXT NOT NULL,
+  points INTEGER NOT NULL DEFAULT 0,
+  action_taken TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS home_visits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  visit_date TEXT NOT NULL,
+  attendees TEXT NOT NULL DEFAULT '',
+  family_condition TEXT NOT NULL DEFAULT '',
+  findings TEXT NOT NULL DEFAULT '',
+  agreement TEXT NOT NULL DEFAULT '',
+  photo_path TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS guest_book (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  visit_date TEXT NOT NULL,
+  visitor_name TEXT NOT NULL,
+  visitor_role TEXT NOT NULL,
+  related_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+  purpose TEXT NOT NULL DEFAULT '',
+  follow_up TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS generated_letters (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  letter_number TEXT NOT NULL,
+  letter_type TEXT NOT NULL,
+  student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+  issue_date TEXT NOT NULL,
+  content_json TEXT NOT NULL DEFAULT '{}'
+);

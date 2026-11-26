@@ -1,0 +1,715 @@
+import type { SqlExecutor } from '../db/client';
+import { computeAkpdScores } from '../lib/bkLogic';
+import type {
+  AkpdQuestionRow,
+  AkpdResponse,
+  BehaviorLog,
+  CounselingRecord,
+  GeneratedLetter,
+  GuestBookEntry,
+  HomeVisit,
+  OfficialLetterType,
+  OtherAssessment,
+  RplDocument,
+  RplEvaluation,
+  RplSteps,
+  SchoolSettings,
+  SociometryChoice,
+  SociometrySession,
+  Student,
+  StudentInboxItem,
+  StudentInboxStatus,
+} from '../types/models';
+import type { ServiceComponent, ServiceDomain } from '../data/bkInstruments';
+
+export async function getSchoolSettings(db: SqlExecutor): Promise<SchoolSettings> {
+  const rows = await db.select<SchoolSettings[]>('SELECT * FROM school_settings WHERE id = 1;');
+  if (rows.length === 0) {
+    throw new Error('Data pengaturan sekolah belum terinisialisasi.');
+  }
+  return rows[0];
+}
+
+export async function updateSchoolSettings(
+  db: SqlExecutor,
+  data: Omit<SchoolSettings, 'id' | 'pin_hash' | 'letter_counter' | 'updated_at'>,
+): Promise<void> {
+  await db.execute(
+    `UPDATE school_settings SET
+      department_name = $1,
+      school_name = $2,
+      npsn = $3,
+      education_level = $4,
+      address = $5,
+      phone_email = $6,
+      logo_base64 = $7,
+      principal_name = $8,
+      principal_nip = $9,
+      coordinator_name = $10,
+      counselor_name = $11,
+      counselor_nip = $12,
+      counselors_json = $13,
+      auto_lock_minutes = $14,
+      updated_at = datetime('now')
+    WHERE id = 1;`,
+    [
+      data.department_name,
+      data.school_name,
+      data.npsn,
+      data.education_level,
+      data.address,
+      data.phone_email,
+      data.logo_base64,
+      data.principal_name,
+      data.principal_nip,
+      data.coordinator_name,
+      data.counselor_name,
+      data.counselor_nip,
+      data.counselors_json,
+      data.auto_lock_minutes,
+    ],
+  );
+}
+
+export async function updatePinHash(db: SqlExecutor, pinHash: string): Promise<void> {
+  await db.execute(
+    `UPDATE school_settings SET pin_hash = $1, updated_at = datetime('now') WHERE id = 1;`,
+    [pinHash],
+  );
+}
+
+export async function listStudents(db: SqlExecutor): Promise<Student[]> {
+  return db.select<Student[]>(
+    'SELECT * FROM students ORDER BY class_name ASC, full_name ASC;',
+  );
+}
+
+export async function saveStudent(
+  db: SqlExecutor,
+  input: Omit<Student, 'id' | 'created_at'> & { id?: number },
+): Promise<number> {
+  const cleanNisn = input.nisn.trim();
+  if (input.id) {
+    await db.execute(
+      `UPDATE students SET
+        nisn = $1, full_name = $2, gender = $3, class_name = $4, grade_level = $5,
+        birth_place_date = $6, address = $7, parent_name = $8, parent_phone = $9,
+        family_condition = $10, is_kip = $11, risk_flag = $12, status = $13
+      WHERE id = $14;`,
+      [
+        cleanNisn,
+        input.full_name.trim(),
+        input.gender,
+        input.class_name.trim(),
+        input.grade_level.trim(),
+        input.birth_place_date.trim(),
+        input.address.trim(),
+        input.parent_name.trim(),
+        input.parent_phone.trim(),
+        input.family_condition.trim(),
+        input.is_kip ? 1 : 0,
+        input.risk_flag ? 1 : 0,
+        input.status,
+        input.id,
+      ],
+    );
+    return input.id;
+  }
+
+  const res = await db.execute(
+    `INSERT INTO students (
+      nisn, full_name, gender, class_name, grade_level,
+      birth_place_date, address, parent_name, parent_phone,
+      family_condition, is_kip, risk_flag, status
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13);`,
+    [
+      cleanNisn,
+      input.full_name.trim(),
+      input.gender,
+      input.class_name.trim(),
+      input.grade_level.trim(),
+      input.birth_place_date.trim(),
+      input.address.trim(),
+      input.parent_name.trim(),
+      input.parent_phone.trim(),
+      input.family_condition.trim(),
+      input.is_kip ? 1 : 0,
+      input.risk_flag ? 1 : 0,
+      input.status,
+    ],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function importStudentsBatch(
+  db: SqlExecutor,
+  rows: Array<Omit<Student, 'id' | 'created_at'>>,
+): Promise<{ inserted: number; updated: number; skipped: number }> {
+  let inserted = 0;
+  let updated = 0;
+  let skipped = 0;
+
+  for (const row of rows) {
+    const fullName = row.full_name.trim();
+    const className = row.class_name.trim();
+    if (!fullName || !className) {
+      skipped += 1;
+      continue;
+    }
+
+    const nisn = row.nisn.trim();
+    let existing: { id: number }[] = [];
+    if (nisn) {
+      existing = await db.select<{ id: number }[]>('SELECT id FROM students WHERE nisn = $1 LIMIT 1;', [nisn]);
+    } else {
+      existing = await db.select<{ id: number }[]>(
+        'SELECT id FROM students WHERE lower(full_name) = lower($1) AND lower(class_name) = lower($2) LIMIT 1;',
+        [fullName, className],
+      );
+    }
+
+    if (existing.length > 0) {
+      await saveStudent(db, { ...row, id: existing[0].id });
+      updated += 1;
+    } else {
+      await saveStudent(db, row);
+      inserted += 1;
+    }
+  }
+
+  return { inserted, updated, skipped };
+}
+
+export async function deleteStudent(db: SqlExecutor, studentId: number): Promise<void> {
+  // Hapus relasi anak eksplisit karena pool sqlx tidak menjamin PRAGMA foreign_keys per koneksi.
+  await db.execute('DELETE FROM akpd_responses WHERE student_id = $1;', [studentId]);
+  await db.execute('DELETE FROM other_assessments WHERE student_id = $1;', [studentId]);
+  await db.execute('DELETE FROM counseling_records WHERE student_id = $1;', [studentId]);
+  await db.execute('DELETE FROM behavior_logs WHERE student_id = $1;', [studentId]);
+  await db.execute('DELETE FROM home_visits WHERE student_id = $1;', [studentId]);
+  await db.execute('UPDATE guest_book SET related_student_id = NULL WHERE related_student_id = $1;', [studentId]);
+  await db.execute('UPDATE generated_letters SET student_id = NULL WHERE student_id = $1;', [studentId]);
+  await db.execute('DELETE FROM students WHERE id = $1;', [studentId]);
+}
+
+export async function listAkpdQuestions(
+  db: SqlExecutor,
+  level?: 'SMP' | 'SMA' | 'ALL',
+): Promise<AkpdQuestionRow[]> {
+  if (!level || level === 'ALL') {
+    return db.select<AkpdQuestionRow[]>('SELECT * FROM akpd_questions ORDER BY item_number ASC;');
+  }
+  return db.select<AkpdQuestionRow[]>(
+    `SELECT * FROM akpd_questions WHERE level = 'ALL' OR level = $1 ORDER BY item_number ASC;`,
+    [level],
+  );
+}
+
+export async function listAkpdResponses(db: SqlExecutor, academicYear?: string): Promise<AkpdResponse[]> {
+  if (academicYear) {
+    return db.select<AkpdResponse[]>(
+      'SELECT * FROM akpd_responses WHERE academic_year = $1 ORDER BY submitted_at DESC;',
+      [academicYear],
+    );
+  }
+  return db.select<AkpdResponse[]>('SELECT * FROM akpd_responses ORDER BY submitted_at DESC;');
+}
+
+export async function saveAkpdResponse(
+  db: SqlExecutor,
+  params: {
+    academic_year: string;
+    student_id: number;
+    answerIds: string[];
+    questions: AkpdQuestionRow[];
+  },
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(params.answerIds));
+  const scores = computeAkpdScores(uniqueIds, params.questions);
+  await db.execute(
+    `INSERT INTO akpd_responses (
+      academic_year, student_id, answers_json,
+      score_pribadi, score_sosial, score_belajar, score_karier, submitted_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, datetime('now'))
+    ON CONFLICT(academic_year, student_id) DO UPDATE SET
+      answers_json = excluded.answers_json,
+      score_pribadi = excluded.score_pribadi,
+      score_sosial = excluded.score_sosial,
+      score_belajar = excluded.score_belajar,
+      score_karier = excluded.score_karier,
+      submitted_at = datetime('now');`,
+    [
+      params.academic_year,
+      params.student_id,
+      JSON.stringify(uniqueIds),
+      scores.pribadi,
+      scores.sosial,
+      scores.belajar,
+      scores.karier,
+    ],
+  );
+}
+
+export async function listSociometrySessions(db: SqlExecutor): Promise<SociometrySession[]> {
+  return db.select<SociometrySession[]>(
+    'SELECT * FROM sociometry_sessions ORDER BY created_at DESC, id DESC;',
+  );
+}
+
+export async function createSociometrySession(
+  db: SqlExecutor,
+  input: { academic_year: string; class_name: string; criteria_question: string; max_choices: number },
+): Promise<number> {
+  const res = await db.execute(
+    `INSERT INTO sociometry_sessions (academic_year, class_name, criteria_question, max_choices, choices_json)
+     VALUES ($1, $2, $3, $4, '[]');`,
+    [input.academic_year, input.class_name, input.criteria_question, input.max_choices],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function updateSociometryChoices(
+  db: SqlExecutor,
+  sessionId: number,
+  choices: SociometryChoice[],
+): Promise<void> {
+  await db.execute('UPDATE sociometry_sessions SET choices_json = $1 WHERE id = $2;', [
+    JSON.stringify(choices),
+    sessionId,
+  ]);
+}
+
+export async function deleteSociometrySession(db: SqlExecutor, sessionId: number): Promise<void> {
+  await db.execute('DELETE FROM sociometry_sessions WHERE id = $1;', [sessionId]);
+}
+
+export async function listOtherAssessments(
+  db: SqlExecutor,
+  studentId?: number,
+): Promise<OtherAssessment[]> {
+  if (studentId) {
+    return db.select<OtherAssessment[]>(
+      'SELECT * FROM other_assessments WHERE student_id = $1 ORDER BY taken_at DESC, id DESC;',
+      [studentId],
+    );
+  }
+  return db.select<OtherAssessment[]>(
+    'SELECT * FROM other_assessments ORDER BY taken_at DESC, id DESC;',
+  );
+}
+
+export async function saveOtherAssessment(
+  db: SqlExecutor,
+  input: {
+    student_id: number;
+    assessment_type: 'VAK' | 'RIASEC' | 'DCM';
+    result_summary: string;
+    detail: unknown;
+  },
+): Promise<number> {
+  const res = await db.execute(
+    `INSERT INTO other_assessments (student_id, assessment_type, result_summary, detail_json)
+     VALUES ($1, $2, $3, $4);`,
+    [input.student_id, input.assessment_type, input.result_summary, JSON.stringify(input.detail)],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function listRplDocuments(db: SqlExecutor): Promise<RplDocument[]> {
+  return db.select<RplDocument[]>('SELECT * FROM rpl_documents ORDER BY created_at DESC, id DESC;');
+}
+
+export async function saveRplDocument(
+  db: SqlExecutor,
+  input: {
+    id?: number;
+    academic_year: string;
+    semester: 'Ganjil' | 'Genap';
+    target_class: string;
+    service_component: ServiceComponent;
+    service_domain: ServiceDomain;
+    topic: string;
+    skkpd_goal: string;
+    purpose: string;
+    method: string;
+    media: string;
+    steps: RplSteps;
+    lkpd_text: string;
+    evaluation: RplEvaluation;
+  },
+): Promise<number> {
+  if (input.id) {
+    await db.execute(
+      `UPDATE rpl_documents SET
+        academic_year = $1, semester = $2, target_class = $3, service_component = $4,
+        service_domain = $5, topic = $6, skkpd_goal = $7, purpose = $8,
+        method = $9, media = $10, steps_json = $11, lkpd_text = $12, evaluation_json = $13
+      WHERE id = $14;`,
+      [
+        input.academic_year,
+        input.semester,
+        input.target_class,
+        input.service_component,
+        input.service_domain,
+        input.topic,
+        input.skkpd_goal,
+        input.purpose,
+        input.method,
+        input.media,
+        JSON.stringify(input.steps),
+        input.lkpd_text,
+        JSON.stringify(input.evaluation),
+        input.id,
+      ],
+    );
+    return input.id;
+  }
+
+  const res = await db.execute(
+    `INSERT INTO rpl_documents (
+      academic_year, semester, target_class, service_component, service_domain,
+      topic, skkpd_goal, purpose, method, media, steps_json, lkpd_text, evaluation_json
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13);`,
+    [
+      input.academic_year,
+      input.semester,
+      input.target_class,
+      input.service_component,
+      input.service_domain,
+      input.topic,
+      input.skkpd_goal,
+      input.purpose,
+      input.method,
+      input.media,
+      JSON.stringify(input.steps),
+      input.lkpd_text,
+      JSON.stringify(input.evaluation),
+    ],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function deleteRplDocument(db: SqlExecutor, id: number): Promise<void> {
+  await db.execute('DELETE FROM rpl_documents WHERE id = $1;', [id]);
+}
+
+export async function getStudent360Detail(db: SqlExecutor, studentId: number) {
+  const [studentRows, akpdResponses, otherAssessments, counselingRecords, behaviorLogs, homeVisits] =
+    await Promise.all([
+      db.select<Student[]>('SELECT * FROM students WHERE id = $1;', [studentId]),
+      db.select<AkpdResponse[]>(
+        'SELECT * FROM akpd_responses WHERE student_id = $1 ORDER BY submitted_at DESC;',
+        [studentId],
+      ),
+      db.select<OtherAssessment[]>(
+        'SELECT * FROM other_assessments WHERE student_id = $1 ORDER BY taken_at DESC;',
+        [studentId],
+      ),
+      db.select<CounselingRecord[]>(
+        'SELECT * FROM counseling_records WHERE student_id = $1 ORDER BY session_date DESC, id DESC;',
+        [studentId],
+      ),
+      db.select<BehaviorLog[]>(
+        'SELECT * FROM behavior_logs WHERE student_id = $1 ORDER BY log_date DESC, id DESC;',
+        [studentId],
+      ),
+      db.select<HomeVisit[]>(
+        'SELECT * FROM home_visits WHERE student_id = $1 ORDER BY visit_date DESC, id DESC;',
+        [studentId],
+      ),
+    ]);
+
+  return {
+    student: studentRows[0] ?? null,
+    akpdResponses,
+    otherAssessments,
+    counselingRecords,
+    behaviorLogs,
+    homeVisits,
+  };
+}
+
+// ==================== MODUL 5: LAYANAN, INBOX, PERILAKU, HOME VISIT, BUKU TAMU ====================
+
+export async function listCounselingRecords(db: SqlExecutor): Promise<CounselingRecord[]> {
+  return db.select<CounselingRecord[]>(
+    'SELECT * FROM counseling_records ORDER BY session_date DESC, id DESC;',
+  );
+}
+
+export async function saveCounselingRecord(
+  db: SqlExecutor,
+  input: Omit<CounselingRecord, 'id'> & { id?: number },
+): Promise<number> {
+  if (input.id) {
+    await db.execute(
+      `UPDATE counseling_records SET
+        student_id = $1, session_date = $2, session_number = $3, service_type = $4,
+        referral_source = $5, symptoms = $6, diagnosis = $7, counseling_approach = $8,
+        summary = $9, follow_up_plan = $10, next_session_date = $11
+      WHERE id = $12;`,
+      [
+        input.student_id,
+        input.session_date,
+        input.session_number,
+        input.service_type,
+        input.referral_source,
+        input.symptoms,
+        input.diagnosis,
+        input.counseling_approach,
+        input.summary,
+        input.follow_up_plan,
+        input.next_session_date,
+        input.id,
+      ],
+    );
+    return input.id;
+  }
+  const res = await db.execute(
+    `INSERT INTO counseling_records (
+      student_id, session_date, session_number, service_type, referral_source,
+      symptoms, diagnosis, counseling_approach, summary, follow_up_plan, next_session_date
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11);`,
+    [
+      input.student_id,
+      input.session_date,
+      input.session_number,
+      input.service_type,
+      input.referral_source,
+      input.symptoms,
+      input.diagnosis,
+      input.counseling_approach,
+      input.summary,
+      input.follow_up_plan,
+      input.next_session_date,
+    ],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function deleteCounselingRecord(db: SqlExecutor, id: number): Promise<void> {
+  await db.execute('DELETE FROM counseling_records WHERE id = $1;', [id]);
+}
+
+export async function listStudentInbox(db: SqlExecutor): Promise<StudentInboxItem[]> {
+  return db.select<StudentInboxItem[]>(
+    'SELECT * FROM student_inbox ORDER BY created_at DESC, id DESC;',
+  );
+}
+
+export async function createStudentInboxItem(
+  db: SqlExecutor,
+  input: Omit<StudentInboxItem, 'id' | 'status' | 'created_at'>,
+): Promise<number> {
+  const res = await db.execute(
+    `INSERT INTO student_inbox (student_name, class_name, category, message, preferred_time, status)
+     VALUES ($1, $2, $3, $4, $5, 'Baru');`,
+    [
+      input.student_name.trim(),
+      input.class_name.trim(),
+      input.category.trim(),
+      input.message.trim(),
+      input.preferred_time.trim(),
+    ],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function updateStudentInboxStatus(
+  db: SqlExecutor,
+  id: number,
+  status: StudentInboxStatus,
+): Promise<void> {
+  await db.execute('UPDATE student_inbox SET status = $1 WHERE id = $2;', [status, id]);
+}
+
+export async function deleteStudentInboxItem(db: SqlExecutor, id: number): Promise<void> {
+  await db.execute('DELETE FROM student_inbox WHERE id = $1;', [id]);
+}
+
+export async function listBehaviorLogs(db: SqlExecutor): Promise<BehaviorLog[]> {
+  return db.select<BehaviorLog[]>('SELECT * FROM behavior_logs ORDER BY log_date DESC, id DESC;');
+}
+
+export async function saveBehaviorLog(
+  db: SqlExecutor,
+  input: Omit<BehaviorLog, 'id'>,
+): Promise<number> {
+  const res = await db.execute(
+    `INSERT INTO behavior_logs (student_id, log_date, category, description, points, action_taken)
+     VALUES ($1, $2, $3, $4, $5, $6);`,
+    [input.student_id, input.log_date, input.category, input.description, input.points, input.action_taken],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function deleteBehaviorLog(db: SqlExecutor, id: number): Promise<void> {
+  await db.execute('DELETE FROM behavior_logs WHERE id = $1;', [id]);
+}
+
+export async function listHomeVisits(db: SqlExecutor): Promise<HomeVisit[]> {
+  return db.select<HomeVisit[]>('SELECT * FROM home_visits ORDER BY visit_date DESC, id DESC;');
+}
+
+export async function saveHomeVisit(
+  db: SqlExecutor,
+  input: Omit<HomeVisit, 'id'>,
+): Promise<number> {
+  const res = await db.execute(
+    `INSERT INTO home_visits (student_id, visit_date, attendees, family_condition, findings, agreement, photo_path)
+     VALUES ($1, $2, $3, $4, $5, $6, $7);`,
+    [
+      input.student_id,
+      input.visit_date,
+      input.attendees,
+      input.family_condition,
+      input.findings,
+      input.agreement,
+      input.photo_path,
+    ],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function deleteHomeVisit(db: SqlExecutor, id: number): Promise<void> {
+  await db.execute('DELETE FROM home_visits WHERE id = $1;', [id]);
+}
+
+export async function listGuestBook(db: SqlExecutor): Promise<GuestBookEntry[]> {
+  return db.select<GuestBookEntry[]>('SELECT * FROM guest_book ORDER BY visit_date DESC, id DESC;');
+}
+
+export async function saveGuestBookEntry(
+  db: SqlExecutor,
+  input: Omit<GuestBookEntry, 'id'>,
+): Promise<number> {
+  const res = await db.execute(
+    `INSERT INTO guest_book (visit_date, visitor_name, visitor_role, related_student_id, purpose, follow_up)
+     VALUES ($1, $2, $3, $4, $5, $6);`,
+    [
+      input.visit_date,
+      input.visitor_name,
+      input.visitor_role,
+      input.related_student_id,
+      input.purpose,
+      input.follow_up,
+    ],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function deleteGuestBookEntry(db: SqlExecutor, id: number): Promise<void> {
+  await db.execute('DELETE FROM guest_book WHERE id = $1;', [id]);
+}
+
+// ==================== MODUL 6: PERSURATAN RESMI ====================
+
+export async function listGeneratedLetters(db: SqlExecutor): Promise<GeneratedLetter[]> {
+  return db.select<GeneratedLetter[]>(
+    'SELECT * FROM generated_letters ORDER BY issue_date DESC, id DESC;',
+  );
+}
+
+export async function createGeneratedLetter(
+  db: SqlExecutor,
+  input: {
+    letter_number: string;
+    letter_type: OfficialLetterType;
+    student_id: number | null;
+    issue_date: string;
+    content_json: string;
+    nextCounter: number;
+  },
+): Promise<number> {
+  await db.execute(
+    `UPDATE school_settings SET letter_counter = $1, updated_at = datetime('now') WHERE id = 1;`,
+    [input.nextCounter],
+  );
+  const res = await db.execute(
+    `INSERT INTO generated_letters (letter_number, letter_type, student_id, issue_date, content_json)
+     VALUES ($1, $2, $3, $4, $5);`,
+    [input.letter_number, input.letter_type, input.student_id, input.issue_date, input.content_json],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function deleteGeneratedLetter(db: SqlExecutor, id: number): Promise<void> {
+  await db.execute('DELETE FROM generated_letters WHERE id = $1;', [id]);
+}
+
+const BACKUP_TABLES = [
+  'school_settings',
+  'students',
+  'akpd_questions',
+  'akpd_responses',
+  'sociometry_sessions',
+  'other_assessments',
+  'rpl_documents',
+  'counseling_records',
+  'student_inbox',
+  'behavior_logs',
+  'home_visits',
+  'guest_book',
+  'generated_letters',
+] as const;
+
+export type BackupSnapshot = {
+  exportedAt: string;
+  appVersion: string;
+  tables: Record<(typeof BACKUP_TABLES)[number], Record<string, unknown>[]>;
+};
+
+export async function exportAllTables(db: SqlExecutor): Promise<BackupSnapshot> {
+  const tables = {} as BackupSnapshot['tables'];
+  for (const table of BACKUP_TABLES) {
+    tables[table] = await db.select<Record<string, unknown>[]>(`SELECT * FROM ${table};`);
+  }
+  return {
+    exportedAt: new Date().toISOString(),
+    appVersion: '0.1.0',
+    tables,
+  };
+}
+
+async function writeBackupSnapshot(db: SqlExecutor, snapshot: BackupSnapshot): Promise<void> {
+  const deleteOrder = [...BACKUP_TABLES].reverse();
+  const insertOrder = [...BACKUP_TABLES];
+
+  for (const table of deleteOrder) {
+    await db.execute(`DELETE FROM ${table};`);
+  }
+
+  for (const table of insertOrder) {
+    const rows = snapshot.tables[table] ?? [];
+    for (const row of rows) {
+      const cols = Object.keys(row);
+      if (cols.length === 0) continue;
+      const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(', ');
+      const values = cols.map((c) => row[c]);
+      await db.execute(
+        `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders});`,
+        values,
+      );
+    }
+  }
+}
+
+export async function restoreAllTables(db: SqlExecutor, snapshot: BackupSnapshot): Promise<void> {
+  if (
+    !snapshot ||
+    typeof snapshot !== 'object' ||
+    !snapshot.tables ||
+    !Array.isArray(snapshot.tables.school_settings) ||
+    snapshot.tables.school_settings.length === 0
+  ) {
+    throw new Error('Struktur isi cadangan tidak valid atau kosong.');
+  }
+
+  const previous = await exportAllTables(db);
+  try {
+    await writeBackupSnapshot(db, snapshot);
+  } catch (err) {
+    await writeBackupSnapshot(db, previous).catch(() => {});
+    throw err;
+  }
+}

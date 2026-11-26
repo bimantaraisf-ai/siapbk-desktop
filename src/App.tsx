@@ -1,0 +1,523 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart3,
+  BookOpenCheck,
+  ClipboardCheck,
+  Home,
+  Lock,
+  Mail,
+  MessageSquareHeart,
+  Settings,
+  ShieldCheck,
+  Users,
+} from 'lucide-react';
+import { PinLockScreen } from './components/PinLockScreen';
+import {
+  Card,
+  ToastRegion,
+  type ToastNotice,
+} from './components/ui';
+import { getDb, isTauriRuntime, type SqlExecutor } from './db/client';
+import {
+  getSchoolSettings,
+  listAkpdQuestions,
+  listAkpdResponses,
+  listBehaviorLogs,
+  listCounselingRecords,
+  listGeneratedLetters,
+  listGuestBook,
+  listHomeVisits,
+  listOtherAssessments,
+  listRplDocuments,
+  listSociometrySessions,
+  listStudentInbox,
+  listStudents,
+} from './db/queries';
+import { seedDatabase } from './db/seed';
+import { computeEarlyWarnings } from './lib/bkLogic';
+import { AssessmentsPage } from './pages/AssessmentsPage';
+import { BerandaPage } from './pages/BerandaPage';
+import { LettersPage } from './pages/LettersPage';
+import { ProgramRplPage, type PrefillRplRequest } from './pages/ProgramRplPage';
+import { ReportsPage } from './pages/ReportsPage';
+import { ServicesCasesPage } from './pages/ServicesCasesPage';
+import { SettingsPage } from './pages/SettingsPage';
+import { StudentsPage } from './pages/StudentsPage';
+import type {
+  AkpdQuestionRow,
+  AkpdResponse,
+  BehaviorLog,
+  CounselingRecord,
+  GeneratedLetter,
+  GuestBookEntry,
+  HomeVisit,
+  NavKey,
+  OtherAssessment,
+  RplDocument,
+  SchoolSettings,
+  SociometrySession,
+  Student,
+  StudentInboxItem,
+} from './types/models';
+
+const SIDEBAR_ITEMS: Array<{
+  key: NavKey;
+  label: string;
+  icon: typeof Home;
+}> = [
+  { key: 'beranda', label: 'Beranda', icon: Home },
+  { key: 'siswa', label: 'Data Siswa', icon: Users },
+  { key: 'asesmen', label: 'Asesmen', icon: ClipboardCheck },
+  { key: 'program', label: 'Program & RPL', icon: BookOpenCheck },
+  { key: 'layanan', label: 'Layanan & Kasus', icon: MessageSquareHeart },
+  { key: 'persuratan', label: 'Persuratan', icon: Mail },
+  { key: 'laporan', label: 'Laporan & e-Kinerja', icon: BarChart3 },
+  { key: 'pengaturan', label: 'Pengaturan & Keamanan', icon: Settings },
+];
+
+export function App() {
+  const [db, setDb] = useState<SqlExecutor | null>(null);
+  const [bootError, setBootError] = useState('');
+  const [loading, setLoading] = useState(true);
+
+  const [activeTab, setActiveTab] = useState<NavKey>('beranda');
+  const [academicYear, setAcademicYear] = useState('2026/2027');
+  const [locked, setLocked] = useState(false);
+  const [sensitiveUnlocked, setSensitiveUnlocked] = useState(true);
+
+  const [settings, setSettings] = useState<SchoolSettings | null>(null);
+  const [students, setStudents] = useState<Student[]>([]);
+  const [questions, setQuestions] = useState<AkpdQuestionRow[]>([]);
+  const [akpdResponses, setAkpdResponses] = useState<AkpdResponse[]>([]);
+  const [sociometrySessions, setSociometrySessions] = useState<SociometrySession[]>([]);
+  const [otherAssessments, setOtherAssessments] = useState<OtherAssessment[]>([]);
+  const [rplDocuments, setRplDocuments] = useState<RplDocument[]>([]);
+  const [counselingRecords, setCounselingRecords] = useState<CounselingRecord[]>([]);
+  const [studentInbox, setStudentInbox] = useState<StudentInboxItem[]>([]);
+  const [behaviorLogs, setBehaviorLogs] = useState<BehaviorLog[]>([]);
+  const [homeVisits, setHomeVisits] = useState<HomeVisit[]>([]);
+  const [guestBook, setGuestBook] = useState<GuestBookEntry[]>([]);
+  const [generatedLetters, setGeneratedLetters] = useState<GeneratedLetter[]>([]);
+
+  const [selectedStudentId, setSelectedStudentId] = useState<number | null>(null);
+  const [prefillRpl, setPrefillRpl] = useState<PrefillRplRequest | null>(null);
+  const [notice, setNotice] = useState<ToastNotice | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  const notify = useCallback((tone: 'success' | 'error' | 'info', text: string) => {
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    setNotice({ id: Date.now(), tone, text });
+    if (tone !== 'error') {
+      toastTimer.current = window.setTimeout(() => setNotice(null), 4500);
+    }
+  }, []);
+
+  const loadAllData = useCallback(async (executor: SqlExecutor) => {
+    const [
+      cfg,
+      stList,
+      qList,
+      respList,
+      socList,
+      otherList,
+      rplList,
+      counList,
+      inboxList,
+      behList,
+      hvList,
+      gbList,
+      letterList,
+    ] = await Promise.all([
+      getSchoolSettings(executor),
+      listStudents(executor),
+      listAkpdQuestions(executor),
+      listAkpdResponses(executor),
+      listSociometrySessions(executor),
+      listOtherAssessments(executor),
+      listRplDocuments(executor),
+      listCounselingRecords(executor),
+      listStudentInbox(executor),
+      listBehaviorLogs(executor),
+      listHomeVisits(executor),
+      listGuestBook(executor),
+      listGeneratedLetters(executor),
+    ]);
+    setSettings(cfg);
+    setStudents(stList);
+    setQuestions(qList);
+    setAkpdResponses(respList);
+    setSociometrySessions(socList);
+    setOtherAssessments(otherList);
+    setRplDocuments(rplList);
+    setCounselingRecords(counList);
+    setStudentInbox(inboxList);
+    setBehaviorLogs(behList);
+    setHomeVisits(hvList);
+    setGuestBook(gbList);
+    setGeneratedLetters(letterList);
+    return cfg;
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const executor = await getDb();
+        await seedDatabase(executor);
+        const cfg = await loadAllData(executor);
+        if (!active) return;
+        setDb(executor);
+        if (cfg.pin_hash) {
+          setLocked(true);
+          setSensitiveUnlocked(false);
+        }
+      } catch (err) {
+        if (active) {
+          setBootError(err instanceof Error ? err.message : 'Gagal membuka database lokal.');
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [loadAllData]);
+
+  // Pintasan Panic Lock Ctrl + L & Idle Auto-Lock
+  useEffect(() => {
+    if (!settings?.pin_hash || locked) return;
+
+    const lockApp = () => {
+      setLocked(true);
+      setSensitiveUnlocked(false);
+    };
+
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        lockApp();
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+
+    let idleHandle: number | null = null;
+    const minutes = settings.auto_lock_minutes;
+    const resetIdle = () => {
+      if (idleHandle) window.clearTimeout(idleHandle);
+      if (minutes > 0) {
+        idleHandle = window.setTimeout(lockApp, minutes * 60_000);
+      }
+    };
+
+    if (minutes > 0) {
+      resetIdle();
+      window.addEventListener('mousemove', resetIdle);
+      window.addEventListener('mousedown', resetIdle);
+      window.addEventListener('keydown', resetIdle);
+    }
+
+    return () => {
+      window.removeEventListener('keydown', handleKey);
+      window.removeEventListener('mousemove', resetIdle);
+      window.removeEventListener('mousedown', resetIdle);
+      window.removeEventListener('keydown', resetIdle);
+      if (idleHandle) window.clearTimeout(idleHandle);
+    };
+  }, [settings?.pin_hash, settings?.auto_lock_minutes, locked]);
+
+  const warnings = useMemo(
+    () =>
+      computeEarlyWarnings({
+        students,
+        akpdResponses,
+        akpdQuestions: questions,
+        sociometrySessions,
+        behaviorLogs,
+      }),
+    [students, akpdResponses, questions, sociometrySessions, behaviorLogs],
+  );
+
+  const activeStudentsCount = useMemo(
+    () => students.filter((s) => s.status === 'Aktif').length,
+    [students],
+  );
+  const classCount = useMemo(
+    () => new Set(students.filter((s) => s.status === 'Aktif').map((s) => s.class_name)).size,
+    [students],
+  );
+  const newInboxCount = useMemo(
+    () => studentInbox.filter((i) => i.status === 'Baru').length,
+    [studentInbox],
+  );
+
+  if (loading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#F8FAFC] text-sm text-[#475569]">
+        Memuat database lokal SiapBK Desktop...
+      </main>
+    );
+  }
+
+  if (bootError || !db || !settings) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#F8FAFC] p-6">
+        <Card className="max-w-lg p-6">
+          <h1 className="text-lg font-bold text-[#0F172A]">Gagal Memuat Aplikasi</h1>
+          <p className="mt-2 text-sm leading-relaxed text-[#475569]">
+            {bootError || 'Database tidak dapat diakses.'}
+          </p>
+        </Card>
+      </main>
+    );
+  }
+
+  if (locked && settings.pin_hash) {
+    return (
+      <PinLockScreen
+        schoolName={settings.school_name}
+        pinHash={settings.pin_hash}
+        onUnlock={() => {
+          setLocked(false);
+          setSensitiveUnlocked(true);
+        }}
+      />
+    );
+  }
+
+  const reloadAll = async () => {
+    await loadAllData(db);
+  };
+
+  return (
+    <div className="flex min-h-screen bg-[#F8FAFC] text-[#0F172A]">
+      {/* Sidebar Kiri (8 Menu Utama sesuai PRD §6) */}
+      <aside className="sticky top-0 flex h-screen w-64 shrink-0 flex-col border-r border-[#E2E8F0] bg-white">
+        <div className="flex items-center gap-3 border-b border-[#E2E8F0] px-4 py-4">
+          {settings.logo_base64 ? (
+            <img
+              src={settings.logo_base64}
+              alt="Logo sekolah"
+              className="h-9 w-9 rounded-lg border border-[#E2E8F0] object-contain p-0.5"
+            />
+          ) : (
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#0F766E] text-white">
+              <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+            </div>
+          )}
+          <div className="min-w-0">
+            <p className="truncate text-sm font-bold text-[#0F172A]">SiapBK Desktop</p>
+            <p className="truncate text-[11px] text-[#475569]">{settings.school_name}</p>
+            <p className="truncate text-[10px] font-medium text-[#0F766E]">
+              {isTauriRuntime() ? 'SQLite Lokal' : 'Mode Browser (localStorage)'}
+            </p>
+          </div>
+        </div>
+
+        <nav aria-label="Navigasi Utama" className="flex-1 space-y-1 overflow-y-auto p-3">
+          {SIDEBAR_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setActiveTab(item.key)}
+                aria-current={active ? 'page' : undefined}
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm font-medium transition focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none ${
+                  active
+                    ? 'bg-[#0F766E] text-white shadow-xs'
+                    : 'text-[#334155] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{item.label}</span>
+                </span>
+                {item.key === 'layanan' && newInboxCount > 0 && (
+                  <span
+                    aria-label={`${newInboxCount} pesan baru di kotak masalah`}
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                      active ? 'bg-white/25 text-white' : 'bg-[#FEF2F2] text-[#DC2626]'
+                    }`}
+                  >
+                    {newInboxCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="border-t border-[#E2E8F0] p-3">
+          {settings.pin_hash ? (
+            <button
+              type="button"
+              onClick={() => {
+                setLocked(true);
+                setSensitiveUnlocked(false);
+              }}
+              className="flex w-full items-center justify-between rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold text-[#0F172A] transition hover:bg-slate-100"
+            >
+              <span className="flex items-center gap-2">
+                <Lock className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                <span>Kunci Cepat</span>
+              </span>
+              <kbd className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-[10px] text-[#475569]">
+                Ctrl+L
+              </kbd>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setActiveTab('pengaturan')}
+              className="w-full rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-left text-[11px] font-medium text-[#B45309] hover:bg-[#FEF3C7]"
+            >
+              PIN keamanan belum aktif. Klik untuk atur PIN 6 digit.
+            </button>
+          )}
+        </div>
+      </aside>
+
+      {/* Area Konten Utama */}
+      <main className="min-w-0 flex-1 overflow-y-auto p-6 lg:p-8">
+        <div className="mx-auto max-w-7xl">
+          {activeTab === 'beranda' && (
+            <BerandaPage
+              settings={settings}
+              students={students}
+              totalStudents={activeStudentsCount}
+              classCount={classCount}
+              akpdCount={akpdResponses.length}
+              rplCount={rplDocuments.length}
+              warnings={warnings}
+              counselingRecords={counselingRecords}
+              studentInbox={studentInbox}
+              onNavigate={setActiveTab}
+              onOpenStudent={(stId) => {
+                setSelectedStudentId(stId);
+                setActiveTab('siswa');
+              }}
+            />
+          )}
+
+          {activeTab === 'siswa' && (
+            <StudentsPage
+              db={db}
+              settings={settings}
+              students={students}
+              warnings={warnings}
+              selectedStudentId={selectedStudentId}
+              onClearSelectedStudent={() => setSelectedStudentId(null)}
+              onReload={reloadAll}
+              notify={notify}
+            />
+          )}
+
+          {activeTab === 'asesmen' && (
+            <AssessmentsPage
+              db={db}
+              settings={settings}
+              students={students}
+              questions={questions}
+              responses={akpdResponses}
+              sociometrySessions={sociometrySessions}
+              otherAssessments={otherAssessments}
+              academicYear={academicYear}
+              onChangeAcademicYear={setAcademicYear}
+              onReload={reloadAll}
+              onCreateRplFromTopic={(topicRank, cls) => {
+                setPrefillRpl({
+                  topic: topicRank.topic,
+                  domain: topicRank.domain,
+                  component: topicRank.recommendedComponent,
+                  skkpdAspect: topicRank.skkpdAspect,
+                  targetClass: cls,
+                });
+                setActiveTab('program');
+              }}
+              notify={notify}
+            />
+          )}
+
+          {activeTab === 'program' && (
+            <ProgramRplPage
+              db={db}
+              settings={settings}
+              students={students}
+              questions={questions}
+              responses={akpdResponses}
+              rplDocuments={rplDocuments}
+              academicYear={academicYear}
+              prefillRpl={prefillRpl}
+              onClearPrefill={() => setPrefillRpl(null)}
+              onReload={reloadAll}
+              notify={notify}
+            />
+          )}
+
+          {activeTab === 'layanan' && (
+            <ServicesCasesPage
+              db={db}
+              settings={settings}
+              students={students}
+              counselingRecords={counselingRecords}
+              studentInbox={studentInbox}
+              behaviorLogs={behaviorLogs}
+              homeVisits={homeVisits}
+              guestBook={guestBook}
+              sensitiveUnlocked={sensitiveUnlocked}
+              onSetSensitiveUnlocked={setSensitiveUnlocked}
+              onNavigate={setActiveTab}
+              onReload={reloadAll}
+              notify={notify}
+            />
+          )}
+
+          {activeTab === 'persuratan' && (
+            <LettersPage
+              db={db}
+              settings={settings}
+              students={students}
+              generatedLetters={generatedLetters}
+              onReload={reloadAll}
+              notify={notify}
+            />
+          )}
+
+          {activeTab === 'laporan' && (
+            <ReportsPage
+              settings={settings}
+              students={students}
+              rplDocuments={rplDocuments}
+              counselingRecords={counselingRecords}
+              homeVisits={homeVisits}
+              behaviorLogs={behaviorLogs}
+              guestBook={guestBook}
+              academicYear={academicYear}
+              onChangeAcademicYear={setAcademicYear}
+              notify={notify}
+            />
+          )}
+
+          {activeTab === 'pengaturan' && (
+            <SettingsPage
+              db={db}
+              settings={settings}
+              onSettingsChanged={reloadAll}
+              onLockNow={() => {
+                setLocked(true);
+                setSensitiveUnlocked(false);
+              }}
+              notify={notify}
+            />
+          )}
+        </div>
+      </main>
+
+      <ToastRegion notice={notice} onDismiss={() => setNotice(null)} />
+    </div>
+  );
+}
+
+export default App;
