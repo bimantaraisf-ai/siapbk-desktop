@@ -1,41 +1,90 @@
 import { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
-import { verifyPin } from '../lib/security';
+import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
+import { isValidPinFormat } from '../lib/security';
 import { btnPrimary, inputCls } from './ui';
 
+export type PinScreenMode = 'setup' | 'unlock' | 'migrate_pin';
+
 export function PinLockScreen({
+  mode = 'unlock',
   schoolName,
-  pinHash,
-  onUnlock,
+  needsMigration = false,
+  onSubmitPin,
 }: {
+  mode?: PinScreenMode;
   schoolName: string;
-  pinHash: string;
-  onUnlock: () => void;
+  needsMigration?: boolean;
+  onSubmitPin: (pin: string) => Promise<void>;
 }) {
   const [pin, setPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
   const [showPin, setShowPin] = useState(false);
   const [error, setError] = useState('');
-  const [checking, setChecking] = useState(false);
+  const [busy, setBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    setPin('');
+    setConfirmPin('');
+    setError('');
     inputRef.current?.focus();
-  }, []);
+  }, [mode]);
+
+  const title =
+    mode === 'setup'
+      ? 'Atur PIN Brankas SiapBK'
+      : mode === 'migrate_pin'
+        ? 'Verifikasi PIN & Aktifkan Enkripsi'
+        : 'Brankas Kerahasiaan BK';
+
+  const subtitle =
+    mode === 'setup'
+      ? needsMigration
+        ? 'Database lama ditemukan tanpa PIN. Buat PIN 6 digit untuk mengenkripsi penuh seluruh data konseli secara aman tanpa menghapus data lama.'
+        : 'Buat PIN 6 digit untuk mengenkripsi penuh database SQLite lokal Anda (SQLCipher + Argon2id).'
+      : mode === 'migrate_pin'
+        ? `${schoolName || 'SiapBK Desktop'} — Masukkan PIN 6 digit lama Anda untuk memverifikasi identitas dan mengenkripsi database secara aman.`
+        : `${schoolName || 'SiapBK Desktop'} — Masukkan PIN 6 digit untuk mendekripsi dan membuka data konseli.`;
+
+  const submitLabel =
+    mode === 'setup'
+      ? busy
+        ? 'Mengenkripsi Database...'
+        : 'Buat PIN & Enkripsi Database'
+      : mode === 'migrate_pin'
+        ? busy
+          ? 'Memverifikasi & Mengenkripsi...'
+          : 'Verifikasi & Enkripsi Database'
+        : busy
+          ? 'Membuka Brankas...'
+          : 'Buka Aplikasi';
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
-    setChecking(true);
+    const cleanPin = pin.trim();
+    if (!isValidPinFormat(cleanPin)) {
+      setError('PIN harus terdiri dari tepat 6 digit angka.');
+      return;
+    }
+    if (mode === 'setup' && cleanPin !== confirmPin.trim()) {
+      setError('Konfirmasi PIN tidak cocok.');
+      return;
+    }
+
+    setBusy(true);
     try {
-      const ok = await verifyPin(pin.trim(), pinHash);
-      if (ok) {
-        setPin('');
-        onUnlock();
-      } else {
-        setError('PIN tidak sesuai. Periksa kembali 6 digit PIN Guru BK Anda.');
-      }
+      await onSubmitPin(cleanPin);
+      setPin('');
+      setConfirmPin('');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'PIN tidak sesuai atau gagal memproses kunci database.',
+      );
     } finally {
-      setChecking(false);
+      setBusy(false);
     }
   }
 
@@ -43,17 +92,19 @@ export function PinLockScreen({
     <main className="flex min-h-screen items-center justify-center bg-[#F8FAFC] p-6">
       <section className="w-full max-w-md rounded-2xl border border-[#E2E8F0] bg-white p-8 shadow-xl">
         <div className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#F0FDFA] text-[#0F766E] ring-1 ring-[#99F6E4]">
-          <Lock className="h-7 w-7" aria-hidden="true" />
+          {mode === 'setup' ? (
+            <KeyRound className="h-7 w-7" aria-hidden="true" />
+          ) : (
+            <Lock className="h-7 w-7" aria-hidden="true" />
+          )}
         </div>
-        <h1 className="text-center text-xl font-bold text-[#0F172A]">Brankas Kerahasiaan BK</h1>
-        <p className="mt-1.5 text-center text-sm text-[#475569]">
-          {schoolName || 'SiapBK Desktop'} — Masukkan PIN 6 digit untuk membuka data konseli.
-        </p>
+        <h1 className="text-center text-xl font-bold text-[#0F172A]">{title}</h1>
+        <p className="mt-1.5 text-center text-sm leading-relaxed text-[#475569]">{subtitle}</p>
 
         <form onSubmit={handleSubmit} className="mt-6 space-y-4">
           <div>
             <label htmlFor="unlock-pin" className="mb-1.5 block text-xs font-semibold text-[#334155]">
-              PIN Keamanan (6 Digit)
+              {mode === 'setup' ? 'Buat PIN Baru (6 Digit)' : 'PIN Keamanan (6 Digit)'}
             </label>
             <div className="relative">
               <input
@@ -62,7 +113,7 @@ export function PinLockScreen({
                 type={showPin ? 'text' : 'password'}
                 inputMode="numeric"
                 maxLength={6}
-                autoComplete="current-password"
+                autoComplete={mode === 'setup' ? 'new-password' : 'current-password'}
                 value={pin}
                 onChange={(e) => {
                   setPin(e.target.value.replace(/\D/g, '').slice(0, 6));
@@ -82,21 +133,54 @@ export function PinLockScreen({
                 {showPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
               </button>
             </div>
-            {error && (
-              <p id="unlock-pin-error" role="alert" className="mt-1.5 text-xs font-medium text-[#DC2626]">
-                {error}
-              </p>
-            )}
           </div>
 
-          <button type="submit" disabled={checking} className={`${btnPrimary} w-full py-2.5`}>
+          {mode === 'setup' && (
+            <div>
+              <label htmlFor="setup-confirm-pin" className="mb-1.5 block text-xs font-semibold text-[#334155]">
+                Konfirmasi PIN (6 Digit)
+              </label>
+              <input
+                id="setup-confirm-pin"
+                type={showPin ? 'text' : 'password'}
+                inputMode="numeric"
+                maxLength={6}
+                autoComplete="new-password"
+                value={confirmPin}
+                onChange={(e) => {
+                  setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 6));
+                  if (error) setError('');
+                }}
+                placeholder="••••••"
+                aria-invalid={Boolean(error)}
+                className={`${inputCls} text-center text-lg tracking-[0.4em] tabular-nums`}
+              />
+            </div>
+          )}
+
+          {error && (
+            <p id="unlock-pin-error" role="alert" className="text-xs font-medium text-[#DC2626]">
+              {error}
+            </p>
+          )}
+
+          <button type="submit" disabled={busy} className={`${btnPrimary} w-full py-2.5`}>
             <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-            <span>{checking ? 'Memverifikasi...' : 'Buka Aplikasi'}</span>
+            <span>{submitLabel}</span>
           </button>
         </form>
 
         <p className="mt-5 text-center text-xs text-[#64748B]">
-          Pintasan kunci cepat kapan saja: <kbd className="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px]">Ctrl + L</kbd>
+          {mode === 'setup' ? (
+            'Simpan PIN dengan aman. Tanpa PIN dan siapbk.salt, file database terenkripsi tidak dapat dibuka.'
+          ) : (
+            <>
+              Pintasan kunci cepat kapan saja:{' '}
+              <kbd className="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px]">
+                Ctrl + L
+              </kbd>
+            </>
+          )}
         </p>
       </section>
     </main>

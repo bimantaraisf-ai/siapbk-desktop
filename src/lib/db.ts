@@ -1,8 +1,18 @@
-import Database from '@tauri-apps/plugin-sql';
+import { invoke } from '@tauri-apps/api/core';
 
 export interface SqlExecutor {
   execute(query: string, bindValues?: unknown[]): Promise<{ rowsAffected: number; lastInsertId?: number }>;
   select<T>(query: string, bindValues?: unknown[]): Promise<T>;
+}
+
+export interface DbStatus {
+  initialized: boolean;
+  encrypted: boolean;
+  unlocked: boolean;
+  needsMigration: boolean;
+  hasLegacyPin: boolean;
+  schoolName: string;
+  dbDir: string;
 }
 
 const STORAGE_KEY = 'siapbk_browser_db_v1';
@@ -397,13 +407,75 @@ export function createBrowserLocalDb(storageKey = STORAGE_KEY): SqlExecutor {
   };
 }
 
+function normalizeBindValues(bindValues?: unknown[]): unknown[] {
+  if (!bindValues) return [];
+  return bindValues.map((value) => (value === undefined ? null : value));
+}
+
+export async function getDbStatus(): Promise<DbStatus> {
+  if (isTauriRuntime()) {
+    return invoke<DbStatus>('db_status');
+  }
+  return {
+    initialized: true,
+    encrypted: false,
+    unlocked: true,
+    needsMigration: false,
+    hasLegacyPin: false,
+    schoolName: '',
+    dbDir: 'localStorage',
+  };
+}
+
+export async function setupDbPin(pin: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('db_setup_pin', { pin });
+  }
+}
+
+export async function unlockDb(pin: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('db_unlock', { pin });
+  }
+}
+
+export async function lockDb(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('db_lock');
+  }
+}
+
+export async function verifyDbPin(pin: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('db_verify_pin', { pin });
+  }
+  return false;
+}
+
+export async function changeDbPin(currentPin: string, newPin: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('db_change_pin', { currentPin, newPin });
+  }
+}
+
 export async function getDb(): Promise<SqlExecutor> {
   if (!dbPromise) {
     dbPromise = (async () => {
       if (isTauriRuntime()) {
-        const db = await Database.load('sqlite:siapbk.db');
-        await db.execute('PRAGMA foreign_keys = ON;');
-        return db;
+        return {
+          execute(query: string, bindValues?: unknown[]) {
+            return invoke<{ rowsAffected: number; lastInsertId?: number }>('db_execute', {
+              query,
+              bindValues: normalizeBindValues(bindValues),
+            });
+          },
+          select<T>(query: string, bindValues?: unknown[]) {
+            return invoke<T>('db_select', {
+              query,
+              bindValues: normalizeBindValues(bindValues),
+            });
+          },
+        };
       }
       return createBrowserLocalDb();
     })();

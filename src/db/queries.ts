@@ -1,4 +1,4 @@
-import type { SqlExecutor } from '../db/client';
+import { isTauriRuntime, type SqlExecutor } from '../db/client';
 import { computeAkpdScores } from '../lib/bkLogic';
 import type {
   AkpdQuestionRow,
@@ -708,6 +708,9 @@ export async function restoreAllTables(db: SqlExecutor, snapshot: BackupSnapshot
   const previous = await exportAllTables(db);
   try {
     await writeBackupSnapshot(db, snapshot);
+    if (isTauriRuntime()) {
+      await updatePinHash(db, 'encrypted:argon2id');
+    }
   } catch (err) {
     await writeBackupSnapshot(db, previous).catch(() => {});
     throw err;

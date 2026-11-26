@@ -1,3 +1,5 @@
+import { isTauriRuntime, verifyDbPin } from './db';
+
 const PIN_SALT = 'siapbk-desktop-pin-v1:';
 const BACKUP_MAGIC = 'SIAPBK-BACKUP-V1';
 
@@ -15,6 +17,10 @@ export async function hashPin(pin: string): Promise<string> {
 }
 
 export async function verifyPin(pin: string, expectedHash: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    if (!pin) return false;
+    return verifyDbPin(pin);
+  }
   if (!expectedHash) return true;
   if (!isValidPinFormat(pin)) return false;
   const candidate = await hashPin(pin);

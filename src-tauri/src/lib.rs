@@ -1,4 +1,4 @@
-use tauri_plugin_sql::{Migration, MigrationKind};
+mod db;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -20,22 +20,21 @@ pub fn run() {
         }
     }
 
-    let migrations = vec![Migration {
-        version: 1,
-        description: "initial_siapbk_schema",
-        sql: include_str!("../migrations/001_initial.sql"),
-        kind: MigrationKind::Up,
-    }];
-
     tauri::Builder::default()
+        .manage(db::DbState::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
-        .plugin(
-            tauri_plugin_sql::Builder::new()
-                .add_migrations("sqlite:siapbk.db", migrations)
-                .build(),
-        )
         .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            db::db_status,
+            db::db_setup_pin,
+            db::db_unlock,
+            db::db_lock,
+            db::db_verify_pin,
+            db::db_change_pin,
+            db::db_select,
+            db::db_execute,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

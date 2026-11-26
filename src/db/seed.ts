@@ -1,7 +1,8 @@
 import { AKPD_BANK_SOAL } from '../data/bkInstruments';
-import type { SqlExecutor } from './client';
+import { isTauriRuntime, type SqlExecutor } from './client';
 
 export async function seedDatabase(db: SqlExecutor): Promise<void> {
+  const initialPinMarker = isTauriRuntime() ? 'encrypted:argon2id' : '';
   await db.execute(
     `INSERT OR IGNORE INTO school_settings (
       id, department_name, school_name, npsn, education_level,
@@ -12,8 +13,9 @@ export async function seedDatabase(db: SqlExecutor): Promise<void> {
       1, '', 'SMA Negeri 1 Nusantara', '', 'SMA',
       '', '', '', '',
       '', '', '',
-      '[]', '', 5, 0
+      '[]', $1, 5, 0
     );`,
+    [initialPinMarker],
   );
 
   for (const item of AKPD_BANK_SOAL) {

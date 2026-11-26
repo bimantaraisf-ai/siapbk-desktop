@@ -21,7 +21,7 @@ import {
   inputCls,
   labelCls,
 } from '../components/ui';
-import type { SqlExecutor } from '../db/client';
+import { changeDbPin, isTauriRuntime, type SqlExecutor } from '../db/client';
 import {
   exportAllTables,
   restoreAllTables,
@@ -150,16 +150,12 @@ export function SettingsPage({
     }
   }
 
+  const tauriEncrypted = isTauriRuntime();
+  const hasActivePin = tauriEncrypted || Boolean(settings.pin_hash);
+
   async function handleSavePin(e: React.FormEvent) {
     e.preventDefault();
     setPinError('');
-    if (settings.pin_hash) {
-      const ok = await verifyPin(currentPin, settings.pin_hash);
-      if (!ok) {
-        setPinError('PIN lama tidak sesuai.');
-        return;
-      }
-    }
     if (!isValidPinFormat(newPin)) {
       setPinError('PIN baru harus tepat 6 digit angka.');
       return;
@@ -168,16 +164,41 @@ export function SettingsPage({
       setPinError('Konfirmasi PIN tidak cocok.');
       return;
     }
-    const hashed = await hashPin(newPin);
-    await updatePinHash(db, hashed);
-    await onSettingsChanged();
-    setCurrentPin('');
-    setNewPin('');
-    setConfirmPin('');
-    notify('success', 'PIN keamanan 6 digit berhasil diperbarui.');
+    try {
+      if (tauriEncrypted) {
+        if (!isValidPinFormat(currentPin)) {
+          setPinError('Masukkan 6 digit PIN saat ini.');
+          return;
+        }
+        await changeDbPin(currentPin, newPin);
+      } else {
+        if (settings.pin_hash) {
+          const ok = await verifyPin(currentPin, settings.pin_hash);
+          if (!ok) {
+            setPinError('PIN lama tidak sesuai.');
+            return;
+          }
+        }
+        const hashed = await hashPin(newPin);
+        await updatePinHash(db, hashed);
+      }
+      await onSettingsChanged();
+      setCurrentPin('');
+      setNewPin('');
+      setConfirmPin('');
+      notify(
+        'success',
+        tauriEncrypted
+          ? 'PIN & kunci enkripsi SQLCipher berhasil diperbarui.'
+          : 'PIN keamanan 6 digit berhasil diperbarui.',
+      );
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : 'Gagal memperbarui PIN.');
+    }
   }
 
   async function handleDisablePin() {
+    if (tauriEncrypted) return;
     setPinError('');
     if (settings.pin_hash) {
       const ok = await verifyPin(currentPin, settings.pin_hash);
@@ -242,7 +263,7 @@ export function SettingsPage({
         title="Pengaturan Sekolah, Konselor & Brankas Keamanan"
         subtitle="Modul 1 — Data kop otomatis terpasang pada RPL, Prota/Promes, dan seluruh dokumen resmi."
         actions={
-          settings.pin_hash ? (
+          hasActivePin ? (
             <button type="button" onClick={onLockNow} className={btnSecondary}>
               <Lock className="h-4 w-4" aria-hidden="true" />
               <span>Kunci Layar (Ctrl+L)</span>
@@ -530,17 +551,19 @@ export function SettingsPage({
                 <KeyRound className="h-5 w-5 text-[#0F766E]" aria-hidden="true" />
                 <h2 className="text-base font-semibold text-[#0F172A]">1.2 PIN Keamanan & Panic Lock</h2>
               </div>
-              <StatusBadge tone={settings.pin_hash ? 'success' : 'warning'}>
-                {settings.pin_hash ? 'PIN Aktif' : 'Belum Diatur'}
+              <StatusBadge tone={hasActivePin ? 'success' : 'warning'}>
+                {tauriEncrypted ? 'Enkripsi Aktif' : hasActivePin ? 'PIN Aktif' : 'Belum Diatur'}
               </StatusBadge>
             </div>
             <p className="text-xs leading-relaxed text-[#475569]">
-              Melindungi asas kerahasiaan konseli dengan hash SHA-256 lokal, auto-lock saat idle, dan pintasan{' '}
+              {tauriEncrypted
+                ? 'Melindungi enkripsi penuh database SQLCipher (Argon2id) & kerahasiaan konseli, auto-lock saat idle, dan pintasan '
+                : 'Melindungi asas kerahasiaan konseli dengan hash SHA-256 lokal, auto-lock saat idle, dan pintasan '}
               <kbd className="rounded border border-slate-300 bg-slate-100 px-1 font-mono">Ctrl+L</kbd>.
             </p>
 
             <form onSubmit={handleSavePin} className="mt-4 space-y-3">
-              {settings.pin_hash && (
+              {hasActivePin && (
                 <div>
                   <label htmlFor="old-pin" className={labelCls}>PIN Saat Ini</label>
                   <input
@@ -589,9 +612,9 @@ export function SettingsPage({
               <div className="flex flex-wrap gap-2 pt-1">
                 <button type="submit" className={`${btnPrimary} flex-1`}>
                   <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                  <span>{settings.pin_hash ? 'Ubah PIN' : 'Aktifkan PIN'}</span>
+                  <span>{hasActivePin ? 'Ubah PIN' : 'Aktifkan PIN'}</span>
                 </button>
-                {settings.pin_hash && (
+                {!tauriEncrypted && settings.pin_hash && (
                   <button type="button" onClick={handleDisablePin} className={btnDanger}>
                     Nonaktifkan
                   </button>

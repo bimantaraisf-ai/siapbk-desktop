@@ -11,13 +11,23 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react';
-import { PinLockScreen } from './components/PinLockScreen';
+import { PinLockScreen, type PinScreenMode } from './components/PinLockScreen';
 import {
   Card,
   ToastRegion,
   type ToastNotice,
 } from './components/ui';
-import { getDb, isTauriRuntime, type SqlExecutor } from './db/client';
+import {
+  getDb,
+  getDbStatus,
+  isTauriRuntime,
+  lockDb,
+  setupDbPin,
+  unlockDb,
+  type DbStatus,
+  type SqlExecutor,
+} from './db/client';
+import { verifyPin } from './lib/security';
 import {
   getSchoolSettings,
   listAkpdQuestions,
@@ -77,6 +87,7 @@ const SIDEBAR_ITEMS: Array<{
 
 export function App() {
   const [db, setDb] = useState<SqlExecutor | null>(null);
+  const [dbStatus, setDbStatus] = useState<DbStatus | null>(null);
   const [bootError, setBootError] = useState('');
   const [loading, setLoading] = useState(true);
 
@@ -158,16 +169,39 @@ export function App() {
     return cfg;
   }, []);
 
+  const openAndLoadDatabase = useCallback(async () => {
+    const executor = await getDb();
+    await seedDatabase(executor);
+    const cfg = await loadAllData(executor);
+    setDb(executor);
+    return cfg;
+  }, [loadAllData]);
+
+  const lockApp = useCallback(async () => {
+    setLocked(true);
+    setSensitiveUnlocked(false);
+    if (isTauriRuntime()) {
+      await lockDb().catch(() => {});
+      const status = await getDbStatus().catch(() => null);
+      if (status) setDbStatus(status);
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const executor = await getDb();
-        await seedDatabase(executor);
-        const cfg = await loadAllData(executor);
+        const status = await getDbStatus();
         if (!active) return;
-        setDb(executor);
-        if (cfg.pin_hash) {
+        setDbStatus(status);
+        if (isTauriRuntime() && !status.unlocked) {
+          setLocked(true);
+          setSensitiveUnlocked(false);
+          return;
+        }
+        const cfg = await openAndLoadDatabase();
+        if (!active) return;
+        if (!isTauriRuntime() && cfg.pin_hash) {
           setLocked(true);
           setSensitiveUnlocked(false);
         }
@@ -182,31 +216,29 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [loadAllData]);
+  }, [openAndLoadDatabase]);
 
   // Pintasan Panic Lock Ctrl + L & Idle Auto-Lock
   useEffect(() => {
-    if (!settings?.pin_hash || locked) return;
-
-    const lockApp = () => {
-      setLocked(true);
-      setSensitiveUnlocked(false);
-    };
+    const pinActive = isTauriRuntime() || Boolean(settings?.pin_hash);
+    if (!pinActive || locked) return;
 
     const handleKey = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.key.toLowerCase() === 'l') {
         e.preventDefault();
-        lockApp();
+        void lockApp();
       }
     };
     window.addEventListener('keydown', handleKey);
 
     let idleHandle: number | null = null;
-    const minutes = settings.auto_lock_minutes;
+    const minutes = settings?.auto_lock_minutes ?? 5;
     const resetIdle = () => {
       if (idleHandle) window.clearTimeout(idleHandle);
       if (minutes > 0) {
-        idleHandle = window.setTimeout(lockApp, minutes * 60_000);
+        idleHandle = window.setTimeout(() => {
+          void lockApp();
+        }, minutes * 60_000);
       }
     };
 
@@ -224,7 +256,7 @@ export function App() {
       window.removeEventListener('keydown', resetIdle);
       if (idleHandle) window.clearTimeout(idleHandle);
     };
-  }, [settings?.pin_hash, settings?.auto_lock_minutes, locked]);
+  }, [settings?.pin_hash, settings?.auto_lock_minutes, locked, lockApp]);
 
   const warnings = useMemo(
     () =>
@@ -259,29 +291,63 @@ export function App() {
     );
   }
 
-  if (bootError || !db || !settings) {
+  if (bootError) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-[#F8FAFC] p-6">
         <Card className="max-w-lg p-6">
           <h1 className="text-lg font-bold text-[#0F172A]">Gagal Memuat Aplikasi</h1>
-          <p className="mt-2 text-sm leading-relaxed text-[#475569]">
-            {bootError || 'Database tidak dapat diakses.'}
-          </p>
+          <p className="mt-2 text-sm leading-relaxed text-[#475569]">{bootError}</p>
         </Card>
       </main>
     );
   }
 
-  if (locked && settings.pin_hash) {
+  const tauriMode = isTauriRuntime();
+  const pinScreenMode: PinScreenMode =
+    tauriMode && dbStatus && (!dbStatus.initialized || (dbStatus.needsMigration && !dbStatus.hasLegacyPin))
+      ? 'setup'
+      : tauriMode && dbStatus?.needsMigration && dbStatus.hasLegacyPin
+        ? 'migrate_pin'
+        : 'unlock';
+
+  if (locked && (tauriMode || settings?.pin_hash)) {
     return (
       <PinLockScreen
-        schoolName={settings.school_name}
-        pinHash={settings.pin_hash}
-        onUnlock={() => {
+        mode={pinScreenMode}
+        schoolName={settings?.school_name || dbStatus?.schoolName || ''}
+        needsMigration={Boolean(dbStatus?.needsMigration)}
+        onSubmitPin={async (pin) => {
+          if (tauriMode) {
+            if (pinScreenMode === 'setup') {
+              await setupDbPin(pin);
+            } else {
+              await unlockDb(pin);
+            }
+            setDbStatus(await getDbStatus());
+            await openAndLoadDatabase();
+          } else {
+            const ok = await verifyPin(pin, settings?.pin_hash ?? '');
+            if (!ok) {
+              throw new Error('PIN tidak sesuai. Periksa kembali 6 digit PIN Guru BK Anda.');
+            }
+          }
           setLocked(false);
           setSensitiveUnlocked(true);
         }}
       />
+    );
+  }
+
+  if (!db || !settings) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#F8FAFC] p-6">
+        <Card className="max-w-lg p-6">
+          <h1 className="text-lg font-bold text-[#0F172A]">Gagal Memuat Aplikasi</h1>
+          <p className="mt-2 text-sm leading-relaxed text-[#475569]">
+            Database tidak dapat diakses.
+          </p>
+        </Card>
+      </main>
     );
   }
 
@@ -350,13 +416,10 @@ export function App() {
         </nav>
 
         <div className="border-t border-[#E2E8F0] p-3">
-          {settings.pin_hash ? (
+          {tauriMode || settings.pin_hash ? (
             <button
               type="button"
-              onClick={() => {
-                setLocked(true);
-                setSensitiveUnlocked(false);
-              }}
+              onClick={() => void lockApp()}
               className="flex w-full items-center justify-between rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold text-[#0F172A] transition hover:bg-slate-100"
             >
               <span className="flex items-center gap-2">
@@ -505,10 +568,7 @@ export function App() {
               db={db}
               settings={settings}
               onSettingsChanged={reloadAll}
-              onLockNow={() => {
-                setLocked(true);
-                setSensitiveUnlocked(false);
-              }}
+              onLockNow={() => void lockApp()}
               notify={notify}
             />
           )}

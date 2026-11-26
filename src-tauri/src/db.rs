@@ -1,0 +1,1031 @@
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use rightkit_db::rusqlite::types::{Value as SqlValue, ValueRef};
+use rightkit_db::rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
+use serde_json::{Map, Number, Value as JsonValue};
+use sha2::{Digest as _, Sha256};
+use tauri::{AppHandle, Manager, State};
+use zeroize::{Zeroize as _, Zeroizing};
+
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const LEGACY_PIN_PREFIX: &str = "siapbk-desktop-pin-v1:";
+const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
+const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
+
+#[derive(Clone)]
+pub struct DbPaths {
+    pub db_path: PathBuf,
+    pub salt_path: PathBuf,
+}
+
+impl DbPaths {
+    pub fn from_dir(dir: &Path) -> Self {
+        Self {
+            db_path: dir.join("siapbk.db"),
+            salt_path: dir.join("siapbk.salt"),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DbState {
+    conn: Mutex<Option<Connection>>,
+}
+
+impl DbState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbStatusResponse {
+    pub initialized: bool,
+    pub encrypted: bool,
+    pub unlocked: bool,
+    pub needs_migration: bool,
+    pub has_legacy_pin: bool,
+    pub school_name: String,
+    pub db_dir: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteResult {
+    pub rows_affected: u64,
+    pub last_insert_id: i64,
+}
+
+struct LegacyInspection {
+    has_pin: bool,
+    pin_hash: Zeroizing<String>,
+    school_name: String,
+}
+
+pub fn resolve_db_paths(app: &AppHandle) -> Result<DbPaths, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "Direktori data aplikasi tidak tersedia.".to_string())?;
+
+    let primary_db = data_dir.join("siapbk.db");
+    if !primary_db.exists()
+        && let Ok(cfg_dir) = app.path().app_config_dir()
+        && cfg_dir != data_dir
+        && cfg_dir.join("siapbk.db").exists()
+    {
+        return Ok(DbPaths::from_dir(&cfg_dir));
+    }
+
+    fs::create_dir_all(&data_dir)
+        .map_err(|_| "Gagal menyiapkan direktori database lokal.".to_string())?;
+    Ok(DbPaths::from_dir(&data_dir))
+}
+
+fn temp_sibling(base: &Path, suffix: &str) -> PathBuf {
+    let name = base
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("siapbk");
+    base.with_file_name(format!("{name}.{suffix}"))
+}
+
+fn validate_pin(pin: &str) -> Result<(), String> {
+    if pin.trim().len() < 4 {
+        return Err("PIN / sandi keamanan minimal 4 karakter.".to_string());
+    }
+    Ok(())
+}
+
+fn is_plaintext_sqlite(db_path: &Path) -> Result<bool, String> {
+    if !db_path.exists() {
+        return Ok(false);
+    }
+    let meta = fs::metadata(db_path)
+        .map_err(|_| "Gagal memeriksa metadata file database.".to_string())?;
+    if meta.len() < SQLITE_MAGIC.len() as u64 {
+        return Ok(false);
+    }
+    let mut file =
+        fs::File::open(db_path).map_err(|_| "Gagal membuka file database untuk pemeriksaan.".to_string())?;
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header)
+        .map_err(|_| "Gagal membaca header database.".to_string())?;
+    Ok(&header == SQLITE_MAGIC)
+}
+
+fn db_file_initialized(paths: &DbPaths) -> Result<bool, String> {
+    if !paths.db_path.exists() {
+        return Ok(false);
+    }
+    let meta = fs::metadata(&paths.db_path)
+        .map_err(|_| "Gagal memeriksa ukuran file database.".to_string())?;
+    Ok(!(meta.len() == 0 && !paths.salt_path.exists()))
+}
+
+fn generate_salt() -> Result<[u8; 16], String> {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt)
+        .map_err(|_| "Gagal menghasilkan salt acak dari sistem operasi.".to_string())?;
+    Ok(salt)
+}
+
+fn read_salt(salt_path: &Path) -> Result<[u8; 16], String> {
+    if !salt_path.exists() {
+        return Err(
+            "Berkas salt enkripsi (siapbk.salt) tidak ditemukan di folder data. Pastikan siapbk.db dan siapbk.salt berada bersama."
+                .to_string(),
+        );
+    }
+    let bytes = fs::read(salt_path).map_err(|_| "Gagal membaca berkas siapbk.salt.".to_string())?;
+    if bytes.len() != 16 {
+        return Err("Format berkas siapbk.salt tidak valid.".to_string());
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&bytes);
+    Ok(salt)
+}
+
+fn write_salt_atomic(salt_path: &Path, salt: &[u8; 16]) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let tmp_path = temp_sibling(salt_path, "tmp");
+    {
+        let mut file = fs::File::create(&tmp_path)
+            .map_err(|_| "Gagal membuat berkas sementara siapbk.salt.".to_string())?;
+        file.write_all(salt)
+            .map_err(|_| "Gagal menulis siapbk.salt.".to_string())?;
+        file.sync_all()
+            .map_err(|_| "Gagal menyinkronkan siapbk.salt ke disk.".to_string())?;
+    }
+    if salt_path.exists() {
+        let bak_path = temp_sibling(salt_path, "bak");
+        let _ = fs::remove_file(&bak_path);
+        fs::rename(salt_path, &bak_path)
+            .map_err(|_| "Gagal mengganti berkas siapbk.salt lama.".to_string())?;
+        if let Err(err) = fs::rename(&tmp_path, salt_path) {
+            let _ = fs::rename(&bak_path, salt_path);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Gagal menyimpan siapbk.salt baru: {err}"));
+        }
+        let _ = fs::remove_file(&bak_path);
+    } else {
+        fs::rename(&tmp_path, salt_path).map_err(|_| "Gagal menyimpan siapbk.salt.".to_string())?;
+    }
+    Ok(())
+}
+
+fn derive_key_hex(pin: &str, salt: &[u8; 16]) -> Result<Zeroizing<String>, String> {
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::default());
+    let mut raw_key = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(pin.as_bytes(), salt, raw_key.as_mut())
+        .map_err(|_| "Gagal menurunkan kunci enkripsi Argon2id.".to_string())?;
+
+    let mut hex_key = Zeroizing::new(String::with_capacity(64));
+    for byte in raw_key.iter() {
+        let _ = write!(&mut *hex_key, "{byte:02x}");
+    }
+    Ok(hex_key)
+}
+
+fn apply_key_pragma(conn: &Connection, pragma_name: &str, hex_key: &str) -> Result<(), String> {
+    let stmt = Zeroizing::new(format!("PRAGMA {pragma_name} = \"x'{hex_key}'\";"));
+    conn.execute_batch(&stmt)
+        .map_err(|_| "Gagal menerapkan kunci enkripsi SQLCipher.".to_string())
+}
+
+fn verify_hex_key_opens(db_path: &Path, hex_key: &str) -> Result<bool, String> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| "Gagal membuka database terenkripsi.".to_string())?;
+    apply_key_pragma(&conn, "key", hex_key)?;
+    let readable = conn
+        .query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get::<_, i64>(0))
+        .is_ok();
+    Ok(readable)
+}
+
+fn legacy_pin_digest(pin: &str) -> Zeroizing<String> {
+    let mut input = Zeroizing::new(String::with_capacity(LEGACY_PIN_PREFIX.len() + pin.len()));
+    input.push_str(LEGACY_PIN_PREFIX);
+    input.push_str(pin);
+    let digest = Sha256::digest(input.as_bytes());
+    let mut hex = Zeroizing::new(String::with_capacity(64));
+    for byte in digest {
+        let _ = write!(&mut *hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn inspect_legacy_plaintext(db_path: &Path) -> Result<LegacyInspection, String> {
+    let conn = Connection::open(db_path)
+        .map_err(|_| "Gagal membaca metadata database lama.".to_string())?;
+    let has_settings_table: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'school_settings';",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    if !has_settings_table {
+        return Ok(LegacyInspection {
+            has_pin: false,
+            pin_hash: Zeroizing::new(String::new()),
+            school_name: String::new(),
+        });
+    }
+
+    let row = conn.query_row(
+        "SELECT school_name, pin_hash FROM school_settings WHERE id = 1 LIMIT 1;",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    );
+
+    match row {
+        Ok((school_name, pin_hash)) => {
+            let trimmed = pin_hash.trim().to_string();
+            let has_pin = !trimmed.is_empty();
+            Ok(LegacyInspection {
+                has_pin,
+                pin_hash: Zeroizing::new(trimmed),
+                school_name,
+            })
+        }
+        Err(_) => Ok(LegacyInspection {
+            has_pin: false,
+            pin_hash: Zeroizing::new(String::new()),
+            school_name: String::new(),
+        }),
+    }
+}
+
+fn cleanup_temp_artifacts(paths: &DbPaths) {
+    for suffix in ["enc.tmp", "plain.bak", "old.tmp", "fresh.tmp"] {
+        let _ = fs::remove_file(temp_sibling(&paths.db_path, suffix));
+    }
+    let _ = fs::remove_file(temp_sibling(&paths.salt_path, "tmp"));
+    let _ = fs::remove_file(temp_sibling(&paths.salt_path, "bak"));
+}
+
+fn cleanup_plaintext_sidecars(db_path: &Path) {
+    let base = db_path.to_string_lossy();
+    for ext in ["-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(PathBuf::from(format!("{base}{ext}")));
+    }
+}
+
+fn mark_encrypted_pin_if_settings_exist(conn: &Connection) {
+    let has_settings: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'school_settings';",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_settings {
+        let _ = conn.execute(
+            "UPDATE school_settings SET pin_hash = ?1 WHERE id = 1;",
+            [ENCRYPTED_PIN_MARKER],
+        );
+    }
+}
+
+fn open_verified_encrypted_conn(db_path: &Path, hex_key: &str) -> Result<Connection, String> {
+    let conn = Connection::open(db_path)
+        .map_err(|_| "Gagal membuka berkas database terenkripsi.".to_string())?;
+    apply_key_pragma(&conn, "key", hex_key)?;
+    conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get::<_, i64>(0))
+        .map_err(|_| "PIN keamanan salah atau database tidak dapat didekripsi.".to_string())?;
+    conn.execute_batch(INITIAL_SCHEMA_SQL)
+        .map_err(|_| "Gagal memastikan skema database SiapBK.".to_string())?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|_| "Gagal mengaktifkan integritas relasi SQLite.".to_string())?;
+    mark_encrypted_pin_if_settings_exist(&conn);
+    Ok(conn)
+}
+
+fn migrate_plaintext_db(paths: &DbPaths, pin: &str) -> Result<Connection, String> {
+    let plain_bak = temp_sibling(&paths.db_path, "plain.bak");
+    let enc_tmp = temp_sibling(&paths.db_path, "enc.tmp");
+    let old_tmp = temp_sibling(&paths.db_path, "old.tmp");
+    let _ = fs::remove_file(&enc_tmp);
+    let _ = fs::remove_file(&old_tmp);
+
+    let expected_tables: i64 = {
+        let plain = Connection::open(&paths.db_path)
+            .map_err(|_| "Gagal membuka database lama untuk migrasi.".to_string())?;
+        let _ = plain.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;");
+        plain
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    };
+
+    fs::copy(&paths.db_path, &plain_bak)
+        .map_err(|_| "Gagal membuat cadangan sementara sebelum enkripsi.".to_string())?;
+
+    let salt = generate_salt()?;
+    let hex_key = derive_key_hex(pin, &salt)?;
+
+    let export_result = (|| -> Result<(), String> {
+        let plain = Connection::open(&paths.db_path)
+            .map_err(|_| "Gagal membuka database lama saat ekspor terenkripsi.".to_string())?;
+        let escaped_enc = enc_tmp.to_string_lossy().replace('\'', "''");
+        let attach_sql = Zeroizing::new(format!(
+            "ATTACH DATABASE '{escaped_enc}' AS encrypted KEY \"x'{}'\";",
+            *hex_key
+        ));
+        plain
+            .execute_batch(&attach_sql)
+            .map_err(|_| "Gagal membuat database sementara terenkripsi.".to_string())?;
+        plain
+            .execute_batch("SELECT sqlcipher_export('encrypted');")
+            .map_err(|_| "Gagal mengekspor data ke format terenkripsi SQLCipher.".to_string())?;
+        let user_version: i64 = plain
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if user_version != 0 {
+            plain
+                .execute_batch(&format!("PRAGMA encrypted.user_version = {user_version};"))
+                .map_err(|_| "Gagal menyalin versi skema database.".to_string())?;
+        }
+        plain
+            .execute_batch("DETACH DATABASE encrypted;")
+            .map_err(|_| "Gagal menutup file database terenkripsi sementara.".to_string())?;
+        Ok(())
+    })();
+
+    if let Err(err) = export_result {
+        let _ = fs::remove_file(&enc_tmp);
+        return Err(err);
+    }
+
+    if is_plaintext_sqlite(&enc_tmp)? {
+        let _ = fs::remove_file(&enc_tmp);
+        return Err("Verifikasi header enkripsi gagal; database tidak ditimpa.".to_string());
+    }
+
+    {
+        let verify_conn = open_verified_encrypted_conn(&enc_tmp, &hex_key).inspect_err(|_| {
+            let _ = fs::remove_file(&enc_tmp);
+        })?;
+        let migrated_tables: i64 = verify_conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if migrated_tables < expected_tables {
+            let _ = fs::remove_file(&enc_tmp);
+            return Err("Verifikasi jumlah tabel migrasi tidak sesuai.".to_string());
+        }
+    }
+
+    write_salt_atomic(&paths.salt_path, &salt)?;
+
+    fs::rename(&paths.db_path, &old_tmp)
+        .map_err(|_| "Gagal menyiapkan penggantian berkas database.".to_string())?;
+    if fs::rename(&enc_tmp, &paths.db_path).is_err() {
+        let _ = fs::rename(&old_tmp, &paths.db_path);
+        let _ = fs::remove_file(&enc_tmp);
+        return Err("Gagal mengganti database lama ke database terenkripsi.".to_string());
+    }
+
+    let final_conn = match open_verified_encrypted_conn(&paths.db_path, &hex_key) {
+        Ok(conn) => conn,
+        Err(err) => {
+            let _ = fs::remove_file(&paths.db_path);
+            let _ = fs::rename(&plain_bak, &paths.db_path);
+            let _ = fs::remove_file(&old_tmp);
+            return Err(err);
+        }
+    };
+
+    cleanup_plaintext_sidecars(&paths.db_path);
+    cleanup_temp_artifacts(paths);
+    Ok(final_conn)
+}
+
+pub fn inspect_status_with_paths(conn_unlocked: bool, paths: &DbPaths) -> Result<DbStatusResponse, String> {
+    let initialized = db_file_initialized(paths)?;
+    let db_dir = paths
+        .db_path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    if !initialized {
+        return Ok(DbStatusResponse {
+            initialized: false,
+            encrypted: false,
+            unlocked: false,
+            needs_migration: false,
+            has_legacy_pin: false,
+            school_name: String::new(),
+            db_dir,
+        });
+    }
+
+    if is_plaintext_sqlite(&paths.db_path)? {
+        let inspection = inspect_legacy_plaintext(&paths.db_path)?;
+        return Ok(DbStatusResponse {
+            initialized: true,
+            encrypted: false,
+            unlocked: false,
+            needs_migration: true,
+            has_legacy_pin: inspection.has_pin,
+            school_name: inspection.school_name,
+            db_dir,
+        });
+    }
+
+    Ok(DbStatusResponse {
+        initialized: true,
+        encrypted: true,
+        unlocked: conn_unlocked,
+        needs_migration: false,
+        has_legacy_pin: false,
+        school_name: String::new(),
+        db_dir,
+    })
+}
+
+pub fn setup_pin_with_paths(
+    slot: &mut Option<Connection>,
+    paths: &DbPaths,
+    mut pin: String,
+) -> Result<(), String> {
+    let res = (|| -> Result<(), String> {
+        validate_pin(&pin)?;
+
+        if db_file_initialized(paths)? {
+            if is_plaintext_sqlite(&paths.db_path)? {
+                let inspection = inspect_legacy_plaintext(&paths.db_path)?;
+                if inspection.has_pin {
+                    return Err(
+                        "Database lama sudah dilindungi PIN. Masukkan PIN lama Anda untuk memverifikasi dan mengaktifkan enkripsi."
+                            .to_string(),
+                    );
+                }
+                let conn = migrate_plaintext_db(paths, &pin)?;
+                *slot = Some(conn);
+                return Ok(());
+            }
+            return Err("Database terenkripsi sudah ada. Gunakan PIN untuk membuka kunci.".to_string());
+        }
+
+        let fresh_tmp = temp_sibling(&paths.db_path, "fresh.tmp");
+        let _ = fs::remove_file(&fresh_tmp);
+
+        let salt = generate_salt()?;
+        let hex_key = derive_key_hex(&pin, &salt)?;
+
+        {
+            let _ = open_verified_encrypted_conn(&fresh_tmp, &hex_key).inspect_err(|_| {
+                let _ = fs::remove_file(&fresh_tmp);
+            })?;
+        }
+
+        if is_plaintext_sqlite(&fresh_tmp)? {
+            let _ = fs::remove_file(&fresh_tmp);
+            return Err("Gagal memastikan header database terenkripsi.".to_string());
+        }
+
+        write_salt_atomic(&paths.salt_path, &salt)?;
+        if fs::rename(&fresh_tmp, &paths.db_path).is_err() {
+            let _ = fs::remove_file(&fresh_tmp);
+            return Err("Gagal menyimpan berkas database terenkripsi baru.".to_string());
+        }
+
+        let conn = open_verified_encrypted_conn(&paths.db_path, &hex_key)?;
+        cleanup_temp_artifacts(paths);
+        *slot = Some(conn);
+        Ok(())
+    })();
+    pin.zeroize();
+    res
+}
+
+pub fn unlock_with_paths(
+    slot: &mut Option<Connection>,
+    paths: &DbPaths,
+    mut pin: String,
+) -> Result<(), String> {
+    let res = (|| -> Result<(), String> {
+        validate_pin(&pin)?;
+        if !db_file_initialized(paths)? {
+            return Err("Database belum diinisialisasi. Buat PIN keamanan terlebih dahulu.".to_string());
+        }
+
+        if is_plaintext_sqlite(&paths.db_path)? {
+            let inspection = inspect_legacy_plaintext(&paths.db_path)?;
+            if inspection.has_pin {
+                let candidate = legacy_pin_digest(&pin);
+                if !constant_time_eq_bytes(candidate.as_bytes(), inspection.pin_hash.as_bytes()) {
+                    return Err(
+                        "PIN lama tidak sesuai. Migrasi dibatalkan agar data tetap aman.".to_string(),
+                    );
+                }
+            }
+            let conn = migrate_plaintext_db(paths, &pin)?;
+            *slot = Some(conn);
+            return Ok(());
+        }
+
+        let salt = read_salt(&paths.salt_path)?;
+        let hex_key = derive_key_hex(&pin, &salt)?;
+        let conn = open_verified_encrypted_conn(&paths.db_path, &hex_key)?;
+        cleanup_temp_artifacts(paths);
+        *slot = Some(conn);
+        Ok(())
+    })();
+    pin.zeroize();
+    res
+}
+
+pub fn lock_slot(slot: &mut Option<Connection>) {
+    if let Some(conn) = slot.take() {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        drop(conn);
+    }
+}
+
+pub fn verify_pin_with_paths(paths: &DbPaths, mut pin: String) -> Result<bool, String> {
+    let res = (|| -> Result<bool, String> {
+        if validate_pin(&pin).is_err() {
+            return Ok(false);
+        }
+        let salt = read_salt(&paths.salt_path)?;
+        let hex_key = derive_key_hex(&pin, &salt)?;
+        verify_hex_key_opens(&paths.db_path, &hex_key)
+    })();
+    pin.zeroize();
+    res
+}
+
+pub fn change_pin_with_paths(
+    slot: &mut Option<Connection>,
+    paths: &DbPaths,
+    mut current_pin: String,
+    mut new_pin: String,
+) -> Result<(), String> {
+    let res = (|| -> Result<(), String> {
+        validate_pin(&current_pin)?;
+        validate_pin(&new_pin)?;
+
+        let conn = slot
+            .as_mut()
+            .ok_or_else(|| "Buka kunci database terlebih dahulu sebelum mengganti PIN.".to_string())?;
+
+        // Pertahankan siapbk.salt tetap konsisten selama PRAGMA rekey untuk mencegah risiko inkonsistensi salt saat gangguan daya.
+        let salt = read_salt(&paths.salt_path)?;
+        let old_hex = derive_key_hex(&current_pin, &salt)?;
+        if !verify_hex_key_opens(&paths.db_path, &old_hex)? {
+            return Err("PIN saat ini tidak sesuai.".to_string());
+        }
+        drop(old_hex);
+
+        let new_hex = derive_key_hex(&new_pin, &salt)?;
+        apply_key_pragma(conn, "rekey", &new_hex)?;
+        mark_encrypted_pin_if_settings_exist(conn);
+
+        if !verify_hex_key_opens(&paths.db_path, &new_hex)? {
+            return Err("Verifikasi kunci baru setelah PRAGMA rekey gagal.".to_string());
+        }
+        Ok(())
+    })();
+    current_pin.zeroize();
+    new_pin.zeroize();
+    res
+}
+
+fn json_to_sql_value(value: JsonValue) -> Result<SqlValue, String> {
+    match value {
+        JsonValue::Null => Ok(SqlValue::Null),
+        JsonValue::Bool(b) => Ok(SqlValue::Integer(i64::from(b))),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(SqlValue::Integer(i))
+            } else if let Some(u) = n.as_u64() {
+                Ok(SqlValue::Integer(
+                    i64::try_from(u).map_err(|_| "Angka parameter SQL melebihi batas integer.".to_string())?,
+                ))
+            } else if let Some(f) = n.as_f64() {
+                Ok(SqlValue::Real(f))
+            } else {
+                Err("Parameter angka SQL tidak valid.".to_string())
+            }
+        }
+        JsonValue::String(s) => Ok(SqlValue::Text(s)),
+        JsonValue::Array(_) | JsonValue::Object(_) => serde_json::to_string(&value)
+            .map(SqlValue::Text)
+            .map_err(|_| "Gagal menserialisasi parameter SQL.".to_string()),
+    }
+}
+
+fn bind_json_params(
+    stmt: &mut rightkit_db::rusqlite::Statement<'_>,
+    bind_values: Vec<JsonValue>,
+) -> Result<(), String> {
+    for (idx, val) in bind_values.into_iter().enumerate() {
+        let sql_val = json_to_sql_value(val)?;
+        let param_name = format!("${}", idx + 1);
+        let slot_idx = stmt
+            .parameter_index(&param_name)
+            .map_err(|_| "Gagal membaca indeks parameter SQL.".to_string())?
+            .unwrap_or(idx + 1);
+        stmt.raw_bind_parameter(slot_idx, sql_val)
+            .map_err(|_| "Gagal mengikat parameter kueri SQL.".to_string())?;
+    }
+    Ok(())
+}
+
+fn sql_ref_to_json(val: ValueRef<'_>) -> JsonValue {
+    match val {
+        ValueRef::Null => JsonValue::Null,
+        ValueRef::Integer(i) => JsonValue::Number(Number::from(i)),
+        ValueRef::Real(f) => Number::from_f64(f)
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null),
+        ValueRef::Text(bytes) => JsonValue::String(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => JsonValue::Array(bytes.iter().copied().map(JsonValue::from).collect()),
+    }
+}
+
+pub fn select_on_conn(
+    conn: &Connection,
+    query: &str,
+    bind_values: Vec<JsonValue>,
+) -> Result<Vec<Map<String, JsonValue>>, String> {
+    let mut stmt = conn
+        .prepare(query)
+        .map_err(|err| format!("Gagal menyiapkan kueri SELECT: {err}"))?;
+    let col_names: Vec<String> = stmt
+        .column_names()
+        .map(ToString::to_string)
+        .collect();
+    bind_json_params(&mut stmt, bind_values)?;
+
+    let mut rows = stmt.raw_query();
+    let mut results = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| format!("Gagal membaca hasil kueri SELECT: {err}"))?
+    {
+        let mut obj = Map::with_capacity(col_names.len());
+        for (idx, name) in col_names.iter().enumerate() {
+            let val = row
+                .get_ref(idx)
+                .map_err(|err| format!("Gagal mengambil nilai kolom: {err}"))?;
+            obj.insert(name.clone(), sql_ref_to_json(val));
+        }
+        results.push(obj);
+    }
+    Ok(results)
+}
+
+pub fn execute_on_conn(
+    conn: &Connection,
+    query: &str,
+    bind_values: Vec<JsonValue>,
+) -> Result<ExecuteResult, String> {
+    let is_insert = query
+        .split_whitespace()
+        .next()
+        .is_some_and(|kw| kw.eq_ignore_ascii_case("INSERT"));
+    let mut stmt = conn
+        .prepare(query)
+        .map_err(|err| format!("Gagal menyiapkan perintah SQL: {err}"))?;
+    bind_json_params(&mut stmt, bind_values)?;
+    let rows_affected = stmt
+        .raw_execute()
+        .map_err(|err| format!("Gagal mengeksekusi perintah SQL: {err}"))? as u64;
+    let last_insert_id = if is_insert { conn.last_insert_rowid() } else { 0 };
+    Ok(ExecuteResult {
+        rows_affected,
+        last_insert_id,
+    })
+}
+
+fn lock_state<'a>(state: &'a State<'_, DbState>) -> Result<std::sync::MutexGuard<'a, Option<Connection>>, String> {
+    state
+        .conn
+        .lock()
+        .map_err(|_| "Kunci internal database sedang tidak tersedia.".to_string())
+}
+
+#[tauri::command]
+pub fn db_status(app: AppHandle, state: State<'_, DbState>) -> Result<DbStatusResponse, String> {
+    let paths = resolve_db_paths(&app)?;
+    let guard = lock_state(&state)?;
+    inspect_status_with_paths(guard.is_some(), &paths)
+}
+
+#[tauri::command]
+pub fn db_setup_pin(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    pin: String,
+) -> Result<(), String> {
+    let paths = resolve_db_paths(&app)?;
+    let mut guard = lock_state(&state)?;
+    setup_pin_with_paths(&mut guard, &paths, pin)
+}
+
+#[tauri::command]
+pub fn db_unlock(app: AppHandle, state: State<'_, DbState>, pin: String) -> Result<(), String> {
+    let paths = resolve_db_paths(&app)?;
+    let mut guard = lock_state(&state)?;
+    unlock_with_paths(&mut guard, &paths, pin)
+}
+
+#[tauri::command]
+pub fn db_lock(state: State<'_, DbState>) -> Result<(), String> {
+    let mut guard = lock_state(&state)?;
+    lock_slot(&mut guard);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn db_verify_pin(app: AppHandle, state: State<'_, DbState>, pin: String) -> Result<bool, String> {
+    let paths = resolve_db_paths(&app)?;
+    let guard = lock_state(&state)?;
+    if guard.is_none() {
+        return Ok(false);
+    }
+    verify_pin_with_paths(&paths, pin)
+}
+
+#[tauri::command]
+pub fn db_change_pin(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    current_pin: String,
+    new_pin: String,
+) -> Result<(), String> {
+    let paths = resolve_db_paths(&app)?;
+    let mut guard = lock_state(&state)?;
+    change_pin_with_paths(&mut guard, &paths, current_pin, new_pin)
+}
+
+#[tauri::command]
+pub fn db_select(
+    state: State<'_, DbState>,
+    query: String,
+    bind_values: Option<Vec<JsonValue>>,
+) -> Result<Vec<Map<String, JsonValue>>, String> {
+    let guard = lock_state(&state)?;
+    let conn = guard
+        .as_ref()
+        .ok_or_else(|| "Database masih terkunci. Masukkan PIN untuk mengakses data.".to_string())?;
+    select_on_conn(conn, &query, bind_values.unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn db_execute(
+    state: State<'_, DbState>,
+    query: String,
+    bind_values: Option<Vec<JsonValue>>,
+) -> Result<ExecuteResult, String> {
+    let guard = lock_state(&state)?;
+    let conn = guard
+        .as_ref()
+        .ok_or_else(|| "Database masih terkunci. Masukkan PIN untuk menyimpan perubahan.".to_string())?;
+    execute_on_conn(conn, &query, bind_values.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let unique = format!(
+                "siapbk_db_test_{label}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let dir = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fresh_setup_encrypts_header_blocks_wrong_pin_and_queries_dollar_params() {
+        let dir = TempDirGuard::new("fresh");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+
+        let init_status = inspect_status_with_paths(false, &paths).unwrap();
+        assert!(!init_status.initialized);
+        assert!(!init_status.unlocked);
+
+        setup_pin_with_paths(&mut slot, &paths, "246810".to_string()).unwrap();
+        assert!(slot.is_some());
+        assert!(paths.salt_path.exists());
+        assert_eq!(fs::read(&paths.salt_path).unwrap().len(), 16);
+
+        let conn = slot.as_ref().unwrap();
+        let insert = execute_on_conn(
+            conn,
+            "INSERT INTO students (nisn, full_name, gender, class_name, grade_level, status) VALUES ($1,$2,$3,$4,$5,$6);",
+            vec![
+                JsonValue::String("00998877".into()),
+                JsonValue::String("Siswa Rahasia Enkripsi".into()),
+                JsonValue::String("L".into()),
+                JsonValue::String("X-A".into()),
+                JsonValue::String("X".into()),
+                JsonValue::String("Aktif".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(insert.rows_affected, 1);
+        assert!(insert.last_insert_id > 0);
+
+        lock_slot(&mut slot);
+        assert!(slot.is_none());
+
+        let db_bytes = fs::read(&paths.db_path).unwrap();
+        assert!(!db_bytes.starts_with(SQLITE_MAGIC));
+        assert!(
+            !db_bytes
+                .windows(b"Siswa Rahasia".len())
+                .any(|w| w == b"Siswa Rahasia")
+        );
+
+        assert!(unlock_with_paths(&mut slot, &paths, "000000".to_string()).is_err());
+        assert!(slot.is_none());
+
+        unlock_with_paths(&mut slot, &paths, "246810".to_string()).unwrap();
+        let rows = select_on_conn(
+            slot.as_ref().unwrap(),
+            "SELECT full_name FROM students WHERE nisn = $1;",
+            vec![JsonValue::String("00998877".into())],
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["full_name"], JsonValue::String("Siswa Rahasia Enkripsi".into()));
+    }
+
+    #[test]
+    fn change_pin_preserves_salt_and_rekeys_safely() {
+        let dir = TempDirGuard::new("rekey");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+
+        setup_pin_with_paths(&mut slot, &paths, "112233".to_string()).unwrap();
+        let original_salt = fs::read(&paths.salt_path).unwrap();
+
+        execute_on_conn(
+            slot.as_ref().unwrap(),
+            "INSERT INTO students (full_name, class_name) VALUES ($1, $2);",
+            vec![JsonValue::String("Dewi Lestari".into()), JsonValue::String("XI-B".into())],
+        )
+        .unwrap();
+
+        assert!(verify_pin_with_paths(&paths, "112233".to_string()).unwrap());
+        assert!(!verify_pin_with_paths(&paths, "999999".to_string()).unwrap());
+
+        assert!(
+            change_pin_with_paths(&mut slot, &paths, "000000".to_string(), "998877".to_string())
+                .is_err()
+        );
+        change_pin_with_paths(&mut slot, &paths, "112233".to_string(), "998877".to_string()).unwrap();
+
+        assert_eq!(fs::read(&paths.salt_path).unwrap(), original_salt);
+
+        lock_slot(&mut slot);
+        assert!(unlock_with_paths(&mut slot, &paths, "112233".to_string()).is_err());
+        unlock_with_paths(&mut slot, &paths, "998877".to_string()).unwrap();
+
+        let rows = select_on_conn(slot.as_ref().unwrap(), "SELECT full_name FROM students;", vec![]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["full_name"], JsonValue::String("Dewi Lestari".into()));
+    }
+
+    #[test]
+    fn migrates_plaintext_legacy_db_with_pin_hash_without_data_loss() {
+        let dir = TempDirGuard::new("migrate_pin");
+        let paths = DbPaths::from_dir(&dir.0);
+        let legacy_hash = legacy_pin_digest("135790");
+
+        {
+            let plain = Connection::open(&paths.db_path).unwrap();
+            plain.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+            plain.execute_batch(INITIAL_SCHEMA_SQL).unwrap();
+            plain
+                .execute(
+                    "INSERT INTO school_settings (id, school_name, pin_hash) VALUES (1, 'SMAN Uji Lama', ?1);",
+                    [&*legacy_hash],
+                )
+                .unwrap();
+            plain
+                .execute(
+                    "INSERT INTO students (full_name, class_name) VALUES ('Siswa Lama Terlindungi', 'XII-IPA-1');",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let status = inspect_status_with_paths(false, &paths).unwrap();
+        assert!(status.needs_migration);
+        assert!(status.has_legacy_pin);
+        assert_eq!(status.school_name, "SMAN Uji Lama");
+
+        let mut slot: Option<Connection> = None;
+        assert!(setup_pin_with_paths(&mut slot, &paths, "999999".to_string()).is_err());
+        assert!(unlock_with_paths(&mut slot, &paths, "000000".to_string()).is_err());
+        assert!(is_plaintext_sqlite(&paths.db_path).unwrap());
+
+        unlock_with_paths(&mut slot, &paths, "135790".to_string()).unwrap();
+        assert!(!is_plaintext_sqlite(&paths.db_path).unwrap());
+        assert!(paths.salt_path.exists());
+        assert!(!temp_sibling(&paths.db_path, "plain.bak").exists());
+        assert!(!temp_sibling(&paths.db_path, "enc.tmp").exists());
+        assert!(!temp_sibling(&paths.db_path, "old.tmp").exists());
+
+        lock_slot(&mut slot);
+        assert!(unlock_with_paths(&mut slot, &paths, "000000".to_string()).is_err());
+        unlock_with_paths(&mut slot, &paths, "135790".to_string()).unwrap();
+
+        let rows = select_on_conn(slot.as_ref().unwrap(), "SELECT full_name FROM students;", vec![]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["full_name"],
+            JsonValue::String("Siswa Lama Terlindungi".into())
+        );
+    }
+
+    #[test]
+    fn migrates_plaintext_legacy_db_without_pin_hash_on_setup_pin() {
+        let dir = TempDirGuard::new("migrate_nopin");
+        let paths = DbPaths::from_dir(&dir.0);
+
+        {
+            let plain = Connection::open(&paths.db_path).unwrap();
+            plain.execute_batch(INITIAL_SCHEMA_SQL).unwrap();
+            plain
+                .execute("INSERT INTO school_settings (id, school_name, pin_hash) VALUES (1, 'SMP Tanpa PIN', '');", [])
+                .unwrap();
+            plain
+                .execute(
+                    "INSERT INTO students (full_name, class_name) VALUES ('Siswa Tanpa PIN Awal', 'VII-A');",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let status = inspect_status_with_paths(false, &paths).unwrap();
+        assert!(status.needs_migration);
+        assert!(!status.has_legacy_pin);
+
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "654321".to_string()).unwrap();
+        assert!(!is_plaintext_sqlite(&paths.db_path).unwrap());
+
+        lock_slot(&mut slot);
+        unlock_with_paths(&mut slot, &paths, "654321".to_string()).unwrap();
+
+        let rows = select_on_conn(slot.as_ref().unwrap(), "SELECT full_name FROM students;", vec![]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["full_name"],
+            JsonValue::String("Siswa Tanpa PIN Awal".into())
+        );
+    }
+}
