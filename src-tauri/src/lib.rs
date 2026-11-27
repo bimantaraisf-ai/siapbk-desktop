@@ -1,35 +1,47 @@
+pub mod backup;
 pub mod db;
+pub mod gdrive;
 pub mod lan_server;
 
 #[cfg(not(test))]
 mod commands {
     use std::fs;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use serde_json::{Map, Value as JsonValue};
     use tauri::{AppHandle, Emitter as _, Manager, State};
+    use tauri_plugin_opener::OpenerExt as _;
 
+    use crate::backup::{
+        BackupManifest, create_backup_archive, inspect_backup_archive, restore_backup_archive,
+    };
     use crate::db::{
         DbPaths, DbState, DbStatusResponse, ExecuteResult, change_pin_with_paths,
         execute_on_conn, inspect_status_with_paths, lock_slot, select_on_conn,
         setup_pin_with_paths, unlock_with_paths, verify_pin_with_paths,
+    };
+    use crate::gdrive::{
+        DriveBackupItem, GdriveState, GdriveStatus, PreparedDriveRestore, connect_google_drive,
+        disconnect_google_drive, list_google_drive_backups, prepare_restore_from_drive,
+        restore_staging_path, run_google_drive_backup,
     };
     use crate::lan_server::{
         LanIpOption, LanServerState, LanSessionStatus, StartLanSessionInput, SubmitCallback,
         detect_lan_ips,
     };
 
-    fn resolve_db_paths(app: &AppHandle) -> Result<DbPaths, String> {
+    pub fn resolve_db_paths(app: &AppHandle) -> Result<DbPaths, String> {
         let data_dir = app
             .path()
             .app_data_dir()
             .map_err(|_| "Direktori data aplikasi tidak tersedia.".to_string())?;
 
-        let primary_db = data_dir.join("siapbk.db");
+        let primary_db = data_dir.join("sigurubk.db");
         if !primary_db.exists()
             && let Ok(cfg_dir) = app.path().app_config_dir()
             && cfg_dir != data_dir
-            && cfg_dir.join("siapbk.db").exists()
+            && cfg_dir.join("sigurubk.db").exists()
         {
             return Ok(DbPaths::from_dir(&cfg_dir));
         }
@@ -37,6 +49,15 @@ mod commands {
         fs::create_dir_all(&data_dir)
             .map_err(|_| "Gagal menyiapkan direktori database lokal.".to_string())?;
         Ok(DbPaths::from_dir(&data_dir))
+    }
+
+    pub fn resolve_app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+        let paths = resolve_db_paths(app)?;
+        Ok(paths
+            .db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")))
     }
 
     #[tauri::command]
@@ -65,9 +86,15 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn db_lock(state: State<'_, DbState>) -> Result<(), String> {
+    pub fn db_lock(
+        app: AppHandle,
+        state: State<'_, DbState>,
+    ) -> Result<(), String> {
         let mut guard = state.lock_conn()?;
         lock_slot(&mut guard);
+        if let Ok(app_dir) = resolve_app_data_dir(&app) {
+            let _ = fs::remove_file(restore_staging_path(&app_dir));
+        }
         Ok(())
     }
 
@@ -89,12 +116,15 @@ mod commands {
     pub fn db_change_pin(
         app: AppHandle,
         state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
         current_pin: String,
         new_pin: String,
     ) -> Result<(), String> {
         let paths = resolve_db_paths(&app)?;
         let mut guard = state.lock_conn()?;
-        change_pin_with_paths(&mut guard, &paths, current_pin, new_pin)
+        change_pin_with_paths(&mut guard, &paths, current_pin, new_pin)?;
+        gdrive_state.mark_dirty();
+        Ok(())
     }
 
     #[tauri::command]
@@ -113,6 +143,7 @@ mod commands {
     #[tauri::command]
     pub fn db_execute(
         state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
         query: String,
         bind_values: Option<Vec<JsonValue>>,
     ) -> Result<ExecuteResult, String> {
@@ -120,7 +151,149 @@ mod commands {
         let conn = guard
             .as_ref()
             .ok_or_else(|| "Database masih terkunci. Masukkan PIN untuk menyimpan perubahan.".to_string())?;
-        execute_on_conn(conn, &query, bind_values.unwrap_or_default())
+        let res = execute_on_conn(conn, &query, bind_values.unwrap_or_default())?;
+        let mutates = query
+            .split_whitespace()
+            .next()
+            .is_some_and(|kw| {
+                kw.eq_ignore_ascii_case("INSERT")
+                    || kw.eq_ignore_ascii_case("UPDATE")
+                    || kw.eq_ignore_ascii_case("DELETE")
+                    || kw.eq_ignore_ascii_case("REPLACE")
+            });
+        if mutates && res.rows_affected > 0 {
+            gdrive_state.mark_dirty();
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn backup_export_local(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        target_path: String,
+    ) -> Result<BackupManifest, String> {
+        if target_path.trim().is_empty() {
+            return Err("Lokasi berkas cadangan tidak valid.".to_string());
+        }
+        let paths = resolve_db_paths(&app)?;
+        let mut guard = state.lock_conn()?;
+        create_backup_archive(&mut guard, &paths, Path::new(target_path.trim()))
+    }
+
+    #[tauri::command]
+    pub fn backup_inspect_archive(archive_path: String) -> Result<BackupManifest, String> {
+        if archive_path.trim().is_empty() {
+            return Err("Lokasi berkas cadangan tidak valid.".to_string());
+        }
+        inspect_backup_archive(Path::new(archive_path.trim()))
+    }
+
+    #[tauri::command]
+    pub fn backup_restore_archive(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        archive_path: String,
+        pin: String,
+        cleanup_after: Option<bool>,
+    ) -> Result<BackupManifest, String> {
+        let trimmed = archive_path.trim();
+        if trimmed.is_empty() {
+            return Err("Lokasi berkas cadangan tidak valid.".to_string());
+        }
+        let paths = resolve_db_paths(&app)?;
+        let mut guard = state.lock_conn()?;
+        let manifest = restore_backup_archive(&mut guard, &paths, Path::new(trimmed), pin)?;
+        if cleanup_after == Some(true) {
+            let _ = fs::remove_file(trimmed);
+        }
+        gdrive_state.mark_dirty();
+        Ok(manifest)
+    }
+
+    #[tauri::command]
+    pub fn gdrive_status(
+        app: AppHandle,
+        gdrive_state: State<'_, GdriveState>,
+    ) -> Result<GdriveStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        Ok(gdrive_state.status(&app_dir))
+    }
+
+    #[tauri::command]
+    pub async fn gdrive_connect(
+        app: AppHandle,
+        gdrive_state: State<'_, GdriveState>,
+    ) -> Result<GdriveStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        let app_for_browser = app.clone();
+        connect_google_drive(&gdrive_state, &app_dir, move |url| {
+            app_for_browser
+                .opener()
+                .open_url(url, None::<&str>)
+                .map_err(|_| "Gagal membuka browser sistem untuk otorisasi Google.".to_string())
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn gdrive_disconnect(
+        app: AppHandle,
+        gdrive_state: State<'_, GdriveState>,
+    ) -> Result<GdriveStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        disconnect_google_drive(&gdrive_state, &app_dir).await
+    }
+
+    #[tauri::command]
+    pub fn gdrive_set_auto_backup(
+        app: AppHandle,
+        gdrive_state: State<'_, GdriveState>,
+        enabled: bool,
+    ) -> Result<GdriveStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        gdrive_state.set_auto_backup(&app_dir, enabled)
+    }
+
+    #[tauri::command]
+    pub async fn gdrive_backup_now(
+        app: AppHandle,
+        db_state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+    ) -> Result<GdriveStatus, String> {
+        let paths = resolve_db_paths(&app)?;
+        let app_dir = resolve_app_data_dir(&app)?;
+        let status = run_google_drive_backup(
+            &gdrive_state,
+            db_state.shared_conn(),
+            paths,
+            &app_dir,
+            60,
+        )
+        .await?;
+        let _ = app.emit("gdrive-backup-updated", true);
+        Ok(status)
+    }
+
+    #[tauri::command]
+    pub async fn gdrive_list_backups(
+        app: AppHandle,
+        gdrive_state: State<'_, GdriveState>,
+    ) -> Result<Vec<DriveBackupItem>, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        list_google_drive_backups(&gdrive_state, &app_dir).await
+    }
+
+    #[tauri::command]
+    pub async fn gdrive_prepare_restore(
+        app: AppHandle,
+        gdrive_state: State<'_, GdriveState>,
+        file_id: String,
+        file_name: String,
+    ) -> Result<PreparedDriveRestore, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        prepare_restore_from_drive(&gdrive_state, &app_dir, file_id, file_name).await
     }
 
     #[tauri::command]
@@ -141,6 +314,7 @@ mod commands {
         input: StartLanSessionInput,
     ) -> Result<LanSessionStatus, String> {
         let cb: SubmitCallback = Arc::new(move |evt| {
+            app.state::<GdriveState>().mark_dirty();
             let _ = app.emit("lan-assessment-submitted", evt);
         });
         lan_state.start_session(input, db_state.shared_conn(), Some(cb))
@@ -156,17 +330,20 @@ mod commands {
 #[cfg(not(test))]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    use tauri::Manager as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tauri::{Emitter as _, Manager as _, RunEvent, WindowEvent};
 
     #[cfg(target_os = "windows")]
     {
         let local_app_data = std::env::var_os("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let webview_dir = local_app_data.join("com.siapbk.desktop").join("EBWebView");
+        let webview_dir = local_app_data.join("com.sigurubk.desktop").join("EBWebView");
         if let Err(err) = std::fs::create_dir_all(&webview_dir) {
             eprintln!(
-                "[SiapBK] Gagal menyiapkan folder WebView2 ({}): {err}",
+                "[SI Guru BK] Gagal menyiapkan folder WebView2 ({}): {err}",
                 webview_dir.display()
             );
         }
@@ -186,24 +363,73 @@ pub fn run() {
 
     let app = match tauri::Builder::default()
         .manage(db::DbState::new())
+        .manage(gdrive::GdriveState::new())
         .manage(lan_server::LanServerState::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let Some(window) = app.get_webview_window("main") else {
-                eprintln!("[SiapBK] Window utama 'main' tidak ditemukan (gagal membuat WebView2).");
+                eprintln!("[SI Guru BK] Window utama 'main' tidak ditemukan (gagal membuat WebView2).");
                 return Err("Window utama 'main' tidak ditemukan".into());
             };
             if let Err(err) = window.unminimize() {
-                eprintln!("[SiapBK] Gagal unminimize window utama: {err}");
+                eprintln!("[SI Guru BK] Gagal unminimize window utama: {err}");
             }
             if let Err(err) = window.show() {
-                eprintln!("[SiapBK] Gagal menampilkan window utama: {err}");
+                eprintln!("[SI Guru BK] Gagal menampilkan window utama: {err}");
             }
             if let Err(err) = window.set_focus() {
-                eprintln!("[SiapBK] Gagal memfokuskan window utama: {err}");
+                eprintln!("[SI Guru BK] Gagal memfokuskan window utama: {err}");
             }
+
+            // Penjadwal Auto-Backup Google Drive di latar belakang (harian atau 2 menit setelah perubahan data).
+            let bg_app = app.handle().clone();
+            std::thread::spawn(move || {
+                loop {
+                    for _ in 0..60 {
+                        if bg_app.state::<gdrive::GdriveState>().is_stopped() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    let Ok(paths) = commands::resolve_db_paths(&bg_app) else {
+                        continue;
+                    };
+                    let Some(app_dir) = paths.db_path.parent().map(std::path::Path::to_path_buf)
+                    else {
+                        continue;
+                    };
+                    let gdrive = bg_app.state::<gdrive::GdriveState>();
+                    let prefs = gdrive.read_prefs(&app_dir);
+                    if !prefs.auto_backup_enabled || !gdrive.has_saved_token(&app_dir) {
+                        continue;
+                    }
+                    let db_unlocked = bg_app
+                        .state::<db::DbState>()
+                        .lock_conn()
+                        .map(|g| g.is_some())
+                        .unwrap_or(false);
+                    if !db_unlocked {
+                        continue;
+                    }
+                    let now = backup::now_unix_secs();
+                    let daily_due = now.saturating_sub(prefs.last_backup_epoch) >= 86_400;
+                    let change_due =
+                        gdrive.is_dirty() && now.saturating_sub(gdrive.last_change_epoch()) >= 120;
+                    if daily_due || change_due {
+                        let shared_conn = bg_app.state::<db::DbState>().shared_conn();
+                        let res = tauri::async_runtime::block_on(gdrive::run_google_drive_backup(
+                            &gdrive,
+                            shared_conn,
+                            paths,
+                            &app_dir,
+                            30,
+                        ));
+                        let _ = bg_app.emit("gdrive-backup-updated", res.is_ok());
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -215,6 +441,16 @@ pub fn run() {
             commands::db_change_pin,
             commands::db_select,
             commands::db_execute,
+            commands::backup_export_local,
+            commands::backup_inspect_archive,
+            commands::backup_restore_archive,
+            commands::gdrive_status,
+            commands::gdrive_connect,
+            commands::gdrive_disconnect,
+            commands::gdrive_set_auto_backup,
+            commands::gdrive_backup_now,
+            commands::gdrive_list_backups,
+            commands::gdrive_prepare_restore,
             commands::lan_list_ips,
             commands::lan_server_status,
             commands::lan_start_server,
@@ -224,10 +460,65 @@ pub fn run() {
     {
         Ok(app) => app,
         Err(err) => {
-            eprintln!("[SiapBK] Gagal membangun aplikasi Tauri/WebView2: {err}");
+            eprintln!("[SI Guru BK] Gagal membangun aplikasi Tauri/WebView2: {err}");
             std::process::exit(1);
         }
     };
 
-    app.run(|_, _| {});
+    let closing_after_backup = Arc::new(AtomicBool::new(false));
+    app.run(move |app_handle, event| match event {
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::CloseRequested { api, .. },
+            ..
+        } if label == "main" && !closing_after_backup.load(Ordering::SeqCst) => {
+            let gdrive = app_handle.state::<gdrive::GdriveState>();
+            let should_sync_on_close = (|| {
+                let paths = commands::resolve_db_paths(app_handle).ok()?;
+                let app_dir = paths.db_path.parent()?.to_path_buf();
+                let prefs = gdrive.read_prefs(&app_dir);
+                if !prefs.auto_backup_enabled
+                    || !gdrive.is_dirty()
+                    || !gdrive.has_saved_token(&app_dir)
+                {
+                    return None;
+                }
+                let unlocked = app_handle
+                    .state::<db::DbState>()
+                    .lock_conn()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if unlocked {
+                    Some((paths, app_dir))
+                } else {
+                    None
+                }
+            })();
+
+            if let Some((paths, app_dir)) = should_sync_on_close {
+                api.prevent_close();
+                closing_after_backup.store(true, Ordering::SeqCst);
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                let exit_handle = app_handle.clone();
+                std::thread::spawn(move || {
+                    let gdrive_ref = exit_handle.state::<gdrive::GdriveState>();
+                    let shared_conn = exit_handle.state::<db::DbState>().shared_conn();
+                    let _ = tauri::async_runtime::block_on(gdrive::run_google_drive_backup(
+                        &gdrive_ref,
+                        shared_conn,
+                        paths,
+                        &app_dir,
+                        6,
+                    ));
+                    exit_handle.exit(0);
+                });
+            }
+        }
+        RunEvent::Exit => {
+            app_handle.state::<gdrive::GdriveState>().signal_stop();
+        }
+        _ => {}
+    });
 }

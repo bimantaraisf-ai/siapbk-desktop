@@ -32,7 +32,7 @@ export function PinLockScreen({
 
   const title =
     mode === 'setup'
-      ? 'Atur PIN Brankas SiapBK'
+      ? 'Atur PIN Brankas SI Guru BK'
       : mode === 'migrate_pin'
         ? 'Verifikasi PIN & Aktifkan Enkripsi'
         : 'Brankas Kerahasiaan BK';
@@ -43,8 +43,8 @@ export function PinLockScreen({
         ? 'Database lama ditemukan tanpa PIN. Buat PIN 6 digit untuk mengenkripsi penuh seluruh data konseli secara aman tanpa menghapus data lama.'
         : 'Buat PIN 6 digit untuk mengenkripsi penuh database SQLite lokal Anda (SQLCipher + Argon2id).'
       : mode === 'migrate_pin'
-        ? `${schoolName || 'SiapBK Desktop'} — Masukkan PIN 6 digit lama Anda untuk memverifikasi identitas dan mengenkripsi database secara aman.`
-        : `${schoolName || 'SiapBK Desktop'} — Masukkan PIN 6 digit untuk mendekripsi dan membuka data konseli.`;
+        ? `${schoolName || 'SI Guru BK — Sistem Informasi Guru BK'} — Masukkan PIN 6 digit lama Anda untuk memverifikasi identitas dan mengenkripsi database secara aman.`
+        : `${schoolName || 'SI Guru BK — Sistem Informasi Guru BK'} — Masukkan PIN 6 digit untuk mendekripsi dan membuka data konseli.`;
 
   const submitLabel =
     mode === 'setup'
@@ -172,7 +172,7 @@ export function PinLockScreen({
 
         <p className="mt-5 text-center text-xs text-[#64748B]">
           {mode === 'setup' ? (
-            'Simpan PIN dengan aman. Tanpa PIN dan siapbk.salt, file database terenkripsi tidak dapat dibuka.'
+            'Simpan PIN dengan aman. Tanpa PIN dan sigurubk.salt, file database terenkripsi tidak dapat dibuka.'
           ) : (
             <>
               Pintasan kunci cepat kapan saja:{' '}

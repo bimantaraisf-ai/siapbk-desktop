@@ -1,7 +1,7 @@
-# Product Requirements Document (PRD): SiapBK Desktop (Windows Native)
+# Product Requirements Document (PRD): SI Guru BK — Sistem Informasi Guru BK (Windows Native)
 
 ## 1. Ringkasan & Visi Produk
-**SiapBK Desktop** adalah aplikasi kerja *all-in-one* berbasis **Windows Native** yang **100% gratis, berjalan luring (*offline-first*), ringan, dan tanpa biaya server**. Aplikasi ini dirancang untuk mengotomatisasi administrasi Bimbingan dan Konseling (BK) sesuai standar **POP BK**, **SKKPD**, **Kurikulum Merdeka**, dan **e-Kinerja BKN**, sekaligus melindungi kerahasiaan data konseli secara lokal sesuai **Kode Etik Bimbingan dan Konseling Indonesia**.
+**SI Guru BK (Sistem Informasi Guru BK)** adalah aplikasi kerja *all-in-one* berbasis **Windows Native** yang **100% gratis, berjalan luring (*offline-first*), ringan, dan tanpa biaya server**. Aplikasi ini dirancang untuk mengotomatisasi administrasi Bimbingan dan Konseling (BK) sesuai standar **POP BK**, **SKKPD**, **Kurikulum Merdeka**, dan **e-Kinerja BKN**, sekaligus melindungi kerahasiaan data konseli secara lokal sesuai **Kode Etik Bimbingan dan Konseling Indonesia**.
 
 ## 2. Prinsip Arsitektur & Standar Keamanan
 1. **Offline-First & Zero Cost:** Seluruh database, kalkulasi instrumen asesmen, grafik sosiogram, dan pembuatan file Word/PDF berjalan 100% di perangkat lokal menggunakan SQLite tanpa koneksi internet maupun langganan cloud.
@@ -15,7 +15,7 @@
 ### Modul 1: Identitas Sekolah, Profil Konselor & Brankas Keamanan
 * **1.1 Pengaturan Kop Sekolah & Data Pejabat:** Input Logo Sekolah, Instansi/Dinas, Nama Sekolah, NPSN, Alamat, Kontak, Nama & NIP Kepala Sekolah, Koordinator BK, serta daftar Guru BK beserta kelas binaannya. Data ini otomatis terpasang di seluruh kop surat resmi, RPL, dan laporan.
 * **1.2 Keamanan Berlapis (PIN & Panic Lock):** Autentikasi PIN lokal saat aplikasi dibuka, penguncian otomatis setelah idle (3/5/10 menit), dan pintasan keyboard `Ctrl + L` untuk mengunci layar seketika saat ada orang lain mendekati meja kerja Guru BK.
-* **1.3 Backup, Restore & Paket Sinkronisasi:** Ekspor seluruh database SQLite dan lampiran lokal menjadi satu file cadangan terenkripsi (`.siapbk`) untuk disimpan di flashdisk/Google Drive pribadi atau dipindahkan ke perangkat lain.
+* **1.3 Backup, Restore & Paket Sinkronisasi:** Ekspor seluruh database SQLite dan lampiran lokal menjadi satu file cadangan terenkripsi (`.sigurubk`) untuk disimpan di flashdisk/Google Drive pribadi atau dipindahkan ke perangkat lain.
 
 ### Modul 2: Manajemen Siswa Binaan & Sistem Peringatan Dini (Siswa 360°)
 * **2.1 1-Click Impor Data Dapodik / Excel:** Mengimpor ratusan data siswa dari file `.xlsx` / `.csv` (NISN, Nama, L/P, Kelas, TTL, Alamat, Nama Ayah/Ibu/Wali, No. WhatsApp Ortu, Status KIP/Kondisi Keluarga). Tersedia tombol unduh template Excel standar.
@@ -70,7 +70,7 @@ Generator surat resmi ber-kop sekolah dengan penomoran surat otomatis berurutan 
 * **Frontend:** React 19 + TypeScript + Vite
 * **UI & Styling:** Tailwind CSS + shadcn/ui + Lucide React Icons
 * **Visualisasi Grafik & Sosiogram:** Recharts (grafik batang/radar AKPD) + SVG/Canvas interaktif untuk grafik jejaring Sosiogram.
-* **Database Lokal:** SQLite via `@tauri-apps/plugin-sql` (file `siapbk.db` tersimpan di direktori AppData lokal pengguna).
+* **Database Lokal:** SQLite via `@tauri-apps/plugin-sql` (file `sigurubk.db` tersimpan di direktori AppData lokal pengguna).
 * **Pemroses File & Dokumen Luring:**
   * `@tauri-apps/plugin-dialog` & `@tauri-apps/plugin-fs` (dialog simpan/buka file native Windows).
   * `xlsx` (SheetJS) untuk impor Dapodik/Excel dan ekspor rekap spreadsheet.
@@ -79,7 +79,7 @@ Generator surat resmi ber-kop sekolah dengan penomoran surat otomatis berurutan 
 
 ---
 
-## 5. Skema Database SQLite Lokal (`siapbk.db`)
+## 5. Skema Database SQLite Lokal (`sigurubk.db`)
 1. `school_settings`: `id`, `school_name`, `npsn`, `address`, `phone_email`, `logo_base64`, `principal_name`, `principal_nip`, `coordinator_name`, `counselor_name`, `counselor_nip`, `pin_hash`, `auto_lock_minutes`, `letter_counter`.
 2. `students`: `id`, `nisn`, `full_name`, `gender`, `class_name`, `grade_level`, `birth_place_date`, `address`, `parent_name`, `parent_phone`, `family_condition`, `is_kip`, `risk_flag`, `status`.
 3. `akpd_questions`: `id`, `level` (SMP/SMA), `domain` (Pribadi/Sosial/Belajar/Karier), `item_number`, `statement`, `skkpd_aspect`, `default_rpl_topic`, `is_critical`.
@@ -106,4 +106,4 @@ Generator surat resmi ber-kop sekolah dengan penomoran surat otomatis berurutan 
   5. `Layanan & Kasus` (Rekam Konseling, Buku Perilaku, *Home Visit*, Buku Tamu)
   6. `Persuratan` (6 jenis surat resmi otomatis ber-kop sekolah)
   7. `Laporan & e-Kinerja` (Lapelprog Bulanan/Semesteran, Kalkulator Ekuivalensi 24 JP)
-  8. `Pengaturan & Keamanan` (Kop Sekolah, PIN & Auto-Lock, Backup `.siapbk`)
+  8. `Pengaturan & Keamanan` (Kop Sekolah, PIN & Auto-Lock, Backup `.sigurubk`)

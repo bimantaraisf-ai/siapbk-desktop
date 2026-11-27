@@ -1,4 +1,4 @@
--- Skema database SQLite lokal SiapBK Desktop (13 tabel terpadu sesuai PRD §5)
+-- Skema database SQLite lokal SI Guru BK — Sistem Informasi Guru BK (13 tabel terpadu sesuai PRD §5)
 
 CREATE TABLE IF NOT EXISTS school_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),

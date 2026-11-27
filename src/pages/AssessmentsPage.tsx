@@ -226,7 +226,7 @@ export function AssessmentsPage({
 
   async function handleDownloadAkpdTemplate() {
     const bytes = buildAkpdTemplateXlsxBytes(visibleQuestions, activeStudents);
-    const saved = await saveBinaryFile('Template_Impor_AKPD_SiapBK.xlsx', bytes, {
+    const saved = await saveBinaryFile('Template_Impor_AKPD_SI_Guru_BK.xlsx', bytes, {
       name: 'Excel Workbook',
       extensions: ['xlsx'],
     });

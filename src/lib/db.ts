@@ -15,7 +15,7 @@ export interface DbStatus {
   dbDir: string;
 }
 
-const STORAGE_KEY = 'siapbk_browser_db_v1';
+const STORAGE_KEY = 'sigurubk_browser_db_v1';
 const ALL_TABLES = [
   'school_settings',
   'students',

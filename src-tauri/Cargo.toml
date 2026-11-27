@@ -1,7 +1,7 @@
 [package]
-name = "tauri-app-siapbk-deskstop"
+name = "si-guru-bk"
 version = "0.1.0"
-description = "A Tauri App"
+description = "SI Guru BK — Sistem Informasi Guru BK"
 authors = ["you"]
 edition = "2024"
 
@@ -11,7 +11,7 @@ edition = "2024"
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
-name = "tauri_app_siapbk_deskstop_lib"
+name = "si_guru_bk_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -35,6 +35,12 @@ hkdf = "0.12"
 base64 = "0.22"
 tiny_http = "0.12"
 local-ip-address = "0.6"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "form", "query", "http2", "charset", "system-proxy"] }
+zip = { version = "9.8", default-features = false }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

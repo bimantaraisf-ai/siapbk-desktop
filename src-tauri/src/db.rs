@@ -13,7 +13,7 @@ use sha2::{Digest as _, Sha256};
 use zeroize::{Zeroize as _, Zeroizing};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-const LEGACY_PIN_PREFIX: &str = "siapbk-desktop-pin-v1:";
+const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 
@@ -26,8 +26,8 @@ pub struct DbPaths {
 impl DbPaths {
     pub fn from_dir(dir: &Path) -> Self {
         Self {
-            db_path: dir.join("siapbk.db"),
-            salt_path: dir.join("siapbk.salt"),
+            db_path: dir.join("sigurubk.db"),
+            salt_path: dir.join("sigurubk.salt"),
         }
     }
 }
@@ -82,7 +82,7 @@ fn temp_sibling(base: &Path, suffix: &str) -> PathBuf {
     let name = base
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("siapbk");
+        .unwrap_or("sigurubk");
     base.with_file_name(format!("{name}.{suffix}"))
 }
 
@@ -129,13 +129,13 @@ fn generate_salt() -> Result<[u8; 16], String> {
 fn read_salt(salt_path: &Path) -> Result<[u8; 16], String> {
     if !salt_path.exists() {
         return Err(
-            "Berkas salt enkripsi (siapbk.salt) tidak ditemukan di folder data. Pastikan siapbk.db dan siapbk.salt berada bersama."
+            "Berkas salt enkripsi (sigurubk.salt) tidak ditemukan di folder data. Pastikan sigurubk.db dan sigurubk.salt berada bersama."
                 .to_string(),
         );
     }
-    let bytes = fs::read(salt_path).map_err(|_| "Gagal membaca berkas siapbk.salt.".to_string())?;
+    let bytes = fs::read(salt_path).map_err(|_| "Gagal membaca berkas sigurubk.salt.".to_string())?;
     if bytes.len() != 16 {
-        return Err("Format berkas siapbk.salt tidak valid.".to_string());
+        return Err("Format berkas sigurubk.salt tidak valid.".to_string());
     }
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&bytes);
@@ -148,25 +148,25 @@ fn write_salt_atomic(salt_path: &Path, salt: &[u8; 16]) -> Result<(), String> {
     let tmp_path = temp_sibling(salt_path, "tmp");
     {
         let mut file = fs::File::create(&tmp_path)
-            .map_err(|_| "Gagal membuat berkas sementara siapbk.salt.".to_string())?;
+            .map_err(|_| "Gagal membuat berkas sementara sigurubk.salt.".to_string())?;
         file.write_all(salt)
-            .map_err(|_| "Gagal menulis siapbk.salt.".to_string())?;
+            .map_err(|_| "Gagal menulis sigurubk.salt.".to_string())?;
         file.sync_all()
-            .map_err(|_| "Gagal menyinkronkan siapbk.salt ke disk.".to_string())?;
+            .map_err(|_| "Gagal menyinkronkan sigurubk.salt ke disk.".to_string())?;
     }
     if salt_path.exists() {
         let bak_path = temp_sibling(salt_path, "bak");
         let _ = fs::remove_file(&bak_path);
         fs::rename(salt_path, &bak_path)
-            .map_err(|_| "Gagal mengganti berkas siapbk.salt lama.".to_string())?;
+            .map_err(|_| "Gagal mengganti berkas sigurubk.salt lama.".to_string())?;
         if let Err(err) = fs::rename(&tmp_path, salt_path) {
             let _ = fs::rename(&bak_path, salt_path);
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Gagal menyimpan siapbk.salt baru: {err}"));
+            return Err(format!("Gagal menyimpan sigurubk.salt baru: {err}"));
         }
         let _ = fs::remove_file(&bak_path);
     } else {
-        fs::rename(&tmp_path, salt_path).map_err(|_| "Gagal menyimpan siapbk.salt.".to_string())?;
+        fs::rename(&tmp_path, salt_path).map_err(|_| "Gagal menyimpan sigurubk.salt.".to_string())?;
     }
     Ok(())
 }
@@ -305,7 +305,7 @@ fn open_verified_encrypted_conn(db_path: &Path, hex_key: &str) -> Result<Connect
     conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get::<_, i64>(0))
         .map_err(|_| "PIN keamanan salah atau database tidak dapat didekripsi.".to_string())?;
     conn.execute_batch(INITIAL_SCHEMA_SQL)
-        .map_err(|_| "Gagal memastikan skema database SiapBK.".to_string())?;
+        .map_err(|_| "Gagal memastikan skema database SI Guru BK.".to_string())?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")
         .map_err(|_| "Gagal mengaktifkan integritas relasi SQLite.".to_string())?;
     mark_encrypted_pin_if_settings_exist(&conn);
@@ -589,7 +589,7 @@ pub fn change_pin_with_paths(
             .as_mut()
             .ok_or_else(|| "Buka kunci database terlebih dahulu sebelum mengganti PIN.".to_string())?;
 
-        // Pertahankan siapbk.salt tetap konsisten selama PRAGMA rekey untuk mencegah risiko inkonsistensi salt saat gangguan daya.
+        // Pertahankan sigurubk.salt tetap konsisten selama PRAGMA rekey untuk mencegah risiko inkonsistensi salt saat gangguan daya.
         let salt = read_salt(&paths.salt_path)?;
         let old_hex = derive_key_hex(&current_pin, &salt)?;
         if !verify_hex_key_opens(&paths.db_path, &old_hex)? {
@@ -608,6 +608,154 @@ pub fn change_pin_with_paths(
     })();
     current_pin.zeroize();
     new_pin.zeroize();
+    res
+}
+
+pub fn inspect_school_name(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT school_name FROM school_settings WHERE id = 1 LIMIT 1;",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .unwrap_or_default()
+}
+
+pub fn is_plaintext_file(path: &Path) -> Result<bool, String> {
+    is_plaintext_sqlite(path)
+}
+
+pub fn create_consistent_db_snapshot(
+    slot: &mut Option<Connection>,
+    paths: &DbPaths,
+    dest_db: &Path,
+    dest_salt: &Path,
+) -> Result<String, String> {
+    let conn = slot
+        .as_mut()
+        .ok_or_else(|| "Buka kunci database terlebih dahulu sebelum membuat cadangan.".to_string())?;
+
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| r.get(0))
+        .map_err(|_| "Gagal menjalankan WAL checkpoint sebelum membuat cadangan.".to_string())?;
+    if busy != 0 {
+        return Err("Database sedang sibuk oleh transaksi lain. Coba lagi sebentar.".to_string());
+    }
+
+    let salt = read_salt(&paths.salt_path)?;
+    fs::copy(&paths.db_path, dest_db)
+        .map_err(|_| "Gagal menyalin snapshot database terenkripsi.".to_string())?;
+    write_salt_atomic(dest_salt, &salt)?;
+
+    if is_plaintext_sqlite(dest_db)? {
+        let _ = fs::remove_file(dest_db);
+        let _ = fs::remove_file(dest_salt);
+        return Err("Snapshot database tidak terenkripsi; cadangan dibatalkan.".to_string());
+    }
+
+    Ok(inspect_school_name(conn))
+}
+
+pub fn test_encrypted_pair_opens(
+    db_path: &Path,
+    salt_path: &Path,
+    pin: &str,
+) -> Result<String, String> {
+    validate_pin(pin)?;
+    if is_plaintext_sqlite(db_path)? {
+        return Err("Berkas cadangan tidak terenkripsi SQLCipher.".to_string());
+    }
+    let salt = read_salt(salt_path)?;
+    let hex_key = derive_key_hex(pin, &salt)?;
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| "Gagal membuka berkas database cadangan.".to_string())?;
+    apply_key_pragma(&conn, "key", &hex_key)
+        .map_err(|_| "PIN tidak cocok atau berkas cadangan tidak dapat didekripsi.".to_string())?;
+    let table_count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('school_settings', 'students');",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| "PIN salah atau struktur database cadangan rusak.".to_string())?;
+    if table_count < 2 {
+        return Err("Struktur tabel SI Guru BK tidak ditemukan di dalam cadangan.".to_string());
+    }
+    Ok(inspect_school_name(&conn))
+}
+
+pub fn replace_database_from_verified_pair(
+    slot: &mut Option<Connection>,
+    paths: &DbPaths,
+    src_db: &Path,
+    src_salt: &Path,
+    mut pin: String,
+) -> Result<(), String> {
+    let res = (|| -> Result<(), String> {
+        let _ = test_encrypted_pair_opens(src_db, src_salt, &pin)?;
+
+        let new_salt = read_salt(src_salt)?;
+        let hex_key = derive_key_hex(&pin, &new_salt)?;
+
+        let staged_db = temp_sibling(&paths.db_path, "restore_stage.tmp");
+        let bak_db = temp_sibling(&paths.db_path, "restore_bak.tmp");
+        let bak_salt = temp_sibling(&paths.salt_path, "restore_bak.tmp");
+        let _ = fs::remove_file(&staged_db);
+        let _ = fs::remove_file(&bak_db);
+        let _ = fs::remove_file(&bak_salt);
+
+        fs::copy(src_db, &staged_db)
+            .map_err(|_| "Gagal menyiapkan berkas database pemulihan.".to_string())?;
+
+        // Tutup koneksi aktif hanya setelah verifikasi PIN & integritas lolos.
+        lock_slot(slot);
+        cleanup_plaintext_sidecars(&paths.db_path);
+
+        let had_old_db = paths.db_path.exists();
+        let had_old_salt = paths.salt_path.exists();
+        if had_old_db && fs::rename(&paths.db_path, &bak_db).is_err() {
+            let _ = fs::remove_file(&staged_db);
+            return Err("Gagal mencadangkan database aktif untuk rollback.".to_string());
+        }
+        if had_old_salt && fs::rename(&paths.salt_path, &bak_salt).is_err() {
+            if had_old_db {
+                let _ = fs::rename(&bak_db, &paths.db_path);
+            }
+            let _ = fs::remove_file(&staged_db);
+            return Err("Gagal mencadangkan salt aktif untuk rollback.".to_string());
+        }
+
+        let swap_and_open = (|| -> Result<Connection, String> {
+            write_salt_atomic(&paths.salt_path, &new_salt)?;
+            fs::rename(&staged_db, &paths.db_path)
+                .map_err(|_| "Gagal memindahkan database pemulihan.".to_string())?;
+            open_verified_encrypted_conn(&paths.db_path, &hex_key)
+        })();
+
+        match swap_and_open {
+            Ok(conn) => {
+                let _ = fs::remove_file(&bak_db);
+                let _ = fs::remove_file(&bak_salt);
+                cleanup_temp_artifacts(paths);
+                *slot = Some(conn);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&paths.db_path);
+                let _ = fs::remove_file(&paths.salt_path);
+                let _ = fs::remove_file(&staged_db);
+                if had_old_db {
+                    let _ = fs::rename(&bak_db, &paths.db_path);
+                }
+                if had_old_salt {
+                    let _ = fs::rename(&bak_salt, &paths.salt_path);
+                }
+                Err(format!(
+                    "{err} Database sebelumnya telah dikembalikan dari cadangan rollback."
+                ))
+            }
+        }
+    })();
+    pin.zeroize();
     res
 }
 
@@ -728,7 +876,7 @@ mod tests {
     impl TempDirGuard {
         fn new(label: &str) -> Self {
             let unique = format!(
-                "siapbk_db_test_{label}_{}_{}",
+                "sigurubk_db_test_{label}_{}_{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

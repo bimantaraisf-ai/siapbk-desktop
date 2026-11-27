@@ -3,7 +3,7 @@ import { x25519 } from '@noble/curves/ed25519.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 
-export const ASSESSMENT_HKDF_INFO = 'siapbk-assessment-v1';
+export const ASSESSMENT_HKDF_INFO = 'sigurubk-assessment-v1';
 
 export interface EncryptedAssessmentPacket {
   epk: string;

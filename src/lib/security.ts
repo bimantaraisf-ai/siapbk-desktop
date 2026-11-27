@@ -1,7 +1,7 @@
 import { isTauriRuntime, verifyDbPin } from './db';
 
-const PIN_SALT = 'siapbk-desktop-pin-v1:';
-const BACKUP_MAGIC = 'SIAPBK-BACKUP-V1';
+const PIN_SALT = 'sigurubk-desktop-pin-v1:';
+const BACKUP_MAGIC = 'SIGURUBK-BACKUP-V1';
 
 export function isValidPinFormat(pin: string): boolean {
   return /^\d{6}$/.test(pin);
@@ -106,7 +106,7 @@ export async function decryptBackupPayload<T>(rawText: string, passphrase: strin
   try {
     parsed = JSON.parse(rawText) as Partial<EncryptedBackupEnvelope>;
   } catch {
-    throw new Error('Berkas bukan format cadangan .siapbk yang valid.');
+    throw new Error('Berkas bukan format cadangan .sigurubk yang valid.');
   }
 
   if (
@@ -117,7 +117,7 @@ export async function decryptBackupPayload<T>(rawText: string, passphrase: strin
     typeof parsed.payload !== 'string' ||
     typeof parsed.iterations !== 'number'
   ) {
-    throw new Error('Struktur berkas .siapbk tidak dikenali.');
+    throw new Error('Struktur berkas .sigurubk tidak dikenali.');
   }
 
   try {

@@ -304,7 +304,7 @@ export function LanQrModal({
     >
       {!tauriReady ? (
         <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-4 text-sm text-[#92400E]">
-          Server asesmen LAN HTTP + X25519 hanya tersedia saat aplikasi dijalankan sebagai aplikasi desktop Windows (<code className="font-mono text-xs">SiapBK Desktop</code>).
+          Server asesmen LAN HTTP + X25519 hanya tersedia saat aplikasi dijalankan sebagai aplikasi desktop Windows (<code className="font-mono text-xs">SI Guru BK</code>).
         </div>
       ) : !status.running ? (
         <div className="space-y-4">
@@ -430,7 +430,7 @@ export function LanQrModal({
               {qrSvgDataUrl ? (
                 <img
                   src={qrSvgDataUrl}
-                  alt="QR Code Asesmen SiapBK Terenkripsi"
+                  alt="QR Code Asesmen SI Guru BK Terenkripsi"
                   className={largeQr ? 'h-80 w-80 sm:h-96 sm:w-96' : 'h-64 w-64 sm:h-72 sm:w-72'}
                 />
               ) : (

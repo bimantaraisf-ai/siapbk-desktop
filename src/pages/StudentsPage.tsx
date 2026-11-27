@@ -145,7 +145,7 @@ export function StudentsPage({
 
   async function handleDownloadTemplate() {
     const bytes = buildStudentTemplateXlsxBytes();
-    const path = await saveBinaryFile('Template_Impor_Siswa_SiapBK.xlsx', bytes, {
+    const path = await saveBinaryFile('Template_Impor_Siswa_SI_Guru_BK.xlsx', bytes, {
       name: 'Excel Workbook',
       extensions: ['xlsx'],
     });

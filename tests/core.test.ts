@@ -480,11 +480,11 @@ test('Mode Browser localStorage fallback end-to-end verification', async () => {
     },
   });
   try {
-    const browserDb = createBrowserLocalDb('test_siapbk_browser_v1');
+    const browserDb = createBrowserLocalDb('test_sigurubk_browser_v1');
     await runEndToEndVerification(browserDb);
-    assert.ok(store.has('test_siapbk_browser_v1'));
+    assert.ok(store.has('test_sigurubk_browser_v1'));
     // Re-buka instance kedua memakai localStorage yang sama untuk memastikan persistensi.
-    const reopened = createBrowserLocalDb('test_siapbk_browser_v1');
+    const reopened = createBrowserLocalDb('test_sigurubk_browser_v1');
     assert.equal((await listStudents(reopened)).length, 5);
   } finally {
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
@@ -548,7 +548,7 @@ test('portalCrypto berjalan tanpa crypto.subtle dan cocok dengan vektor lintas-b
     assert.equal(packet.nonce, 'FhYWFhYWFhYWFhYW');
     assert.equal(
       packet.ciphertext,
-      '42tZEL-PrVBi8WqGyOh27x8ei6l2eecKCrB8OyHJRZFFsDN5OTzO-xv__dWY6cupUbybtafxEcAqssnC-zEY-fIBwXKlP89z9LzBwB4YktdWCHrBdf4Qvk3CxZkn',
+      '96eT1n1rj62vDmQDWH_HcVelfbJZ549nXIZGpeU-BuKqmW71rOtyDnO4bFNOoZDpadz7CtQPkK8SyItHhHzkFYfbEGmclBQfQUdlmG2_7ZoEBgyCYKsBmrry3gXH',
     );
   } finally {
     Object.defineProperty(globalThis, 'crypto', { configurable: true, value: prevCrypto });

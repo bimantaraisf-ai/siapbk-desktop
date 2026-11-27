@@ -318,7 +318,7 @@ export function App() {
   if (loading) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-[#F8FAFC] text-sm text-[#475569]">
-        Memuat database lokal SiapBK Desktop...
+        Memuat database lokal SI Guru BK...
       </main>
     );
   }
@@ -404,7 +404,8 @@ export function App() {
             </div>
           )}
           <div className="min-w-0">
-            <p className="truncate text-sm font-bold text-[#0F172A]">SiapBK Desktop</p>
+            <p className="truncate text-sm font-bold text-[#0F172A]">SI Guru BK</p>
+            <p className="truncate text-[10px] font-medium text-[#475569]">Sistem Informasi Guru BK</p>
             <p className="truncate text-[11px] text-[#475569]">{settings.school_name}</p>
             <p className="truncate text-[10px] font-medium text-[#0F766E]">
               {isTauriRuntime() ? 'SQLite Lokal' : 'Mode Browser (localStorage)'}

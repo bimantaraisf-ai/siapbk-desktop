@@ -98,7 +98,7 @@ async function bootPortal() {
   const titleWrap = el('div');
   titleWrap.append(
     el('div', 'badge', 'Enkripsi E2E Aktif (X25519 + ChaCha20-Poly1305)'),
-    el('h1', 'hero-title', `${session.title} — ${session.schoolName || 'SiapBK'}`),
+    el('h1', 'hero-title', `${session.title} — ${session.schoolName || 'SI Guru BK'}`),
     el('p', 'hero-sub', `Tahun Ajaran ${session.academicYear} • Pengisian dari Perangkat Siswa`),
   );
   header.appendChild(titleWrap);

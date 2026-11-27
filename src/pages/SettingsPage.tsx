@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
   Building2,
-  Download,
   KeyRound,
   Lock,
   Plus,
@@ -10,9 +9,9 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { BackupRestoreCard } from '../components/BackupRestoreCard';
 import {
   Card,
-  Modal,
   SectionHeader,
   StatusBadge,
   btnDanger,
@@ -22,25 +21,9 @@ import {
   labelCls,
 } from '../components/ui';
 import { changeDbPin, isTauriRuntime, type SqlExecutor } from '../db/client';
-import {
-  exportAllTables,
-  restoreAllTables,
-  updatePinHash,
-  updateSchoolSettings,
-  type BackupSnapshot,
-} from '../db/queries';
-import {
-  imageFileToPngDataUrl,
-  pickAndReadTextFile,
-  saveTextFile,
-} from '../lib/files';
-import {
-  decryptBackupPayload,
-  encryptBackupPayload,
-  hashPin,
-  isValidPinFormat,
-  verifyPin,
-} from '../lib/security';
+import { updatePinHash, updateSchoolSettings } from '../db/queries';
+import { imageFileToPngDataUrl } from '../lib/files';
+import { hashPin, isValidPinFormat, verifyPin } from '../lib/security';
 import type { CounselorEntry, SchoolSettings } from '../types/models';
 
 export function SettingsPage({
@@ -86,13 +69,6 @@ export function SettingsPage({
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [pinError, setPinError] = useState('');
-
-  // Modal backup / restore terenkripsi
-  const [backupMode, setBackupMode] = useState<'export' | 'restore' | null>(null);
-  const [backupPassword, setBackupPassword] = useState('');
-  const [restoreText, setRestoreText] = useState('');
-  const [restoreFileName, setRestoreFileName] = useState('');
-  const [backupBusy, setBackupBusy] = useState(false);
 
   useEffect(() => {
     setForm({
@@ -213,48 +189,6 @@ export function SettingsPage({
     setNewPin('');
     setConfirmPin('');
     notify('info', 'Kunci PIN dinonaktifkan.');
-  }
-
-  async function startRestorePicker() {
-    const picked = await pickAndReadTextFile({ name: 'Cadangan SiapBK', extensions: ['siapbk'] });
-    if (!picked) return;
-    setRestoreFileName(picked.name);
-    setRestoreText(picked.text);
-    setBackupPassword('');
-    setBackupMode('restore');
-  }
-
-  async function handleBackupSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    setBackupBusy(true);
-    try {
-      if (backupMode === 'export') {
-        const snapshot = await exportAllTables(db);
-        const encrypted = await encryptBackupPayload(snapshot, backupPassword);
-        const dateTag = new Date().toISOString().slice(0, 10);
-        const saved = await saveTextFile(`siapbk-backup-${dateTag}.siapbk`, encrypted, {
-          name: 'Cadangan Terenkripsi SiapBK',
-          extensions: ['siapbk'],
-        });
-        if (saved) {
-          notify('success', `Cadangan terenkripsi berhasil disimpan (${saved}).`);
-          setBackupMode(null);
-          setBackupPassword('');
-        }
-      } else if (backupMode === 'restore') {
-        const snapshot = await decryptBackupPayload<BackupSnapshot>(restoreText, backupPassword);
-        await restoreAllTables(db, snapshot);
-        await onSettingsChanged();
-        notify('success', 'Database berhasil dipulihkan dari file .siapbk.');
-        setBackupMode(null);
-        setBackupPassword('');
-        setRestoreText('');
-      }
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Proses cadangan gagal.');
-    } finally {
-      setBackupBusy(false);
-    }
   }
 
   return (
@@ -622,72 +556,10 @@ export function SettingsPage({
               </div>
             </form>
           </Card>
-
-          <Card className="p-5">
-            <h2 className="text-base font-semibold text-[#0F172A]">1.3 Backup & Restore (.siapbk)</h2>
-            <p className="mt-1 text-xs leading-relaxed text-[#475569]">
-              Ekspor seluruh database SQLite lokal menjadi satu berkas terenkripsi AES-256-GCM untuk disimpan di flashdisk atau dipindah ke komputer lain.
-            </p>
-            <div className="mt-4 flex flex-col gap-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setBackupPassword('');
-                  setBackupMode('export');
-                }}
-                className={btnPrimary}
-              >
-                <Download className="h-4 w-4" aria-hidden="true" />
-                <span>Ekspor Cadangan Terenkripsi (.siapbk)</span>
-              </button>
-              <button type="button" onClick={startRestorePicker} className={btnSecondary}>
-                <Upload className="h-4 w-4" aria-hidden="true" />
-                <span>Pulihkan dari Berkas .siapbk</span>
-              </button>
-            </div>
-          </Card>
         </div>
       </div>
 
-      <Modal
-        open={backupMode !== null}
-        onClose={() => setBackupMode(null)}
-        title={backupMode === 'export' ? 'Buat Kata Sandi Cadangan (.siapbk)' : `Pulihkan Cadangan (${restoreFileName})`}
-        maxWidthClass="max-w-md"
-      >
-        <form onSubmit={handleBackupSubmit} className="space-y-4">
-          <p className="text-xs leading-relaxed text-[#475569]">
-            {backupMode === 'export'
-              ? 'Berkas cadangan akan dienkripsi menggunakan AES-256-GCM. Simpan kata sandi ini dengan aman karena tidak dapat dipulihkan jika lupa.'
-              : 'Memulihkan cadangan akan mengganti seluruh data saat ini dengan isi berkas .siapbk yang dipilih. Masukkan kata sandi pembuka berkas.'}
-          </p>
-          <div>
-            <label htmlFor="backup-pass" className={labelCls}>Kata Sandi Enkripsi (min. 4 karakter)</label>
-            <input
-              id="backup-pass"
-              type="password"
-              required
-              minLength={4}
-              className={inputCls}
-              value={backupPassword}
-              onChange={(e) => setBackupPassword(e.target.value)}
-              placeholder="Masukkan kata sandi cadangan..."
-            />
-          </div>
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setBackupMode(null)} className={btnSecondary}>
-              Batal
-            </button>
-            <button type="submit" disabled={backupBusy} className={btnPrimary}>
-              {backupBusy
-                ? 'Memproses...'
-                : backupMode === 'export'
-                  ? 'Enkripsi & Simpan'
-                  : 'Dekripsi & Pulihkan'}
-            </button>
-          </div>
-        </form>
-      </Modal>
+      <BackupRestoreCard db={db} onRestored={onSettingsChanged} notify={notify} />
     </div>
   );
 }

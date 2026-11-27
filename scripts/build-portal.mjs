@@ -23,7 +23,7 @@ async function buildSingleFilePortal() {
       lib: {
         entry: entryFile,
         formats: ['iife'],
-        name: 'SiapBkStudentPortal',
+        name: 'SiGuruBkStudentPortal',
         fileName: () => 'portal.js',
       },
     },
@@ -44,7 +44,7 @@ async function buildSingleFilePortal() {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Asesmen BK Siswa — SiapBK</title>
+  <title>Asesmen BK Siswa — SI Guru BK</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     body {

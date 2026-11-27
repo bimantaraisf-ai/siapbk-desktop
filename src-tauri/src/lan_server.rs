@@ -19,7 +19,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 const STUDENT_PORTAL_HTML: &str = include_str!("student_portal.html");
-const ASSESSMENT_HKDF_INFO: &[u8] = b"siapbk-assessment-v1";
+const ASSESSMENT_HKDF_INFO: &[u8] = b"sigurubk-assessment-v1";
 const PREFERRED_PORT: u16 = 43780;
 const MAX_SUBMIT_BODY_BYTES: usize = 256 * 1024;
 
@@ -967,7 +967,7 @@ mod tests {
     impl TempDirGuard {
         fn new(label: &str) -> Self {
             let unique = format!(
-                "siapbk_lan_test_{label}_{}_{}",
+                "sigurubk_lan_test_{label}_{}_{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1175,7 +1175,7 @@ mod tests {
         let js_packet = EncryptedEnvelope {
             epk: "c7LYt2qptTZgAyvI9di-46OuTjs6f9Sa3oH3NHo0qmg".to_string(),
             nonce: "FhYWFhYWFhYWFhYW".to_string(),
-            ciphertext: "42tZEL-PrVBi8WqGyOh27x8ei6l2eecKCrB8OyHJRZFFsDN5OTzO-xv__dWY6cupUbybtafxEcAqssnC-zEY-fIBwXKlP89z9LzBwB4YktdWCHrBdf4Qvk3CxZkn".to_string(),
+            ciphertext: "96eT1n1rj62vDmQDWH_HcVelfbJZ549nXIZGpeU-BuKqmW71rOtyDnO4bFNOoZDpadz7CtQPkK8SyItHhHzkFYfbEGmclBQfQUdlmG2_7ZoEBgyCYKsBmrry3gXH".to_string(),
         };
 
         let plaintext = decrypt_assessment_packet(&server_sk, &server_pk, &js_packet).unwrap();
