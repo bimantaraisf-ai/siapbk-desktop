@@ -46,7 +46,9 @@ CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_name);
 
 CREATE TABLE IF NOT EXISTS akpd_questions (
   id TEXT PRIMARY KEY,
+  package_key TEXT NOT NULL DEFAULT '',
   level TEXT NOT NULL,
+  grade_level TEXT NOT NULL DEFAULT '',
   domain TEXT NOT NULL,
   item_number INTEGER NOT NULL,
   statement TEXT NOT NULL,
@@ -60,6 +62,7 @@ CREATE TABLE IF NOT EXISTS akpd_responses (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   academic_year TEXT NOT NULL,
   student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  package_key TEXT NOT NULL DEFAULT '',
   answers_json TEXT NOT NULL DEFAULT '[]',
   score_pribadi INTEGER NOT NULL DEFAULT 0,
   score_sosial INTEGER NOT NULL DEFAULT 0,
@@ -77,6 +80,10 @@ CREATE TABLE IF NOT EXISTS sociometry_sessions (
   class_name TEXT NOT NULL,
   criteria_question TEXT NOT NULL,
   max_choices INTEGER NOT NULL DEFAULT 3,
+  weighting_mode TEXT NOT NULL DEFAULT 'equal',
+  negative_enabled INTEGER NOT NULL DEFAULT 0,
+  negative_criteria TEXT NOT NULL DEFAULT '',
+  max_negative INTEGER NOT NULL DEFAULT 1,
   choices_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -95,6 +102,34 @@ CREATE TABLE IF NOT EXISTS other_assessments (
 
 CREATE INDEX IF NOT EXISTS idx_other_assessments_student
   ON other_assessments(student_id, assessment_type);
+
+CREATE TABLE IF NOT EXISTS custom_instruments (
+  id TEXT PRIMARY KEY,
+  instrument_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'FULL',
+  scale_mode TEXT NOT NULL DEFAULT 'LIKERT_3',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  item_count INTEGER NOT NULL DEFAULT 0,
+  open_questions_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS custom_instrument_items (
+  id TEXT PRIMARY KEY,
+  instrument_id TEXT NOT NULL REFERENCES custom_instruments(id) ON DELETE CASCADE,
+  item_number INTEGER NOT NULL,
+  domain_code TEXT NOT NULL,
+  domain_label TEXT NOT NULL DEFAULT '',
+  statement TEXT NOT NULL DEFAULT '',
+  scoring_direction TEXT NOT NULL DEFAULT 'positif',
+  option_a_label TEXT NOT NULL DEFAULT '',
+  option_b_label TEXT NOT NULL DEFAULT '',
+  option_c_label TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_custom_items_inst
+  ON custom_instrument_items(instrument_id, item_number);
 
 CREATE TABLE IF NOT EXISTS rpl_documents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

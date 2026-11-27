@@ -2,10 +2,17 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { AKPD_BANK_SOAL, COUNSELING_APPROACHES, WHATSAPP_TEMPLATES } from '../src/data/bkInstruments.ts';
+import {
+  AKPD_BANK_SOAL,
+  AKPD_PACKAGES,
+  COUNSELING_APPROACHES,
+  WHATSAPP_TEMPLATES,
+  inferAkpdPackageKey,
+} from '../src/data/bkInstruments.ts';
 import { createBrowserLocalDb, type SqlExecutor } from '../src/lib/db.ts';
 import {
   createGeneratedLetter,
+  createSociometrySession,
   createStudentInboxItem,
   deleteStudent,
   exportAllTables,
@@ -16,16 +23,20 @@ import {
   listAkpdResponses,
   listBehaviorLogs,
   listCounselingRecords,
+  listCustomInstrumentItems,
+  listCustomInstruments,
   listGeneratedLetters,
   listGuestBook,
   listHomeVisits,
   listRplDocuments,
+  listSociometrySessions,
   listStudentInbox,
   listStudents,
   restoreAllTables,
   saveAkpdResponse,
   saveBehaviorLog,
   saveCounselingRecord,
+  saveCustomInstrumentWithItems,
   saveGuestBookEntry,
   saveHomeVisit,
   saveOtherAssessment,
@@ -49,14 +60,18 @@ import {
   generateLetterDefaults,
   generateProtaPromes,
   generateRplDraft,
+  scoreAumPtsdlAssessment,
   scoreDcmAssessment,
   scoreRiasecAssessment,
   scoreVakAssessment,
+  validateSociometryChoice,
 } from '../src/lib/bkLogic.ts';
 import {
   buildAkpdTemplateXlsxBytes,
+  buildCustomInstrumentTemplateXlsxBytes,
   buildStudentTemplateXlsxBytes,
   parseAkpdSpreadsheet,
+  parseCustomInstrumentSpreadsheet,
   parseStudentsSpreadsheet,
 } from '../src/lib/excel.ts';
 import {
@@ -196,27 +211,36 @@ async function runEndToEndVerification(db: SqlExecutor) {
   const waUrl = buildWhatsAppUrl('0812-3456-7890', waText);
   assert.ok(waUrl.startsWith('https://wa.me/6281234567890?text='));
 
+  const smaXQuestions = await listAkpdQuestions(db, 'SMA-X');
+  assert.equal(smaXQuestions.length, 50);
+
   await saveAkpdResponse(db, {
     academic_year: '2026/2027',
     student_id: bimaId,
-    answerIds: ['AKPD-P01'],
-    questions,
+    package_key: 'SMA-X',
+    answerIds: ['AKPD-SMA-X-01'],
+    questions: smaXQuestions,
   });
   await saveAkpdResponse(db, {
     academic_year: '2026/2027',
     student_id: bimaId,
-    answerIds: ['AKPD-P06', 'AKPD-B01'],
-    questions,
+    package_key: 'SMA-X',
+    answerIds: ['AKPD-SMA-X-15', 'AKPD-SMA-X-32'],
+    questions: smaXQuestions,
   });
-  const akpdTpl = buildAkpdTemplateXlsxBytes(questions, students);
-  const parsedAkpd = parseAkpdSpreadsheet(akpdTpl, students, questions);
+  const akpdTpl = buildAkpdTemplateXlsxBytes(smaXQuestions, students);
+  const parsedAkpd = parseAkpdSpreadsheet(akpdTpl, students, smaXQuestions);
   assert.ok(parsedAkpd.matched.length >= 1);
 
   const responses = await listAkpdResponses(db, '2026/2027');
   assert.equal(responses.length, 1);
-  const analysis = analyzeAkpdClass(questions, responses);
+  const analysis = analyzeAkpdClass(smaXQuestions, responses);
   assert.equal(analysis.respondentCount, 1);
-  assert.ok(analysis.rankedTopics.some((t) => t.questionId === 'AKPD-P06' && t.isCritical));
+  assert.equal(analysis.totalYesCount, 2);
+  const critTopic = analysis.rankedTopics.find((t) => t.questionId === 'AKPD-SMA-X-15');
+  assert.ok(critTopic && critTopic.isCritical);
+  assert.equal(critTopic.percentage, 100);
+  assert.equal(critTopic.relativeWeight, 50);
 
   const xaStudents = students.filter((s) => s.class_name === 'X-A');
   const socAnalysis = analyzeSociometry(xaStudents, [
@@ -226,11 +250,59 @@ async function runEndToEndVerification(db: SqlExecutor) {
   const cindyNode = socAnalysis.nodes.find((n) => n.student.id === cindyId);
   assert.equal(cindyNode?.category, 'Rejected');
 
-  const vak = scoreVakAssessment({ 'VAK-1': 2, 'VAK-4': 2, 'VAK-7': 1 });
+  await saveCustomInstrumentWithItems(
+    db,
+    {
+      id: 'VAK-TEST',
+      instrument_type: 'VAK',
+      title: 'LJD VAK Test',
+      mode: 'LJD',
+      scale_mode: 'ABC',
+    },
+    [
+      {
+        id: 'VAK-T-001',
+        item_number: 1,
+        domain_code: 'ABC',
+        domain_label: 'ABC',
+        statement: '',
+        scoring_direction: 'positif',
+        option_a_label: '',
+        option_b_label: '',
+        option_c_label: '',
+      },
+      {
+        id: 'VAK-T-002',
+        item_number: 2,
+        domain_code: 'ABC',
+        domain_label: 'ABC',
+        statement: '',
+        scoring_direction: 'positif',
+        option_a_label: '',
+        option_b_label: '',
+        option_c_label: '',
+      },
+    ],
+  );
+  const savedVakItems = await listCustomInstrumentItems(db, 'VAK-TEST');
+  assert.equal((await listCustomInstruments(db, 'VAK')).length, 1);
+  const vak = scoreVakAssessment(savedVakItems, { 'VAK-T-001': 'A', 'VAK-T-002': 'A' });
   assert.equal(vak.dominants[0], 'Visual');
-  const riasec = scoreRiasecAssessment({ I1: 2, I2: 2, R1: 1, A1: 1 });
+  const riasec = scoreRiasecAssessment(
+    [
+      { id: 'RI-1', instrument_id: 'R', item_number: 1, domain_code: 'I', domain_label: 'I', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
+      { id: 'RI-2', instrument_id: 'R', item_number: 2, domain_code: 'R', domain_label: 'R', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
+    ],
+    { 'RI-1': 5, 'RI-2': 2 },
+  );
   assert.equal(riasec.hollandCode[0], 'I');
-  const dcm = scoreDcmAssessment(['DCM-BLJ-1', 'DCM-BLJ-2']);
+  const dcm = scoreDcmAssessment(
+    [
+      { id: 'DCM-1', instrument_id: 'D', item_number: 1, domain_code: '7. Belajar', domain_label: '7. Belajar', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
+      { id: 'DCM-2', instrument_id: 'D', item_number: 2, domain_code: '7. Belajar', domain_label: '7. Belajar', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
+    ],
+    ['DCM-1', 'DCM-2'],
+  );
   assert.equal(dcm.totalChecked, 2);
 
   await saveOtherAssessment(db, {
@@ -460,7 +532,7 @@ test('Fondasi SQLite + Modul 1-4 end-to-end verification (SQLite)', async () => 
     const tables = await db.select<{ name: string }[]>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
     );
-    assert.equal(tables.length, 13);
+    assert.equal(tables.length, 15);
     await runEndToEndVerification(db);
   } finally {
     raw.close();
@@ -552,5 +624,176 @@ test('portalCrypto berjalan tanpa crypto.subtle dan cocok dengan vektor lintas-b
     );
   } finally {
     Object.defineProperty(globalThis, 'crypto', { configurable: true, value: prevCrypto });
+  }
+});
+
+test('Bank AKPD 9 paket x 50 butir (450 butir) & 3 perbaikan redaksi terverifikasi lengkap', () => {
+  assert.equal(AKPD_PACKAGES.length, 9);
+  assert.equal(AKPD_BANK_SOAL.length, 450);
+
+  for (const pkg of AKPD_PACKAGES) {
+    const items = AKPD_BANK_SOAL.filter((q) => q.packageKey === pkg.key);
+    assert.equal(items.length, 50, `Paket ${pkg.key} harus berisi tepat 50 butir`);
+    const numbers = items.map((i) => i.itemNumber).sort((a, b) => a - b);
+    assert.deepEqual(numbers, Array.from({ length: 50 }, (_, idx) => idx + 1));
+  }
+
+  // Periksa pemecahan butir 9-12 pada SMP Kelas 7
+  assert.equal(
+    AKPD_BANK_SOAL.find((q) => q.id === 'AKPD-SMP-7-09')?.statement,
+    'Saya merasa malu dengan kondisi fisik (jasmani) yang dimiliki',
+  );
+  assert.equal(
+    AKPD_BANK_SOAL.find((q) => q.id === 'AKPD-SMP-7-10')?.statement,
+    'Saya merasa kurang mendapatkan perhatian dari orang tua',
+  );
+  assert.equal(
+    AKPD_BANK_SOAL.find((q) => q.id === 'AKPD-SMP-7-11')?.statement,
+    'Saya belum tahu cara menjaga kesehatan yang baik dan benar',
+  );
+  assert.equal(
+    AKPD_BANK_SOAL.find((q) => q.id === 'AKPD-SMP-7-12')?.statement,
+    'Saya belum tahu tentang potensi diri saya sendiri',
+  );
+
+  // Periksa 3 perbaikan redaksi wajib
+  assert.equal(
+    AKPD_BANK_SOAL.find((q) => q.id === 'AKPD-SMA-XI-14')?.statement,
+    'Saya kadang masih membuang sampah sembarangan',
+  );
+  assert.equal(
+    AKPD_BANK_SOAL.find((q) => q.id === 'AKPD-SMA-XII-06')?.statement,
+    'Saya merasa tertekan (stres) akan menghadapi Ujian Sekolah / Asesmen Akhir / SNBT',
+  );
+  assert.equal(
+    AKPD_BANK_SOAL.find((q) => q.id === 'AKPD-SMP-9-15')?.statement,
+    'Saya merasa sulit mengendalikan ketergantungan pada handphone',
+  );
+
+  // Periksa pemetaan SMK memakai Bidang 1-13 Pribadi, 14-25 Sosial, 26-37 Belajar, 38-50 Karir
+  const smkX = AKPD_BANK_SOAL.filter((q) => q.packageKey === 'SMK-X');
+  assert.equal(smkX.filter((q) => q.domain === 'Pribadi').length, 13);
+  assert.equal(smkX.filter((q) => q.domain === 'Sosial').length, 12);
+  assert.equal(smkX.filter((q) => q.domain === 'Belajar').length, 12);
+  assert.equal(smkX.filter((q) => q.domain === 'Karier').length, 13);
+
+  assert.equal(inferAkpdPackageKey('SMP', '9A'), 'SMP-9');
+  assert.equal(inferAkpdPackageKey('SMK', 'XII TKJ 1'), 'SMK-XII');
+});
+
+test('Validasi pilihan ilegal Sosiometri dan perhitungan indeks Ip, Ir, Ik, bobot ranking, klik', () => {
+  const mk = (id: number, name: string) => ({
+    id,
+    nisn: '',
+    full_name: name,
+    gender: 'P' as const,
+    class_name: 'XI-A',
+    grade_level: 'XI',
+    birth_place_date: '',
+    address: '',
+    parent_name: '',
+    parent_phone: '',
+    family_condition: '',
+    is_kip: 0,
+    risk_flag: 0,
+    status: 'Aktif' as const,
+  });
+  const pupils = [mk(1, 'Ani'), mk(2, 'Bela'), mk(3, 'Cinta'), mk(4, 'Dina'), mk(5, 'Eka')];
+  const classIds = new Set(pupils.map((p) => p.id));
+
+  // Tolak pilih diri sendiri, duplikat, negatif nonaktif, tumpang tindih, beda kelas
+  assert.ok(validateSociometryChoice({ studentId: 1, chosenIds: [1], classStudentIds: classIds, maxChoices: 3, negativeEnabled: false, maxNegative: 1 }).error);
+  assert.ok(validateSociometryChoice({ studentId: 1, chosenIds: [2, 2], classStudentIds: classIds, maxChoices: 3, negativeEnabled: false, maxNegative: 1 }).error);
+  assert.ok(validateSociometryChoice({ studentId: 1, chosenIds: [2], rejectedIds: [3], classStudentIds: classIds, maxChoices: 3, negativeEnabled: false, maxNegative: 1 }).error);
+  assert.ok(validateSociometryChoice({ studentId: 1, chosenIds: [2], rejectedIds: [2], classStudentIds: classIds, maxChoices: 3, negativeEnabled: true, maxNegative: 1 }).error);
+  assert.ok(validateSociometryChoice({ studentId: 1, chosenIds: [99], classStudentIds: classIds, maxChoices: 3, negativeEnabled: false, maxNegative: 1 }).error);
+
+  // Klik {1,2,3} saling memilih; siswa #5 absen/belum mengisi namun tetap jadi sasaran sah #4
+  const analysis = analyzeSociometry(
+    pupils,
+    [
+      { studentId: 1, chosenIds: [2, 3], rejectedIds: [] },
+      { studentId: 2, chosenIds: [1, 3], rejectedIds: [] },
+      { studentId: 3, chosenIds: [1, 2], rejectedIds: [] },
+      { studentId: 4, chosenIds: [1, 5], rejectedIds: [] },
+    ],
+    { weightingMode: 'rank', negativeEnabled: false },
+  );
+
+  assert.equal(analysis.respondentCount, 4);
+  assert.equal(analysis.mutualPairs.length, 3); // (1,2), (1,3), (2,3)
+  assert.equal(analysis.cliques.length, 1);
+  assert.deepEqual(analysis.cliques[0].memberIds.slice().sort((a, b) => a - b), [1, 2, 3]);
+  // Ik = 2*3 / (5*4) = 0.3
+  assert.equal(analysis.cohesionIndex, 0.3);
+  const ani = analysis.nodes.find((n) => n.student.id === 1)!;
+  assert.equal(ani.chosenCount, 3);
+  assert.equal(ani.ip, 0.75); // 3 / (5 - 1)
+  assert.equal(ani.ir, 0);
+  // 2 memberi #1 (+3), 3 memberi #1 (+3), 4 memberi #1 (+3) -> weightedScore = 9
+  assert.equal(ani.weightedScore, 9);
+  const eka = analysis.nodes.find((n) => n.student.id === 5)!;
+  assert.equal(eka.hasSubmitted, false); // belum mengisi tapi dipilih oleh Dina
+  assert.equal(eka.chosenCount, 1);
+});
+
+test('Scoring BYOI/LJD AUM PTSDL (positif/negatif + openQuestions), Excel BYOI, & bersih dari soal berhak cipta', async () => {
+  const { db, raw } = createSqliteTestExecutor();
+  try {
+    await seedDatabase(db);
+    await createSociometrySession(db, {
+      academic_year: '2026/2027',
+      class_name: 'X-A',
+      criteria_question: 'Teman diskusi',
+      max_choices: 2,
+      weighting_mode: 'rank',
+      negative_enabled: false,
+    });
+    const sessions = await listSociometrySessions(db);
+    assert.equal(sessions[0].negative_enabled, 0);
+    assert.equal(sessions[0].weighting_mode, 'rank');
+
+    const aumItems = [
+      { id: 'A1', instrument_id: 'AUM', item_number: 1, domain_code: 'P', domain_label: 'P', statement: '', scoring_direction: 'positif' as const, option_a_label: '', option_b_label: '', option_c_label: '' },
+      { id: 'A2', instrument_id: 'AUM', item_number: 2, domain_code: 'T', domain_label: 'T', statement: '', scoring_direction: 'negatif' as const, option_a_label: '', option_b_label: '', option_c_label: '' },
+      { id: 'A3', instrument_id: 'AUM', item_number: 3, domain_code: 'T', domain_label: 'T', statement: '', scoring_direction: 'positif' as const, option_a_label: '', option_b_label: '', option_c_label: '' },
+    ];
+    // A1 positif U=3; A2 negatif SL=4 -> reversed 0; A3 positif J=0 => total 3/12 = 25%
+    const aumRes = scoreAumPtsdlAssessment(aumItems, { A1: 'U', A2: 'SL', A3: 'J' }, ['Kurang buku', '', 'Butuh tutor']);
+    assert.equal(aumRes.totalScore, 3);
+    assert.equal(aumRes.maxTotalScore, 12);
+    assert.equal(aumRes.overallPercentage, 25);
+    assert.equal(aumRes.domains.find((d) => d.code === 'P')?.percentage, 75);
+    assert.equal(aumRes.domains.find((d) => d.code === 'T')?.percentage, 0);
+    assert.equal(aumRes.openAnswers[2], 'Butuh tutor');
+
+    const tpl = buildCustomInstrumentTemplateXlsxBytes('AUM_PTSDL');
+    const parsedItems = parseCustomInstrumentSpreadsheet(tpl, 'AUM_PTSDL', 'AUM-XLSX');
+    assert.equal(parsedItems.length, 3);
+    assert.equal(parsedItems[1].scoring_direction, 'negatif');
+  } finally {
+    raw.close();
+  }
+
+  // Pastikan tidak ada butir soal hardcoded VAK/RIASEC/DCM/AUM yang tersisa
+  const inspectedFiles = [
+    new URL('../src/data/bkInstruments.ts', import.meta.url),
+    new URL('../src/lib/bkLogic.ts', import.meta.url),
+    new URL('../src/mobile/studentPortal.ts', import.meta.url),
+    new URL('../src-tauri/src/student_portal.html', import.meta.url),
+  ];
+  const forbiddenLiterals = [
+    'Saya lebih mudah mengingat materi jika membaca catatan berwarna',
+    'Sering pusing, lelah, atau kurang tidur sehingga sulit berkonsentrasi',
+    'Saya suka merakit, memperbaiki alat elektronik, mesin',
+    'VAK_QUESTIONS',
+    'RIASEC_QUESTIONS',
+    'DCM_ITEMS',
+  ];
+  for (const url of inspectedFiles) {
+    const content = readFileSync(url, 'utf8');
+    for (const needle of forbiddenLiterals) {
+      assert.ok(!content.includes(needle), `Teks terlarang "${needle}" tidak boleh ada di ${url.pathname}`);
+    }
   }
 });

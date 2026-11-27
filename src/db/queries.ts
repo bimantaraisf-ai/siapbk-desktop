@@ -5,6 +5,8 @@ import type {
   AkpdResponse,
   BehaviorLog,
   CounselingRecord,
+  CustomInstrumentItemRow,
+  CustomInstrumentRow,
   GeneratedLetter,
   GuestBookEntry,
   HomeVisit,
@@ -20,7 +22,7 @@ import type {
   StudentInboxItem,
   StudentInboxStatus,
 } from '../types/models';
-import type { ServiceComponent, ServiceDomain } from '../data/bkInstruments';
+import type { ByoiInstrumentType, EducationLevel, ServiceComponent, ServiceDomain } from '../data/bkInstruments';
 
 export async function getSchoolSettings(db: SqlExecutor): Promise<SchoolSettings> {
   const rows = await db.select<SchoolSettings[]>('SELECT * FROM school_settings WHERE id = 1;');
@@ -194,14 +196,22 @@ export async function deleteStudent(db: SqlExecutor, studentId: number): Promise
 
 export async function listAkpdQuestions(
   db: SqlExecutor,
-  level?: 'SMP' | 'SMA' | 'ALL',
+  levelOrPackage?: EducationLevel | string,
 ): Promise<AkpdQuestionRow[]> {
-  if (!level || level === 'ALL') {
-    return db.select<AkpdQuestionRow[]>('SELECT * FROM akpd_questions ORDER BY item_number ASC;');
+  if (!levelOrPackage || levelOrPackage === 'ALL') {
+    return db.select<AkpdQuestionRow[]>(
+      'SELECT * FROM akpd_questions ORDER BY package_key ASC, item_number ASC;',
+    );
+  }
+  if (levelOrPackage.includes('-')) {
+    return db.select<AkpdQuestionRow[]>(
+      'SELECT * FROM akpd_questions WHERE package_key = $1 ORDER BY item_number ASC;',
+      [levelOrPackage],
+    );
   }
   return db.select<AkpdQuestionRow[]>(
-    `SELECT * FROM akpd_questions WHERE level = 'ALL' OR level = $1 ORDER BY item_number ASC;`,
-    [level],
+    `SELECT * FROM akpd_questions WHERE level = 'ALL' OR level = $1 ORDER BY package_key ASC, item_number ASC;`,
+    [levelOrPackage],
   );
 }
 
@@ -220,18 +230,25 @@ export async function saveAkpdResponse(
   params: {
     academic_year: string;
     student_id: number;
+    package_key?: string;
     answerIds: string[];
     questions: AkpdQuestionRow[];
   },
 ): Promise<void> {
   const uniqueIds = Array.from(new Set(params.answerIds));
   const scores = computeAkpdScores(uniqueIds, params.questions);
+  const pkgKey =
+    params.package_key ??
+    params.questions.find((q) => uniqueIds.includes(q.id))?.package_key ??
+    params.questions[0]?.package_key ??
+    '';
   await db.execute(
     `INSERT INTO akpd_responses (
-      academic_year, student_id, answers_json,
+      academic_year, student_id, package_key, answers_json,
       score_pribadi, score_sosial, score_belajar, score_karier, submitted_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, datetime('now'))
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, datetime('now'))
     ON CONFLICT(academic_year, student_id) DO UPDATE SET
+      package_key = excluded.package_key,
       answers_json = excluded.answers_json,
       score_pribadi = excluded.score_pribadi,
       score_sosial = excluded.score_sosial,
@@ -241,6 +258,7 @@ export async function saveAkpdResponse(
     [
       params.academic_year,
       params.student_id,
+      pkgKey,
       JSON.stringify(uniqueIds),
       scores.pribadi,
       scores.sosial,
@@ -258,14 +276,67 @@ export async function listSociometrySessions(db: SqlExecutor): Promise<Sociometr
 
 export async function createSociometrySession(
   db: SqlExecutor,
-  input: { academic_year: string; class_name: string; criteria_question: string; max_choices: number },
+  input: {
+    academic_year: string;
+    class_name: string;
+    criteria_question: string;
+    max_choices: number;
+    weighting_mode?: 'equal' | 'rank';
+    negative_enabled?: boolean;
+    negative_criteria?: string;
+    max_negative?: number;
+  },
 ): Promise<number> {
   const res = await db.execute(
-    `INSERT INTO sociometry_sessions (academic_year, class_name, criteria_question, max_choices, choices_json)
-     VALUES ($1, $2, $3, $4, '[]');`,
-    [input.academic_year, input.class_name, input.criteria_question, input.max_choices],
+    `INSERT INTO sociometry_sessions (
+      academic_year, class_name, criteria_question, max_choices,
+      weighting_mode, negative_enabled, negative_criteria, max_negative, choices_json
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]');`,
+    [
+      input.academic_year,
+      input.class_name,
+      input.criteria_question,
+      Math.max(1, Math.min(3, input.max_choices)),
+      input.weighting_mode ?? 'equal',
+      input.negative_enabled ? 1 : 0,
+      input.negative_criteria?.trim() ?? '',
+      Math.max(1, Math.min(2, input.max_negative ?? 1)),
+    ],
   );
   return res.lastInsertId ?? 0;
+}
+
+export async function updateSociometrySessionConfig(
+  db: SqlExecutor,
+  sessionId: number,
+  config: {
+    criteria_question: string;
+    max_choices: number;
+    weighting_mode: 'equal' | 'rank';
+    negative_enabled: boolean;
+    negative_criteria: string;
+    max_negative: number;
+  },
+): Promise<void> {
+  await db.execute(
+    `UPDATE sociometry_sessions SET
+      criteria_question = $1,
+      max_choices = $2,
+      weighting_mode = $3,
+      negative_enabled = $4,
+      negative_criteria = $5,
+      max_negative = $6
+     WHERE id = $7;`,
+    [
+      config.criteria_question,
+      Math.max(1, Math.min(3, config.max_choices)),
+      config.weighting_mode,
+      config.negative_enabled ? 1 : 0,
+      config.negative_criteria.trim(),
+      Math.max(1, Math.min(2, config.max_negative)),
+      sessionId,
+    ],
+  );
 }
 
 export async function updateSociometryChoices(
@@ -302,7 +373,7 @@ export async function saveOtherAssessment(
   db: SqlExecutor,
   input: {
     student_id: number;
-    assessment_type: 'VAK' | 'RIASEC' | 'DCM';
+    assessment_type: ByoiInstrumentType;
     result_summary: string;
     detail: unknown;
   },
@@ -313,6 +384,130 @@ export async function saveOtherAssessment(
     [input.student_id, input.assessment_type, input.result_summary, JSON.stringify(input.detail)],
   );
   return res.lastInsertId ?? 0;
+}
+
+export async function listCustomInstruments(
+  db: SqlExecutor,
+  instrumentType?: ByoiInstrumentType,
+): Promise<CustomInstrumentRow[]> {
+  if (instrumentType) {
+    return db.select<CustomInstrumentRow[]>(
+      'SELECT * FROM custom_instruments WHERE instrument_type = $1 ORDER BY is_active DESC, updated_at DESC;',
+      [instrumentType],
+    );
+  }
+  return db.select<CustomInstrumentRow[]>(
+    'SELECT * FROM custom_instruments ORDER BY instrument_type ASC, is_active DESC, updated_at DESC;',
+  );
+}
+
+export async function listCustomInstrumentItems(
+  db: SqlExecutor,
+  instrumentId?: string,
+): Promise<CustomInstrumentItemRow[]> {
+  if (instrumentId) {
+    return db.select<CustomInstrumentItemRow[]>(
+      'SELECT * FROM custom_instrument_items WHERE instrument_id = $1 ORDER BY item_number ASC;',
+      [instrumentId],
+    );
+  }
+  return db.select<CustomInstrumentItemRow[]>(
+    'SELECT * FROM custom_instrument_items ORDER BY instrument_id ASC, item_number ASC;',
+  );
+}
+
+export async function saveCustomInstrumentWithItems(
+  db: SqlExecutor,
+  instrument: {
+    id: string;
+    instrument_type: ByoiInstrumentType;
+    title: string;
+    mode: 'FULL' | 'LJD';
+    scale_mode: string;
+    open_questions?: string[];
+  },
+  items: Omit<CustomInstrumentItemRow, 'instrument_id'>[],
+): Promise<void> {
+  await db.execute(
+    'UPDATE custom_instruments SET is_active = 0 WHERE instrument_type = $1;',
+    [instrument.instrument_type],
+  );
+
+  await db.execute(
+    `INSERT INTO custom_instruments (
+      id, instrument_type, title, mode, scale_mode, is_active, item_count, open_questions_json, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, datetime('now'))
+    ON CONFLICT(id) DO UPDATE SET
+      instrument_type = excluded.instrument_type,
+      title = excluded.title,
+      mode = excluded.mode,
+      scale_mode = excluded.scale_mode,
+      is_active = 1,
+      item_count = excluded.item_count,
+      open_questions_json = excluded.open_questions_json,
+      updated_at = datetime('now');`,
+    [
+      instrument.id,
+      instrument.instrument_type,
+      instrument.title.trim(),
+      instrument.mode,
+      instrument.scale_mode,
+      items.length,
+      JSON.stringify(instrument.open_questions ?? []),
+    ],
+  );
+
+  await db.execute('DELETE FROM custom_instrument_items WHERE instrument_id = $1;', [instrument.id]);
+
+  const CHUNK = 50;
+  for (let i = 0; i < items.length; i += CHUNK) {
+    const slice = items.slice(i, i + CHUNK);
+    const valuesSql: string[] = [];
+    const binds: unknown[] = [];
+    let p = 1;
+    for (const item of slice) {
+      valuesSql.push(`($${p},$${p + 1},$${p + 2},$${p + 3},$${p + 4},$${p + 5},$${p + 6},$${p + 7},$${p + 8},$${p + 9})`);
+      binds.push(
+        item.id,
+        instrument.id,
+        item.item_number,
+        item.domain_code,
+        item.domain_label,
+        item.statement,
+        item.scoring_direction,
+        item.option_a_label,
+        item.option_b_label,
+        item.option_c_label,
+      );
+      p += 10;
+    }
+    await db.execute(
+      `INSERT INTO custom_instrument_items (
+        id, instrument_id, item_number, domain_code, domain_label,
+        statement, scoring_direction, option_a_label, option_b_label, option_c_label
+      ) VALUES ${valuesSql.join(', ')};`,
+      binds,
+    );
+  }
+}
+
+export async function activateCustomInstrument(
+  db: SqlExecutor,
+  instrumentId: string,
+  instrumentType: ByoiInstrumentType,
+): Promise<void> {
+  await db.execute('UPDATE custom_instruments SET is_active = 0 WHERE instrument_type = $1;', [
+    instrumentType,
+  ]);
+  await db.execute(
+    `UPDATE custom_instruments SET is_active = 1, updated_at = datetime('now') WHERE id = $1;`,
+    [instrumentId],
+  );
+}
+
+export async function deleteCustomInstrument(db: SqlExecutor, instrumentId: string): Promise<void> {
+  await db.execute('DELETE FROM custom_instrument_items WHERE instrument_id = $1;', [instrumentId]);
+  await db.execute('DELETE FROM custom_instruments WHERE id = $1;', [instrumentId]);
 }
 
 export async function listRplDocuments(db: SqlExecutor): Promise<RplDocument[]> {
@@ -644,6 +839,8 @@ const BACKUP_TABLES = [
   'akpd_responses',
   'sociometry_sessions',
   'other_assessments',
+  'custom_instruments',
+  'custom_instrument_items',
   'rpl_documents',
   'counseling_records',
   'student_inbox',

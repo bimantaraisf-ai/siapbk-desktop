@@ -609,9 +609,9 @@ export function StudentsPage({
               </div>
 
               <div className="rounded-xl border border-[#E2E8F0] p-3.5">
-                <h3 className="text-sm font-semibold text-[#0F172A]">Gaya Belajar (VAK), RIASEC & DCM</h3>
+                <h3 className="text-sm font-semibold text-[#0F172A]">Gaya Belajar (VAK), RIASEC, DCM & AUM PTSDL</h3>
                 {detail360.otherAssessments.length === 0 ? (
-                  <p className="mt-2 text-xs text-[#64748B]">Belum ada hasil VAK, RIASEC, atau DCM.</p>
+                  <p className="mt-2 text-xs text-[#64748B]">Belum ada hasil VAK, RIASEC, DCM, atau AUM PTSDL.</p>
                 ) : (
                   <ul className="mt-2 space-y-2 text-xs">
                     {detail360.otherAssessments.map((a) => (

@@ -41,6 +41,8 @@ import {
   listAkpdResponses,
   listBehaviorLogs,
   listCounselingRecords,
+  listCustomInstrumentItems,
+  listCustomInstruments,
   listGeneratedLetters,
   listGuestBook,
   listHomeVisits,
@@ -65,6 +67,8 @@ import type {
   AkpdResponse,
   BehaviorLog,
   CounselingRecord,
+  CustomInstrumentItemRow,
+  CustomInstrumentRow,
   GeneratedLetter,
   GuestBookEntry,
   HomeVisit,
@@ -110,6 +114,8 @@ export function App() {
   const [akpdResponses, setAkpdResponses] = useState<AkpdResponse[]>([]);
   const [sociometrySessions, setSociometrySessions] = useState<SociometrySession[]>([]);
   const [otherAssessments, setOtherAssessments] = useState<OtherAssessment[]>([]);
+  const [customInstruments, setCustomInstruments] = useState<CustomInstrumentRow[]>([]);
+  const [customInstrumentItems, setCustomInstrumentItems] = useState<CustomInstrumentItemRow[]>([]);
   const [rplDocuments, setRplDocuments] = useState<RplDocument[]>([]);
   const [counselingRecords, setCounselingRecords] = useState<CounselingRecord[]>([]);
   const [studentInbox, setStudentInbox] = useState<StudentInboxItem[]>([]);
@@ -139,6 +145,8 @@ export function App() {
       respList,
       socList,
       otherList,
+      customInstList,
+      customItemList,
       rplList,
       counList,
       inboxList,
@@ -153,6 +161,8 @@ export function App() {
       listAkpdResponses(executor),
       listSociometrySessions(executor),
       listOtherAssessments(executor),
+      listCustomInstruments(executor),
+      listCustomInstrumentItems(executor),
       listRplDocuments(executor),
       listCounselingRecords(executor),
       listStudentInbox(executor),
@@ -167,6 +177,8 @@ export function App() {
     setAkpdResponses(respList);
     setSociometrySessions(socList);
     setOtherAssessments(otherList);
+    setCustomInstruments(customInstList);
+    setCustomInstrumentItems(customItemList);
     setRplDocuments(rplList);
     setCounselingRecords(counList);
     setStudentInbox(inboxList);
@@ -519,6 +531,8 @@ export function App() {
               responses={akpdResponses}
               sociometrySessions={sociometrySessions}
               otherAssessments={otherAssessments}
+              customInstruments={customInstruments}
+              customInstrumentItems={customInstrumentItems}
               academicYear={academicYear}
               onChangeAcademicYear={setAcademicYear}
               lanStatus={lanStatus}

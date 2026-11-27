@@ -298,6 +298,47 @@ fn mark_encrypted_pin_if_settings_exist(conn: &Connection) {
     }
 }
 
+fn ensure_column(conn: &Connection, table: &str, col: &str, alter_sql: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table});"))
+        .map_err(|_| format!("Gagal memeriksa struktur tabel {table}."))?;
+    let mut exists = false;
+    let mut rows = stmt
+        .query([])
+        .map_err(|_| format!("Gagal membaca daftar kolom tabel {table}."))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|_| format!("Gagal memindai kolom tabel {table}."))?
+    {
+        let name: String = row.get(1).unwrap_or_default();
+        if name == col {
+            exists = true;
+            break;
+        }
+    }
+    if !exists {
+        conn.execute(alter_sql, [])
+            .map_err(|_| format!("Gagal memperbarui kolom {col} pada tabel {table}."))?;
+    }
+    Ok(())
+}
+
+fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
+    let migrations = [
+        ("akpd_questions", "package_key", "ALTER TABLE akpd_questions ADD COLUMN package_key TEXT NOT NULL DEFAULT '';"),
+        ("akpd_questions", "grade_level", "ALTER TABLE akpd_questions ADD COLUMN grade_level TEXT NOT NULL DEFAULT '';"),
+        ("akpd_responses", "package_key", "ALTER TABLE akpd_responses ADD COLUMN package_key TEXT NOT NULL DEFAULT '';"),
+        ("sociometry_sessions", "weighting_mode", "ALTER TABLE sociometry_sessions ADD COLUMN weighting_mode TEXT NOT NULL DEFAULT 'equal';"),
+        ("sociometry_sessions", "negative_enabled", "ALTER TABLE sociometry_sessions ADD COLUMN negative_enabled INTEGER NOT NULL DEFAULT 0;"),
+        ("sociometry_sessions", "negative_criteria", "ALTER TABLE sociometry_sessions ADD COLUMN negative_criteria TEXT NOT NULL DEFAULT '';"),
+        ("sociometry_sessions", "max_negative", "ALTER TABLE sociometry_sessions ADD COLUMN max_negative INTEGER NOT NULL DEFAULT 1;"),
+    ];
+    for (table, col, sql) in migrations {
+        ensure_column(conn, table, col, sql)?;
+    }
+    Ok(())
+}
+
 fn open_verified_encrypted_conn(db_path: &Path, hex_key: &str) -> Result<Connection, String> {
     let conn = Connection::open(db_path)
         .map_err(|_| "Gagal membuka berkas database terenkripsi.".to_string())?;
@@ -306,6 +347,7 @@ fn open_verified_encrypted_conn(db_path: &Path, hex_key: &str) -> Result<Connect
         .map_err(|_| "PIN keamanan salah atau database tidak dapat didekripsi.".to_string())?;
     conn.execute_batch(INITIAL_SCHEMA_SQL)
         .map_err(|_| "Gagal memastikan skema database SI Guru BK.".to_string())?;
+    ensure_schema_columns(&conn)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")
         .map_err(|_| "Gagal mengaktifkan integritas relasi SQLite.".to_string())?;
     mark_encrypted_pin_if_settings_exist(&conn);

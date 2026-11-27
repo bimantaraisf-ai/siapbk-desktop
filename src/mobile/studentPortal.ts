@@ -5,6 +5,10 @@ interface SessionQuestion {
   domain: string;
   number: number;
   statement: string;
+  categoryTag?: string;
+  optionA?: string;
+  optionB?: string;
+  optionC?: string;
 }
 
 interface SessionStudent {
@@ -13,12 +17,25 @@ interface SessionStudent {
   className: string;
 }
 
+interface SociometryConfig {
+  sessionId: number;
+  criteriaQuestion: string;
+  maxChoices: number;
+  negativeEnabled: boolean;
+  negativeCriteria: string;
+  maxNegative: number;
+}
+
 interface SessionInfo {
   schoolName: string;
   academicYear: string;
-  assessmentType: 'AKPD' | 'VAK' | 'RIASEC' | 'DCM';
+  assessmentType: 'AKPD' | 'SOSIOMETRI' | 'VAK' | 'RIASEC' | 'DCM' | 'AUM_PTSDL';
   title: string;
   targetClass: string;
+  instrumentMode?: 'FULL' | 'LJD' | string;
+  scaleMode?: string;
+  openQuestions?: string[];
+  sociometry?: SociometryConfig | null;
   questions: SessionQuestion[];
   classes: string[];
   students: SessionStudent[];
@@ -84,12 +101,23 @@ async function bootPortal() {
     return;
   }
 
-  const isScale = session.assessmentType === 'VAK' || session.assessmentType === 'RIASEC';
+  const isSoc = session.assessmentType === 'SOSIOMETRI';
+  const isScale =
+    session.assessmentType === 'VAK' ||
+    session.assessmentType === 'RIASEC' ||
+    session.assessmentType === 'AUM_PTSDL';
+  const isLjd = session.instrumentMode === 'LJD';
+
   let selectedClass = session.targetClass || session.classes[0] || '';
   let nameFilter = '';
   let selectedStudentId = 0;
   const checkedSet = new Set<string>();
-  const scaleMap: Record<string, number> = {};
+  const scaleMap: Record<string, string | number> = {};
+  let chosenIds: number[] = [];
+  let rejectedIds: number[] = [];
+  let positiveReason = '';
+  let negativeReason = '';
+  let openAnswers: string[] = ['', '', ''];
   let busy = false;
 
   root.replaceChildren();
@@ -110,7 +138,6 @@ async function bootPortal() {
   // Card 1: Pilih Kelas & Nama Siswa
   const idCard = el('section', 'card');
   idCard.appendChild(el('h2', 'card-title', '1. Identitas Siswa'));
-
   const grid = el('div', 'grid2');
 
   const classField = el('div', 'field');
@@ -129,6 +156,9 @@ async function bootPortal() {
       if (c === selectedClass) opt.selected = true;
       classSelect.appendChild(opt);
     }
+  }
+  if (isSoc && session.targetClass) {
+    classSelect.disabled = true;
   }
   classField.append(classLabel, classSelect);
 
@@ -152,6 +182,29 @@ async function bootPortal() {
   grid.append(classField, searchField, studentField);
   idCard.appendChild(grid);
 
+  const form = el('form', 'stack');
+  const countPill = el('div', 'info-pill');
+  const questionsWrap = el('div', 'stack');
+
+  function getSociometryError(): string | null {
+    if (!isSoc || !session.sociometry) return null;
+    if (!selectedStudentId) return 'Pilih nama kamu terlebih dahulu.';
+    if (chosenIds.length === 0) return 'Pilih minimal 1 teman sekelas pada pilihan positif.';
+    if (chosenIds.includes(selectedStudentId) || rejectedIds.includes(selectedStudentId)) {
+      return 'Tidak diperbolehkan memilih diri sendiri.';
+    }
+    const posSet = new Set(chosenIds);
+    if (posSet.size !== chosenIds.length) return 'Pilihan positif tidak boleh ganda.';
+    const negSet = new Set(rejectedIds);
+    if (negSet.size !== rejectedIds.length) return 'Pilihan negatif tidak boleh ganda.';
+    if (rejectedIds.some((id) => posSet.has(id))) {
+      return 'Siswa yang sama tidak boleh ada di pilihan positif dan negatif sekaligus.';
+    }
+    return null;
+  }
+
+  let renderSociometryCard: () => void = () => {};
+
   function refreshStudentOptions() {
     studentSelect.replaceChildren();
     const ph = el('option', undefined, '-- Pilih nama kamu --');
@@ -174,6 +227,11 @@ async function bootPortal() {
       selectedStudentId = 0;
       studentSelect.value = '0';
     }
+    if (isSoc) {
+      chosenIds = chosenIds.filter((id) => id !== selectedStudentId);
+      rejectedIds = rejectedIds.filter((id) => id !== selectedStudentId);
+      renderSociometryCard();
+    }
   }
 
   classSelect.addEventListener('change', () => {
@@ -189,86 +247,364 @@ async function bootPortal() {
   });
   studentSelect.addEventListener('change', () => {
     selectedStudentId = Number(studentSelect.value) || 0;
+    chosenIds = chosenIds.filter((id) => id !== selectedStudentId);
+    rejectedIds = rejectedIds.filter((id) => id !== selectedStudentId);
     statusBanner.classList.add('hidden');
     errorBanner.classList.add('hidden');
+    if (isSoc) renderSociometryCard();
     updateSubmitState();
   });
 
-  // Card 2: Butir Asesmen
-  const form = el('form', 'stack');
-  const countPill = el('div', 'info-pill');
-  const questionsWrap = el('div', 'stack');
-
   function updateCountLabel() {
-    if (isScale) {
+    if (isSoc && session.sociometry) {
+      countPill.textContent = `Sosiometri Kelas ${selectedClass} • Pilih ${chosenIds.length}/${session.sociometry.maxChoices} teman sekelas (jawaban bersifat rahasia).`;
+    } else if (isScale) {
       const answered = Object.keys(scaleMap).length;
-      countPill.textContent = `Progres jawaban: ${answered} dari ${session.questions.length} pernyataan telah diisi.`;
+      const modeText = isLjd ? 'Mode LJD' : 'Mode Soal Lengkap';
+      countPill.textContent = `${modeText}: ${answered} dari ${session.questions.length} nomor telah diisi.`;
     } else {
-      countPill.textContent = `Centang pernyataan yang sesuai dengan kondisimu saat ini. (${checkedSet.size} butir dipilih)`;
+      const modeText = isLjd ? 'Mode LJD' : 'Pilihan Pernyataan';
+      countPill.textContent = `${modeText}: ketuk nomor/pernyataan yang sesuai kondisimu. (${checkedSet.size} butir dipilih)`;
     }
   }
 
-  const domains = Array.from(new Set(session.questions.map((q) => q.domain)));
-  for (const domain of domains) {
-    const groupCard = el('section', 'card');
-    groupCard.appendChild(el('h3', 'domain-title', domain));
-    const listWrap = el('div', 'q-list');
+  if (isSoc && session.sociometry) {
+    const socCfg = session.sociometry;
+    const socCard = el('section', 'card');
+    questionsWrap.appendChild(socCard);
 
-    for (const q of session.questions.filter((item) => item.domain === domain)) {
-      if (isScale) {
-        const box = el('div', 'scale-item');
-        box.appendChild(el('p', 'q-text', `${q.number}. ${q.statement}`));
-        const btnRow = el('div', 'scale-row');
-        const options =
-          session.assessmentType === 'RIASEC'
-            ? [
-                { v: 0, t: 'Tidak (0)' },
-                { v: 1, t: 'Cukup (1)' },
-                { v: 2, t: 'Sangat Suka (2)' },
-              ]
-            : [
-                { v: 0, t: 'Tidak (0)' },
-                { v: 1, t: 'Kadang (1)' },
-                { v: 2, t: 'Sangat (2)' },
-              ];
-        for (const opt of options) {
-          const b = el('button', 'scale-btn', opt.t);
-          b.type = 'button';
-          b.addEventListener('click', () => {
-            scaleMap[q.id] = opt.v;
-            for (const sibling of btnRow.querySelectorAll('button')) {
-              sibling.classList.remove('active');
+    renderSociometryCard = () => {
+      socCard.replaceChildren();
+      socCard.appendChild(el('h2', 'card-title', '2. Pilihan Teman Sekelas'));
+      const peers = session.students.filter((s) => !selectedClass || s.className === selectedClass);
+
+      socCard.appendChild(el('p', 'domain-title', socCfg.criteriaQuestion));
+      socCard.appendChild(
+        el('p', 'sub-hint', `Pilih maksimal ${socCfg.maxChoices} teman sekelas sesuai urutan prioritas.`),
+      );
+
+      for (let slot = 0; slot < socCfg.maxChoices; slot += 1) {
+        const fld = el('div', 'field');
+        const lbl = el('label', 'label', `Pilihan ${slot + 1}${slot === 0 ? ' (Utama) *' : ' (Opsional)'}`);
+        const sel = el('select', 'input');
+        const ph = el('option', undefined, `-- Pilih teman #${slot + 1} --`);
+        ph.value = '0';
+        sel.appendChild(ph);
+
+        const currentVal = chosenIds[slot] ?? 0;
+        const otherPicked = new Set(chosenIds.filter((_, idx) => idx !== slot));
+        for (const peer of peers) {
+          if (peer.id === selectedStudentId) continue;
+          const opt = el('option', undefined, peer.name);
+          opt.value = String(peer.id);
+          if (otherPicked.has(peer.id) || rejectedIds.includes(peer.id)) {
+            opt.disabled = true;
+          }
+          if (peer.id === currentVal) opt.selected = true;
+          sel.appendChild(opt);
+        }
+
+        sel.addEventListener('change', () => {
+          const val = Number(sel.value) || 0;
+          const next = [...chosenIds];
+          if (val === 0) {
+            next.splice(slot, 1);
+          } else {
+            next[slot] = val;
+          }
+          chosenIds = Array.from(new Set(next.filter((x) => x > 0)));
+          rejectedIds = rejectedIds.filter((id) => !chosenIds.includes(id));
+          renderSociometryCard();
+          updateCountLabel();
+          updateSubmitState();
+        });
+        fld.append(lbl, sel);
+        socCard.appendChild(fld);
+      }
+
+      const posReasonFld = el('div', 'field');
+      posReasonFld.style.marginTop = '8px';
+      const posReasonLbl = el('label', 'label', 'Alasan singkat pilihan positif (opsional)');
+      const posReasonInp = el('input', 'input');
+      posReasonInp.value = positiveReason;
+      posReasonInp.placeholder = 'Contoh: Kompak dan bertanggung jawab saat diskusi';
+      posReasonInp.addEventListener('input', () => {
+        positiveReason = posReasonInp.value;
+      });
+      posReasonFld.append(posReasonLbl, posReasonInp);
+      socCard.appendChild(posReasonFld);
+
+      if (socCfg.negativeEnabled) {
+        const negWrap = el('div', 'stack');
+        negWrap.style.marginTop = '16px';
+        negWrap.appendChild(
+          el(
+            'div',
+            'warn-pill',
+            'Bagian Rahasia (Opsional): Informasi ini hanya dibaca oleh Guru BK untuk menjaga kenyamanan kelompok belajar.',
+          ),
+        );
+        negWrap.appendChild(
+          el(
+            'p',
+            'domain-title',
+            socCfg.negativeCriteria || 'Teman sekelas yang kurang nyaman diajak bekerja sama',
+          ),
+        );
+        for (let slot = 0; slot < socCfg.maxNegative; slot += 1) {
+          const fld = el('div', 'field');
+          const lbl = el('label', 'label', `Pilihan Negatif ${slot + 1} (Opsional)`);
+          const sel = el('select', 'input');
+          const ph = el('option', undefined, '-- Tidak memilih --');
+          ph.value = '0';
+          sel.appendChild(ph);
+
+          const currentVal = rejectedIds[slot] ?? 0;
+          const otherNeg = new Set(rejectedIds.filter((_, idx) => idx !== slot));
+          for (const peer of peers) {
+            if (peer.id === selectedStudentId) continue;
+            const opt = el('option', undefined, peer.name);
+            opt.value = String(peer.id);
+            if (chosenIds.includes(peer.id) || otherNeg.has(peer.id)) {
+              opt.disabled = true;
             }
-            b.classList.add('active');
-            updateCountLabel();
+            if (peer.id === currentVal) opt.selected = true;
+            sel.appendChild(opt);
+          }
+
+          sel.addEventListener('change', () => {
+            const val = Number(sel.value) || 0;
+            const next = [...rejectedIds];
+            if (val === 0) {
+              next.splice(slot, 1);
+            } else {
+              next[slot] = val;
+            }
+            rejectedIds = Array.from(new Set(next.filter((x) => x > 0)));
+            renderSociometryCard();
             updateSubmitState();
           });
-          btnRow.appendChild(b);
+          fld.append(lbl, sel);
+          negWrap.appendChild(fld);
         }
-        box.appendChild(btnRow);
-        listWrap.appendChild(box);
-      } else {
-        const lbl = el('label', 'check-item');
-        const cb = el('input');
-        cb.type = 'checkbox';
-        cb.value = q.id;
-        cb.addEventListener('change', () => {
-          if (cb.checked) {
-            checkedSet.add(q.id);
-            lbl.classList.add('active');
-          } else {
-            checkedSet.delete(q.id);
-            lbl.classList.remove('active');
-          }
-          updateCountLabel();
+
+        const negReasonFld = el('div', 'field');
+        const negReasonLbl = el('label', 'label', 'Alasan singkat pilihan negatif (opsional)');
+        const negReasonInp = el('input', 'input');
+        negReasonInp.value = negativeReason;
+        negReasonInp.placeholder = 'Contoh: Sering tidak sejalan saat pembagian tugas';
+        negReasonInp.addEventListener('input', () => {
+          negativeReason = negReasonInp.value;
         });
-        const txt = el('span', 'q-text', `${q.number}. ${q.statement}`);
-        lbl.append(cb, txt);
-        listWrap.appendChild(lbl);
+        negReasonFld.append(negReasonLbl, negReasonInp);
+        negWrap.appendChild(negReasonFld);
+        socCard.appendChild(negWrap);
       }
+    };
+    renderSociometryCard();
+  } else {
+    if (isLjd) {
+      questionsWrap.appendChild(
+        el(
+          'div',
+          'warn-pill',
+          'Mode Lembar Jawaban Digital (LJD): Cocokkan nomor di layar ini dengan lembar soal cetak atau tampilan proyektor Guru BK.',
+        ),
+      );
     }
-    groupCard.appendChild(listWrap);
-    questionsWrap.appendChild(groupCard);
+
+    if (session.assessmentType === 'AUM_PTSDL') {
+      questionsWrap.appendChild(
+        el(
+          'div',
+          'info-pill',
+          'Keterangan Skala: J = Jarang • K = Kadang-kadang • S = Sering • U = Umumnya • SL = Selalu',
+        ),
+      );
+    }
+
+    const domains = Array.from(new Set(session.questions.map((q) => q.domain)));
+    let activeDcmDomain = 'ALL';
+    const dcmSectionNodes = new Map<string, HTMLElement>();
+
+    if (session.assessmentType === 'DCM' && domains.length > 1) {
+      const jumpCard = el('section', 'card');
+      jumpCard.appendChild(el('p', 'label', 'Lompat Cepat Bidang DCM:'));
+      const chipRow = el('div', 'chip-row');
+      const allBtn = el('button', 'chip-btn active', `Semua (${session.questions.length})`);
+      allBtn.type = 'button';
+      const jumpButtons: HTMLButtonElement[] = [allBtn];
+      const applyFilter = (target: string, activeBtn: HTMLButtonElement) => {
+        activeDcmDomain = target;
+        for (const b of jumpButtons) b.classList.remove('active');
+        activeBtn.classList.add('active');
+        for (const [dom, sec] of dcmSectionNodes.entries()) {
+          sec.classList.toggle('hidden', activeDcmDomain !== 'ALL' && dom !== activeDcmDomain);
+        }
+      };
+      allBtn.addEventListener('click', () => applyFilter('ALL', allBtn));
+      chipRow.appendChild(allBtn);
+      for (const dom of domains) {
+        const b = el('button', 'chip-btn', dom);
+        b.type = 'button';
+        b.addEventListener('click', () => applyFilter(dom, b));
+        jumpButtons.push(b);
+        chipRow.appendChild(b);
+      }
+      jumpCard.appendChild(chipRow);
+      questionsWrap.appendChild(jumpCard);
+    }
+
+    for (const domain of domains) {
+      const groupCard = el('section', 'card');
+      groupCard.appendChild(el('h3', 'domain-title', domain));
+      if (session.assessmentType === 'DCM') {
+        dcmSectionNodes.set(domain, groupCard);
+      }
+
+      const domainQs = session.questions.filter((item) => item.domain === domain);
+      if (isLjd && session.assessmentType === 'DCM') {
+        const ljdGrid = el('div', 'ljd-grid');
+        for (const q of domainQs) {
+          const b = el('button', 'ljd-num-btn', String(q.number));
+          b.type = 'button';
+          b.addEventListener('click', () => {
+            if (checkedSet.has(q.id)) {
+              checkedSet.delete(q.id);
+              b.classList.remove('active');
+            } else {
+              checkedSet.add(q.id);
+              b.classList.add('active');
+            }
+            updateCountLabel();
+          });
+          ljdGrid.appendChild(b);
+        }
+        groupCard.appendChild(ljdGrid);
+        questionsWrap.appendChild(groupCard);
+        continue;
+      }
+
+      const listWrap = el('div', 'q-list');
+      for (const q of domainQs) {
+        if (isScale) {
+          const box = el('div', 'scale-item');
+          const promptText = q.statement ? `${q.number}. ${q.statement}` : `Nomor ${q.number}`;
+          box.appendChild(el('p', 'q-text', promptText));
+
+          let btnRowCls = 'scale-row';
+          let options: { v: string | number; t: string }[];
+          if (session.assessmentType === 'AUM_PTSDL') {
+            btnRowCls = 'scale-row scale-row-5';
+            options = [
+              { v: 'J', t: 'J' },
+              { v: 'K', t: 'K' },
+              { v: 'S', t: 'S' },
+              { v: 'U', t: 'U' },
+              { v: 'SL', t: 'SL' },
+            ];
+          } else if (session.assessmentType === 'VAK' && (session.scaleMode === 'ABC' || q.categoryTag === 'ABC')) {
+            options = [
+              { v: 'A', t: q.optionA ? `A. ${q.optionA}` : 'A (Visual)' },
+              { v: 'B', t: q.optionB ? `B. ${q.optionB}` : 'B (Auditori)' },
+              { v: 'C', t: q.optionC ? `C. ${q.optionC}` : 'C (Kinestetik)' },
+            ];
+          } else if (session.assessmentType === 'RIASEC' && session.scaleMode === 'YN') {
+            btnRowCls = 'scale-row scale-row-2';
+            options = [
+              { v: 1, t: 'Ya (1)' },
+              { v: 0, t: 'Tidak (0)' },
+            ];
+          } else if (session.assessmentType === 'RIASEC' && session.scaleMode === 'LIKERT_5') {
+            btnRowCls = 'scale-row scale-row-5';
+            options = [
+              { v: 1, t: '1' },
+              { v: 2, t: '2' },
+              { v: 3, t: '3' },
+              { v: 4, t: '4' },
+              { v: 5, t: '5' },
+            ];
+          } else if (session.assessmentType === 'RIASEC') {
+            options = [
+              { v: 0, t: 'Tidak (0)' },
+              { v: 1, t: 'Cukup (1)' },
+              { v: 2, t: 'Sangat Suka (2)' },
+            ];
+          } else {
+            options = [
+              { v: 0, t: 'Tidak (0)' },
+              { v: 1, t: 'Kadang (1)' },
+              { v: 2, t: 'Sering (2)' },
+            ];
+          }
+
+          const btnRow = el('div', btnRowCls);
+          for (const opt of options) {
+            const b = el('button', 'scale-btn', opt.t);
+            b.type = 'button';
+            b.addEventListener('click', () => {
+              scaleMap[q.id] = opt.v;
+              for (const sibling of btnRow.querySelectorAll('button')) {
+                sibling.classList.remove('active');
+              }
+              b.classList.add('active');
+              updateCountLabel();
+              updateSubmitState();
+            });
+            btnRow.appendChild(b);
+          }
+          box.appendChild(btnRow);
+          listWrap.appendChild(box);
+        } else {
+          const lbl = el('label', 'check-item');
+          const cb = el('input');
+          cb.type = 'checkbox';
+          cb.value = q.id;
+          cb.addEventListener('change', () => {
+            if (cb.checked) {
+              checkedSet.add(q.id);
+              lbl.classList.add('active');
+            } else {
+              checkedSet.delete(q.id);
+              lbl.classList.remove('active');
+            }
+            updateCountLabel();
+          });
+          const promptText = q.statement ? `${q.number}. ${q.statement}` : `Nomor ${q.number}`;
+          lbl.append(cb, el('span', 'q-text', promptText));
+          listWrap.appendChild(lbl);
+        }
+      }
+      groupCard.appendChild(listWrap);
+      questionsWrap.appendChild(groupCard);
+    }
+
+    if (session.assessmentType === 'AUM_PTSDL') {
+      const openPrompts =
+        session.openQuestions && session.openQuestions.length > 0
+          ? session.openQuestions
+          : [
+              'Pertanyaan Terbuka 1 (Hal/pelajaran yang paling dirasa sulit)',
+              'Pertanyaan Terbuka 2 (Kendala belajar pribadi atau lingkungan)',
+              'Pertanyaan Terbuka 3 (Harapan bantuan bimbingan belajar dari Guru BK)',
+            ];
+      openAnswers = openPrompts.map(() => '');
+      const openCard = el('section', 'card');
+      openCard.appendChild(el('h3', 'domain-title', 'Pertanyaan Terbuka (Opsional)'));
+      openPrompts.forEach((prompt, idx) => {
+        const fld = el('div', 'field');
+        fld.style.marginTop = idx === 0 ? '0' : '10px';
+        const lbl = el('label', 'label', prompt);
+        const ta = el('textarea', 'textarea');
+        ta.placeholder = 'Tulis jawaban singkat bila ada...';
+        ta.addEventListener('input', () => {
+          openAnswers[idx] = ta.value;
+        });
+        fld.append(lbl, ta);
+        openCard.appendChild(fld);
+      });
+      questionsWrap.appendChild(openCard);
+    }
   }
 
   const submitBar = el('div', 'submit-bar');
@@ -277,6 +613,16 @@ async function bootPortal() {
   submitBar.appendChild(submitBtn);
 
   function updateSubmitState() {
+    if (isSoc) {
+      const err = getSociometryError();
+      submitBtn.disabled = busy || Boolean(err);
+      submitBtn.textContent = busy
+        ? 'Mengenkripsi & Mengirim...'
+        : err && selectedStudentId
+          ? err
+          : 'Enkripsi & Kirim Pilihan Sosiometri';
+      return;
+    }
     const scaleComplete = !isScale || Object.keys(scaleMap).length === session.questions.length;
     submitBtn.disabled = busy || !selectedStudentId || !scaleComplete;
     if (isScale && !scaleComplete && selectedStudentId) {
@@ -293,6 +639,14 @@ async function bootPortal() {
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!selectedStudentId || busy) return;
+    if (isSoc) {
+      const err = getSociometryError();
+      if (err) {
+        errorBanner.textContent = err;
+        errorBanner.classList.remove('hidden');
+        return;
+      }
+    }
 
     errorBanner.classList.add('hidden');
     statusBanner.classList.add('hidden');
@@ -300,17 +654,27 @@ async function bootPortal() {
     updateSubmitState();
 
     try {
-      const payload = isScale
+      const payload = isSoc
         ? {
             studentId: selectedStudentId,
-            assessmentType: session.assessmentType,
-            scaleAnswers: { ...scaleMap },
+            assessmentType: 'SOSIOMETRI',
+            chosenIds: [...chosenIds],
+            rejectedIds: session.sociometry?.negativeEnabled ? [...rejectedIds] : [],
+            positiveReason: positiveReason.trim(),
+            negativeReason: session.sociometry?.negativeEnabled ? negativeReason.trim() : '',
           }
-        : {
-            studentId: selectedStudentId,
-            assessmentType: session.assessmentType,
-            checkedIds: Array.from(checkedSet),
-          };
+        : isScale
+          ? {
+              studentId: selectedStudentId,
+              assessmentType: session.assessmentType,
+              scaleAnswers: { ...scaleMap },
+              ...(session.assessmentType === 'AUM_PTSDL' ? { openAnswers: [...openAnswers] } : {}),
+            }
+          : {
+              studentId: selectedStudentId,
+              assessmentType: session.assessmentType,
+              checkedIds: Array.from(checkedSet),
+            };
 
       const encryptedPacket = encryptAssessmentSubmission(payload, serverPk);
       const res = await fetch('/api/submit', {
@@ -325,14 +689,23 @@ async function bootPortal() {
 
       checkedSet.clear();
       for (const k of Object.keys(scaleMap)) delete scaleMap[k];
+      chosenIds = [];
+      rejectedIds = [];
+      positiveReason = '';
+      negativeReason = '';
+      openAnswers = openAnswers.map(() => '');
       for (const input of form.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
         input.checked = false;
       }
-      for (const node of form.querySelectorAll('.active')) {
+      for (const ta of form.querySelectorAll<HTMLTextAreaElement>('textarea')) {
+        ta.value = '';
+      }
+      for (const node of form.querySelectorAll('.check-item.active, .scale-btn.active, .ljd-num-btn.active')) {
         node.classList.remove('active');
       }
       selectedStudentId = 0;
       studentSelect.value = '0';
+      if (isSoc) renderSociometryCard();
       updateCountLabel();
 
       statusBanner.textContent =

@@ -144,6 +144,60 @@ async function buildSingleFilePortal() {
       gap: 6px;
       margin-top: 8px;
     }
+    .scale-row-2 { grid-template-columns: repeat(2, 1fr); }
+    .scale-row-5 { grid-template-columns: repeat(5, 1fr); }
+    .ljd-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(56px, 1fr));
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .ljd-num-btn {
+      min-height: 44px;
+      border: 1px solid #CBD5E1;
+      border-radius: 10px;
+      background: #FFFFFF;
+      color: #0F172A;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .ljd-num-btn.active { background: #0F766E; color: #FFFFFF; border-color: #0F766E; }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .chip-btn {
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid #CBD5E1;
+      border-radius: 999px;
+      background: #FFFFFF;
+      color: #334155;
+      cursor: pointer;
+    }
+    .chip-btn.active { background: #0F766E; color: #FFFFFF; border-color: #0F766E; }
+    .warn-pill {
+      background: #FFFBEB;
+      border: 1px solid #FDE68A;
+      color: #92400E;
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+    .sub-hint { font-size: 12px; color: #475569; margin: 2px 0 8px; }
+    .textarea {
+      width: 100%;
+      min-height: 70px;
+      padding: 10px 12px;
+      font-size: 14px;
+      font-family: inherit;
+      color: #0F172A;
+      background: #FFFFFF;
+      border: 1px solid #CBD5E1;
+      border-radius: 10px;
+      resize: vertical;
+    }
     .scale-btn {
       min-height: 40px;
       padding: 6px 4px;

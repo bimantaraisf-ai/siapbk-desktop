@@ -1,8 +1,11 @@
 import {
+  AUM_PTSDL_DOMAINS,
+  AUM_PTSDL_SCALE,
   RIASEC_CAREER_MAP,
-  RIASEC_QUESTIONS,
-  VAK_QUESTIONS,
   VAK_RECOMMENDATIONS,
+  type AumDomainCode,
+  type AumScaleCode,
+  type ByoiInstrumentType,
   type ServiceComponent,
   type ServiceDomain,
 } from '../data/bkInstruments';
@@ -11,6 +14,7 @@ import type {
   AkpdResponse,
   BehaviorLog,
   CounselingRecord,
+  CustomInstrumentItemRow,
   EarlyWarningItem,
   GuestBookEntry,
   HomeVisit,
@@ -42,12 +46,22 @@ export interface AkpdTopicRank {
   recommendedComponent: ServiceComponent;
   isCritical: boolean;
   count: number;
+  /** Bobot Relatif POP BK (% terhadap total jawaban Ya kelas) — dasar Prota/Promes */
+  relativeWeight: number;
+  /** Proporsi Siswa Terdampak (% terhadap jumlah responden kelas) */
   percentage: number;
 }
 
 export interface AkpdClassAnalysis {
   respondentCount: number;
-  domainStats: { domain: ServiceDomain; totalChecked: number; maxPossible: number; percentage: number }[];
+  totalYesCount: number;
+  domainStats: {
+    domain: ServiceDomain;
+    totalChecked: number;
+    maxPossible: number;
+    percentage: number;
+    relativeWeight: number;
+  }[];
   rankedTopics: AkpdTopicRank[];
 }
 
@@ -56,8 +70,12 @@ export type SociometryCategory = 'Star' | 'Average' | 'Neglected' | 'Isolated' |
 export interface SociometryNodeResult {
   student: Student;
   chosenCount: number;
+  weightedScore: number;
   rejectedCount: number;
   outgoingCount: number;
+  hasSubmitted: boolean;
+  ip: number;
+  ir: number;
   netScore: number;
   category: SociometryCategory;
   chosenByNames: string[];
@@ -65,16 +83,37 @@ export interface SociometryNodeResult {
   y: number;
 }
 
-export interface SociometryAnalysis {
-  nodes: SociometryNodeResult[];
-  edges: { fromId: number; toId: number; kind: 'positive' | 'negative' }[];
-  summary: Record<SociometryCategory, number>;
+export interface SociometryEdge {
+  fromId: number;
+  toId: number;
+  kind: 'positive' | 'negative';
+  rank: number;
+  weight: number;
+  reason?: string;
 }
 
-export interface DcmQuestionItem {
-  id: string;
-  domain: string;
-  statement: string;
+export interface SociometryMutualPair {
+  aId: number;
+  bId: number;
+  aName: string;
+  bName: string;
+}
+
+export interface SociometryClique {
+  memberIds: number[];
+  memberNames: string[];
+}
+
+export interface SociometryAnalysis {
+  nodes: SociometryNodeResult[];
+  edges: SociometryEdge[];
+  summary: Record<SociometryCategory, number>;
+  respondentCount: number;
+  cohesionIndex: number;
+  mutualPairs: SociometryMutualPair[];
+  cliques: SociometryClique[];
+  weightingMode: 'equal' | 'rank';
+  negativeActive: boolean;
 }
 
 export interface ProtaPromesEntry {
@@ -89,39 +128,6 @@ export interface ProtaPromesEntry {
   priorityPercentage: number;
   isCritical: boolean;
 }
-
-export const DCM_ITEMS: DcmQuestionItem[] = [
-  { id: 'DCM-KES-1', domain: '1. Kesehatan', statement: 'Sering pusing, lelah, atau kurang tidur sehingga sulit berkonsentrasi di kelas' },
-  { id: 'DCM-KES-2', domain: '1. Kesehatan', statement: 'Memiliki keluhan kesehatan fisik yang mengganggu aktivitas belajar harian' },
-  { id: 'DCM-KES-3', domain: '1. Kesehatan', statement: 'Pola makan dan istirahat tidak teratur' },
-  { id: 'DCM-EKO-1', domain: '2. Ekonomi Keluarga', statement: 'Kesulitan memenuhi perlengkapan belajar atau kebutuhan sekolah karena biaya' },
-  { id: 'DCM-EKO-2', domain: '2. Ekonomi Keluarga', statement: 'Merasa terbebani membantu ekonomi keluarga setelah jam sekolah' },
-  { id: 'DCM-EKO-3', domain: '2. Ekonomi Keluarga', statement: 'Khawatir tidak dapat melanjutkan sekolah/kuliah karena keterbatasan biaya' },
-  { id: 'DCM-KEL-1', domain: '3. Kehidupan Keluarga', statement: 'Sering terjadi perselisihan atau kurang komunikasi hangat di rumah' },
-  { id: 'DCM-KEL-2', domain: '3. Kehidupan Keluarga', statement: 'Merasa orang tua terlalu menuntut atau membandingkan dengan orang lain' },
-  { id: 'DCM-KEL-3', domain: '3. Kehidupan Keluarga', statement: 'Suasana rumah kurang tenang untuk belajar dengan nyaman' },
-  { id: 'DCM-AGM-1', domain: '4. Agama & Moral', statement: 'Sering lalai menjalankan ibadah dan merasa bersalah setelahnya' },
-  { id: 'DCM-AGM-2', domain: '4. Agama & Moral', statement: 'Kesulitan menjaga ucapan atau perilaku jujur dalam pergaulan sehari-hari' },
-  { id: 'DCM-AGM-3', domain: '4. Agama & Moral', statement: 'Mudah terbawa arus konten negatif di media sosial' },
-  { id: 'DCM-SOS-1', domain: '5. Hubungan Pribadi & Sosial', statement: 'Merasa minder, pemalu, atau canggung memulai percakapan dengan teman baru' },
-  { id: 'DCM-SOS-2', domain: '5. Hubungan Pribadi & Sosial', statement: 'Sering mengalami konflik atau salah paham dengan teman sekelas' },
-  { id: 'DCM-SOS-3', domain: '5. Hubungan Pribadi & Sosial', statement: 'Merasa tidak dianggap atau dikucilkan dalam kelompok pertemanan' },
-  { id: 'DCM-MUD-1', domain: '6. Hubungan Muda-Mudi', statement: 'Sedang mengalami masalah ketertarikan/pacaran yang mengganggu fokus belajar' },
-  { id: 'DCM-MUD-2', domain: '6. Hubungan Muda-Mudi', statement: 'Bingung menetapkan batasan pergaulan yang sehat dan saling menghormati' },
-  { id: 'DCM-MUD-3', domain: '6. Hubungan Muda-Mudi', statement: 'Merasa cemas atau sedih berkepanjangan akibat hubungan interpersonal' },
-  { id: 'DCM-BLJ-1', domain: '7. Kebiasaan Belajar', statement: 'Belum punya jadwal belajar rutin di rumah dan baru belajar saat ada ulangan' },
-  { id: 'DCM-BLJ-2', domain: '7. Kebiasaan Belajar', statement: 'Sulit memahami catatan pelajaran sendiri atau cepat lupa materi yang dibaca' },
-  { id: 'DCM-BLJ-3', domain: '7. Kebiasaan Belajar', statement: 'Sering menunda tugas rumah dan menyalin pekerjaan teman' },
-  { id: 'DCM-SKL-1', domain: '8. Penyesuaian Sekolah', statement: 'Kesulitan mengikuti pelajaran tertentu atau merasa canggung dengan guru mapel' },
-  { id: 'DCM-SKL-2', domain: '8. Penyesuaian Sekolah', statement: 'Merasa tata tertib sekolah terlalu menekan atau sering terlambat hadir' },
-  { id: 'DCM-SKL-3', domain: '8. Penyesuaian Sekolah', statement: 'Kurang nyaman dengan suasana kelas sehingga malas berangkat sekolah' },
-  { id: 'DCM-KAR-1', domain: '9. Masa Depan & Karier', statement: 'Belum mengetahui potensi bakat dan minat untuk pilihan studi/karier' },
-  { id: 'DCM-KAR-2', domain: '9. Masa Depan & Karier', statement: 'Ragu memilih jurusan kuliah, pekerjaan, atau jalur pelatihan setelah lulus' },
-  { id: 'DCM-KAR-3', domain: '9. Masa Depan & Karier', statement: 'Kurang informasi tentang peluang beasiswa, SNBP/SNBT, atau dunia kerja' },
-  { id: 'DCM-WKT-1', domain: '10. Waktu Luang & Hobi', statement: 'Waktu luang habis untuk bermain gawai/game tanpa aktivitas produktif' },
-  { id: 'DCM-WKT-2', domain: '10. Waktu Luang & Hobi', statement: 'Belum mengikuti ekstrakurikuler atau kegiatan pengembangan bakat yang cocok' },
-  { id: 'DCM-WKT-3', domain: '10. Waktu Luang & Hobi', statement: 'Sulit membagi waktu antara hobi, organisasi, istirahat, dan tugas sekolah' },
-];
 
 export function normalizePhoneToId(rawPhone: string): string {
   const digits = rawPhone.replace(/\D/g, '');
@@ -177,6 +183,7 @@ export function analyzeAkpdClass(
   responses: AkpdResponse[],
 ): AkpdClassAnalysis {
   const respondentCount = responses.length;
+  const questionIdSet = new Set(questions.map((q) => q.id));
   const counts = new Map<string, number>();
   for (const resp of responses) {
     let ids: string[] = [];
@@ -186,23 +193,27 @@ export function analyzeAkpdClass(
       ids = [];
     }
     for (const qId of new Set(ids)) {
+      if (!questionIdSet.has(qId)) continue;
       counts.set(qId, (counts.get(qId) ?? 0) + 1);
     }
   }
 
+  const totalYesCount = questions.reduce((sum, q) => sum + (counts.get(q.id) ?? 0), 0);
   const domains: ServiceDomain[] = ['Pribadi', 'Sosial', 'Belajar', 'Karier'];
   const domainStats = domains.map((domain) => {
     const domainQs = questions.filter((q) => q.domain === domain);
     const totalChecked = domainQs.reduce((sum, q) => sum + (counts.get(q.id) ?? 0), 0);
     const maxPossible = domainQs.length * respondentCount;
     const percentage = maxPossible > 0 ? Math.round((totalChecked / maxPossible) * 1000) / 10 : 0;
-    return { domain, totalChecked, maxPossible, percentage };
+    const relativeWeight = totalYesCount > 0 ? Math.round((totalChecked / totalYesCount) * 1000) / 10 : 0;
+    return { domain, totalChecked, maxPossible, percentage, relativeWeight };
   });
 
   const rankedTopics: AkpdTopicRank[] = questions
     .map((q) => {
       const count = counts.get(q.id) ?? 0;
       const percentage = respondentCount > 0 ? Math.round((count / respondentCount) * 1000) / 10 : 0;
+      const relativeWeight = totalYesCount > 0 ? Math.round((count / totalYesCount) * 1000) / 10 : 0;
       return {
         questionId: q.id,
         itemNumber: q.item_number,
@@ -213,44 +224,182 @@ export function analyzeAkpdClass(
         recommendedComponent: q.recommended_component,
         isCritical: q.is_critical === 1,
         count,
+        relativeWeight,
         percentage,
       };
     })
     .sort((a, b) => b.count - a.count || Number(b.isCritical) - Number(a.isCritical) || a.itemNumber - b.itemNumber);
 
-  return { respondentCount, domainStats, rankedTopics };
+  return { respondentCount, totalYesCount, domainStats, rankedTopics };
 }
+
+export function validateSociometryChoice(input: {
+  studentId: number;
+  chosenIds: number[];
+  rejectedIds?: number[];
+  classStudentIds: Set<number>;
+  maxChoices: number;
+  negativeEnabled: boolean;
+  maxNegative: number;
+}): { chosenIds: number[]; rejectedIds: number[]; error?: string } {
+  if (!input.classStudentIds.has(input.studentId)) {
+    return { chosenIds: [], rejectedIds: [], error: 'Siswa pengisi tidak terdaftar pada kelas sesi ini.' };
+  }
+  const negRaw = input.rejectedIds ?? [];
+  if (!input.negativeEnabled && negRaw.length > 0) {
+    return { chosenIds: [], rejectedIds: [], error: 'Pilihan negatif sedang dinonaktifkan oleh Guru BK.' };
+  }
+  if (input.chosenIds.length === 0) {
+    return { chosenIds: [], rejectedIds: [], error: 'Pilih minimal 1 teman sekelas.' };
+  }
+  if (input.chosenIds.length > input.maxChoices) {
+    return { chosenIds: [], rejectedIds: [], error: `Pilihan positif maksimal ${input.maxChoices} siswa.` };
+  }
+  if (negRaw.length > input.maxNegative) {
+    return { chosenIds: [], rejectedIds: [], error: `Pilihan negatif maksimal ${input.maxNegative} siswa.` };
+  }
+  if (input.chosenIds.includes(input.studentId) || negRaw.includes(input.studentId)) {
+    return { chosenIds: [], rejectedIds: [], error: 'Tidak diperbolehkan memilih diri sendiri.' };
+  }
+  if (new Set(input.chosenIds).size !== input.chosenIds.length) {
+    return { chosenIds: [], rejectedIds: [], error: 'Pilihan teman positif tidak boleh ganda.' };
+  }
+  if (new Set(negRaw).size !== negRaw.length) {
+    return { chosenIds: [], rejectedIds: [], error: 'Pilihan teman negatif tidak boleh ganda.' };
+  }
+  const allTargets = [...input.chosenIds, ...negRaw];
+  if (allTargets.some((id) => !input.classStudentIds.has(id))) {
+    return { chosenIds: [], rejectedIds: [], error: 'Semua teman yang dipilih harus berasal dari kelas yang sama.' };
+  }
+  const posSet = new Set(input.chosenIds);
+  if (negRaw.some((id) => posSet.has(id))) {
+    return { chosenIds: [], rejectedIds: [], error: 'Siswa yang sama tidak boleh dipilih sekaligus positif dan negatif.' };
+  }
+  return { chosenIds: [...input.chosenIds], rejectedIds: [...negRaw] };
+}
+
+const RANK_WEIGHTS = [3, 2, 1];
 
 export function analyzeSociometry(
   classStudents: Student[],
   choices: SociometryChoice[],
+  options?: { weightingMode?: 'equal' | 'rank'; negativeEnabled?: boolean },
 ): SociometryAnalysis {
+  const n = classStudents.length;
+  const weightingMode: 'equal' | 'rank' = options?.weightingMode ?? 'equal';
+  const negativeActive =
+    options?.negativeEnabled ?? choices.some((c) => (c.rejectedIds?.length ?? 0) > 0);
   const studentMap = new Map(classStudents.map((s) => [s.id, s]));
   const chosenCount = new Map<number, number>();
+  const weightedScoreMap = new Map<number, number>();
   const rejectedCount = new Map<number, number>();
   const outgoingCount = new Map<number, number>();
+  const respondentIds = new Set<number>();
   const chosenBy = new Map<number, string[]>();
-  const edges: { fromId: number; toId: number; kind: 'positive' | 'negative' }[] = [];
+  const positiveTargetsByFrom = new Map<number, Set<number>>();
+  const edges: SociometryEdge[] = [];
 
   for (const row of choices) {
     if (!studentMap.has(row.studentId)) continue;
-    const uniquePos = Array.from(new Set(row.chosenIds)).filter((id) => id !== row.studentId && studentMap.has(id));
-    const uniqueNeg = Array.from(new Set(row.rejectedIds ?? [])).filter((id) => id !== row.studentId && studentMap.has(id));
+    const uniquePos: number[] = [];
+    for (const id of row.chosenIds) {
+      if (id !== row.studentId && studentMap.has(id) && !uniquePos.includes(id)) {
+        uniquePos.push(id);
+      }
+    }
+    const posSet = new Set(uniquePos);
+    const uniqueNeg: number[] = [];
+    if (negativeActive) {
+      for (const id of row.rejectedIds ?? []) {
+        if (id !== row.studentId && studentMap.has(id) && !posSet.has(id) && !uniqueNeg.includes(id)) {
+          uniqueNeg.push(id);
+        }
+      }
+    }
+
+    if (uniquePos.length > 0 || uniqueNeg.length > 0) {
+      respondentIds.add(row.studentId);
+    }
     outgoingCount.set(row.studentId, uniquePos.length);
+    positiveTargetsByFrom.set(row.studentId, posSet);
 
     const chooserName = studentMap.get(row.studentId)?.full_name ?? '';
-    for (const targetId of uniquePos) {
+    uniquePos.forEach((targetId, idx) => {
+      const weight = weightingMode === 'rank' ? (RANK_WEIGHTS[idx] ?? 1) : 1;
       chosenCount.set(targetId, (chosenCount.get(targetId) ?? 0) + 1);
+      weightedScoreMap.set(targetId, (weightedScoreMap.get(targetId) ?? 0) + weight);
       chosenBy.set(targetId, [...(chosenBy.get(targetId) ?? []), chooserName]);
-      edges.push({ fromId: row.studentId, toId: targetId, kind: 'positive' });
-    }
-    for (const targetId of uniqueNeg) {
+      edges.push({
+        fromId: row.studentId,
+        toId: targetId,
+        kind: 'positive',
+        rank: idx + 1,
+        weight,
+        reason: row.positiveReason,
+      });
+    });
+
+    uniqueNeg.forEach((targetId, idx) => {
       rejectedCount.set(targetId, (rejectedCount.get(targetId) ?? 0) + 1);
-      edges.push({ fromId: row.studentId, toId: targetId, kind: 'negative' });
+      edges.push({
+        fromId: row.studentId,
+        toId: targetId,
+        kind: 'negative',
+        rank: idx + 1,
+        weight: 1,
+        reason: row.negativeReason,
+      });
+    });
+  }
+
+  // Hitung pasangan mutual (A <-> B) dan klik (subgrup mutual minimal 3 siswa)
+  const mutualPairs: SociometryMutualPair[] = [];
+  const mutualAdj = new Map<number, Set<number>>(classStudents.map((s) => [s.id, new Set<number>()]));
+  for (let i = 0; i < classStudents.length; i += 1) {
+    for (let j = i + 1; j < classStudents.length; j += 1) {
+      const a = classStudents[i];
+      const b = classStudents[j];
+      const aLikesB = positiveTargetsByFrom.get(a.id)?.has(b.id) ?? false;
+      const bLikesA = positiveTargetsByFrom.get(b.id)?.has(a.id) ?? false;
+      if (aLikesB && bLikesA) {
+        mutualPairs.push({ aId: a.id, bId: b.id, aName: a.full_name, bName: b.full_name });
+        mutualAdj.get(a.id)?.add(b.id);
+        mutualAdj.get(b.id)?.add(a.id);
+      }
     }
   }
 
-  const starThreshold = Math.max(3, Math.ceil(classStudents.length * 0.25));
+  const cliques: SociometryClique[] = [];
+  const bronKerbosch = (r: number[], p: number[], x: number[]) => {
+    if (p.length === 0 && x.length === 0) {
+      if (r.length >= 3) {
+        cliques.push({
+          memberIds: r,
+          memberNames: r.map((id) => studentMap.get(id)?.full_name ?? ''),
+        });
+      }
+      return;
+    }
+    const pCopy = [...p];
+    for (const v of pCopy) {
+      const nbrs = mutualAdj.get(v) ?? new Set<number>();
+      bronKerbosch(
+        [...r, v],
+        p.filter((u) => nbrs.has(u)),
+        x.filter((u) => nbrs.has(u)),
+      );
+      p = p.filter((u) => u !== v);
+      x.push(v);
+    }
+  };
+  bronKerbosch(
+    [],
+    classStudents.map((s) => s.id),
+    [],
+  );
+
+  const cohesionIndex = n > 1 ? Math.round(((2 * mutualPairs.length) / (n * (n - 1))) * 1000) / 1000 : 0;
+  const starThreshold = Math.max(3, Math.ceil(n * 0.25));
   const summary: Record<SociometryCategory, number> = {
     Star: 0,
     Average: 0,
@@ -261,17 +410,20 @@ export function analyzeSociometry(
 
   const classified = classStudents.map((student) => {
     const pos = chosenCount.get(student.id) ?? 0;
+    const weighted = weightedScoreMap.get(student.id) ?? 0;
     const neg = rejectedCount.get(student.id) ?? 0;
     const out = outgoingCount.get(student.id) ?? 0;
+    const ip = n > 1 ? Math.round((pos / (n - 1)) * 1000) / 1000 : 0;
+    const ir = negativeActive && n > 1 ? Math.round((neg / (n - 1)) * 1000) / 1000 : 0;
 
     let category: SociometryCategory = 'Average';
-    if ((neg >= 2 && neg > pos) || (neg >= 1 && pos === 0)) {
+    if (negativeActive && ((neg >= 2 && neg > pos) || (neg >= 1 && pos === 0))) {
       category = 'Rejected';
     } else if (pos === 0 && neg === 0) {
       category = 'Isolated';
     } else if (pos >= starThreshold && neg <= 1) {
       category = 'Star';
-    } else if (pos === 1 && neg === 0 && classStudents.length >= 4) {
+    } else if (pos === 1 && neg === 0 && n >= 4) {
       category = 'Neglected';
     }
 
@@ -279,9 +431,13 @@ export function analyzeSociometry(
     return {
       student,
       chosenCount: pos,
+      weightedScore: weighted,
       rejectedCount: neg,
       outgoingCount: out,
-      netScore: pos - neg,
+      hasSubmitted: respondentIds.has(student.id),
+      ip,
+      ir,
+      netScore: weighted - neg,
       category,
       chosenByNames: chosenBy.get(student.id) ?? [],
     };
@@ -324,17 +480,39 @@ export function analyzeSociometry(
     return { ...item, x: coords.x, y: coords.y };
   });
 
-  return { nodes, edges, summary };
+  return {
+    nodes,
+    edges,
+    summary,
+    respondentCount: respondentIds.size,
+    cohesionIndex,
+    mutualPairs,
+    cliques,
+    weightingMode,
+    negativeActive,
+  };
 }
 
-export function scoreVakAssessment(answers: Record<string, number>) {
+export function scoreVakAssessment(
+  items: CustomInstrumentItemRow[],
+  answers: Record<string, string | number>,
+) {
   const scores: Record<'Visual' | 'Auditori' | 'Kinestetik', number> = {
     Visual: 0,
     Auditori: 0,
     Kinestetik: 0,
   };
-  for (const q of VAK_QUESTIONS) {
-    scores[q.style] += answers[q.id] ?? 0;
+  for (const q of items) {
+    const raw = answers[q.id];
+    if (raw === undefined || raw === null || raw === '') continue;
+    if (q.domain_code === 'ABC') {
+      const s = String(raw).trim().toUpperCase();
+      if (s === 'A' || s === 'V' || s === '0') scores.Visual += 1;
+      else if (s === 'B' || s === '1') scores.Auditori += 1;
+      else if (s === 'C' || s === 'K' || s === '2') scores.Kinestetik += 1;
+    } else if (q.domain_code === 'Visual' || q.domain_code === 'Auditori' || q.domain_code === 'Kinestetik') {
+      scores[q.domain_code] += Number(raw) || 0;
+    }
   }
   const sorted = (Object.entries(scores) as ['Visual' | 'Auditori' | 'Kinestetik', number][]).sort(
     (a, b) => b[1] - a[1],
@@ -356,7 +534,10 @@ export function scoreVakAssessment(answers: Record<string, number>) {
   };
 }
 
-export function scoreRiasecAssessment(answers: Record<string, number>) {
+export function scoreRiasecAssessment(
+  items: CustomInstrumentItemRow[],
+  answers: Record<string, number | string>,
+) {
   const scores: Record<'R' | 'I' | 'A' | 'S' | 'E' | 'C', number> = {
     R: 0,
     I: 0,
@@ -365,8 +546,12 @@ export function scoreRiasecAssessment(answers: Record<string, number>) {
     E: 0,
     C: 0,
   };
-  for (const q of RIASEC_QUESTIONS) {
-    scores[q.code] += answers[q.id] ?? 0;
+  for (const q of items) {
+    const code = q.domain_code as keyof typeof scores;
+    if (!(code in scores)) continue;
+    const raw = answers[q.id];
+    const num = typeof raw === 'string' && raw.toUpperCase() === 'YA' ? 1 : Number(raw) || 0;
+    scores[code] += num;
   }
   const ranked = (Object.entries(scores) as ['R' | 'I' | 'A' | 'S' | 'E' | 'C', number][])
     .sort((a, b) => b[1] - a[1])
@@ -389,35 +574,148 @@ export function scoreRiasecAssessment(answers: Record<string, number>) {
   };
 }
 
-export function scoreDcmAssessment(checkedIds: string[]) {
+export function scoreDcmAssessment(items: CustomInstrumentItemRow[], checkedIds: string[]) {
   const checkedSet = new Set(checkedIds);
-  const domainGroups = new Map<string, { total: number; checked: number }>();
-  for (const item of DCM_ITEMS) {
-    const prev = domainGroups.get(item.domain) ?? { total: 0, checked: 0 };
+  const domainGroups = new Map<string, { code: string; total: number; checked: number }>();
+  for (const item of items) {
+    const label = item.domain_label || item.domain_code;
+    const prev = domainGroups.get(label) ?? { code: item.domain_code, total: 0, checked: 0 };
     prev.total += 1;
     if (checkedSet.has(item.id)) prev.checked += 1;
-    domainGroups.set(item.domain, prev);
+    domainGroups.set(label, prev);
   }
   const breakdown = Array.from(domainGroups.entries())
     .map(([domain, stat]) => ({
       domain,
+      code: stat.code,
       checked: stat.checked,
       total: stat.total,
-      percentage: Math.round((stat.checked / stat.total) * 100),
+      percentage: stat.total > 0 ? Math.round((stat.checked / stat.total) * 100) : 0,
     }))
     .sort((a, b) => b.percentage - a.percentage || b.checked - a.checked);
 
   const top = breakdown.filter((b) => b.checked > 0).slice(0, 2);
   const summary =
     top.length === 0
-      ? `0/${DCM_ITEMS.length} butir masalah (Kondisi stabil)`
-      : `${checkedSet.size}/${DCM_ITEMS.length} butir — Fokus: ${top.map((t) => t.domain).join(', ')}`;
+      ? `0/${items.length} butir masalah (Kondisi stabil)`
+      : `${checkedSet.size}/${items.length} butir — Fokus: ${top.map((t) => t.domain).join(', ')}`;
 
   return {
     totalChecked: checkedSet.size,
-    totalItems: DCM_ITEMS.length,
+    totalItems: items.length,
     breakdown,
     summary,
+  };
+}
+
+export function scoreAumPtsdlAssessment(
+  items: CustomInstrumentItemRow[],
+  answers: Record<string, AumScaleCode | number>,
+  openAnswers: string[] = [],
+) {
+  const scaleRawByCode = new Map(AUM_PTSDL_SCALE.map((s) => [s.code, s.rawValue]));
+  const stats = new Map<AumDomainCode, { score: number; maxScore: number; itemCount: number }>(
+    AUM_PTSDL_DOMAINS.map((d) => [d.code, { score: 0, maxScore: 0, itemCount: 0 }]),
+  );
+
+  for (const item of items) {
+    const code = item.domain_code as AumDomainCode;
+    const bucket = stats.get(code);
+    if (!bucket) continue;
+    bucket.itemCount += 1;
+    bucket.maxScore += 4;
+    const ans = answers[item.id];
+    if (ans === undefined || ans === null) continue;
+    let raw = typeof ans === 'number' ? Math.max(0, Math.min(4, Math.round(ans))) : (scaleRawByCode.get(String(ans).toUpperCase() as AumScaleCode) ?? 0);
+    if (item.scoring_direction === 'negatif') {
+      raw = 4 - raw;
+    }
+    bucket.score += raw;
+  }
+
+  const domains = AUM_PTSDL_DOMAINS.map((meta) => {
+    const st = stats.get(meta.code) ?? { score: 0, maxScore: 0, itemCount: 0 };
+    const percentage = st.maxScore > 0 ? Math.round((st.score / st.maxScore) * 100) : 0;
+    return {
+      code: meta.code,
+      label: meta.label,
+      score: st.score,
+      maxScore: st.maxScore,
+      itemCount: st.itemCount,
+      percentage,
+    };
+  });
+
+  const totalScore = domains.reduce((s, d) => s + d.score, 0);
+  const maxTotalScore = domains.reduce((s, d) => s + d.maxScore, 0);
+  const overallPercentage = maxTotalScore > 0 ? Math.round((totalScore / maxTotalScore) * 100) : 0;
+  const weakDomains = domains
+    .filter((d) => d.itemCount > 0)
+    .slice()
+    .sort((a, b) => a.percentage - b.percentage);
+  const priorityLabel =
+    weakDomains.length > 0 ? `${weakDomains[0].code} (${weakDomains[0].percentage}%)` : '-';
+
+  return {
+    domains,
+    totalScore,
+    maxTotalScore,
+    overallPercentage,
+    priorityDomain: weakDomains[0]?.code ?? null,
+    openAnswers: openAnswers.map((t) => t.trim()),
+    summary: `Skor Mutu Belajar ${overallPercentage}% (${totalScore}/${maxTotalScore}) — Prioritas Pembinaan: ${priorityLabel}`,
+  };
+}
+
+export function buildManualRecapDetail(
+  type: ByoiInstrumentType,
+  domainScores: Record<string, number>,
+  note = '',
+): { summary: string; detail: Record<string, unknown> } {
+  const cleanNote = note.trim();
+  if (type === 'VAK') {
+    const scores = {
+      Visual: Number(domainScores.Visual ?? 0),
+      Auditori: Number(domainScores.Auditori ?? 0),
+      Kinestetik: Number(domainScores.Kinestetik ?? 0),
+    };
+    const sorted = (Object.entries(scores) as ['Visual' | 'Auditori' | 'Kinestetik', number][]).sort((a, b) => b[1] - a[1]);
+    const dom = sorted[0][0];
+    return {
+      summary: `Rekap Manual — Dominan ${dom} (V:${scores.Visual} A:${scores.Auditori} K:${scores.Kinestetik})`,
+      detail: { manual: true, scores, dominants: [dom], recommendation: VAK_RECOMMENDATIONS[dom], note: cleanNote },
+    };
+  }
+  if (type === 'RIASEC') {
+    const codes = ['R', 'I', 'A', 'S', 'E', 'C'] as const;
+    const scores = Object.fromEntries(codes.map((c) => [c, Number(domainScores[c] ?? 0)])) as Record<
+      (typeof codes)[number],
+      number
+    >;
+    const ranked = codes
+      .map((code) => ({ code, score: scores[code], ...RIASEC_CAREER_MAP[code] }))
+      .sort((a, b) => b.score - a.score);
+    const hollandCode = ranked.slice(0, 3).map((r) => r.code).join('');
+    return {
+      summary: `Rekap Manual — Kode Holland ${hollandCode} (${ranked[0].title})`,
+      detail: { manual: true, scores, ranked, hollandCode, note: cleanNote },
+    };
+  }
+  if (type === 'AUM_PTSDL') {
+    const codes: AumDomainCode[] = ['P', 'T', 'S', 'D', 'L'];
+    const scores = Object.fromEntries(codes.map((c) => [c, Number(domainScores[c] ?? 0)]));
+    const total = codes.reduce((s, c) => s + scores[c], 0);
+    return {
+      summary: `Rekap Manual AUM PTSDL — Total Skor ${total} (P:${scores.P} T:${scores.T} S:${scores.S} D:${scores.D} L:${scores.L})`,
+      detail: { manual: true, scores, totalScore: total, note: cleanNote },
+    };
+  }
+  const entries = Object.entries(domainScores).sort((a, b) => b[1] - a[1]);
+  const totalChecked = entries.reduce((s, [, v]) => s + (Number(v) || 0), 0);
+  const top = entries.filter(([, v]) => v > 0).slice(0, 2).map(([k]) => k);
+  return {
+    summary: `Rekap Manual DCM — Total ${totalChecked} butir${top.length ? ` (${top.join(', ')})` : ''}`,
+    detail: { manual: true, domainScores, totalChecked, note: cleanNote },
   };
 }
 
@@ -461,7 +759,10 @@ export function computeEarlyWarnings(input: {
       parsed = [];
     }
     if (parsed.length === 0) continue;
-    const analysis = analyzeSociometry(classStudents, parsed);
+    const analysis = analyzeSociometry(classStudents, parsed, {
+      weightingMode: session.weighting_mode ?? 'equal',
+      negativeEnabled: session.negative_enabled === 1 ? true : undefined,
+    });
     for (const node of analysis.nodes) {
       socStatusByStudent.set(node.student.id, node.category);
     }
@@ -551,7 +852,7 @@ export function generateProtaPromes(rankedTopics: AkpdTopicRank[], targetClass: 
       semester,
       month,
       targetGroup: item.recommendedComponent === 'Layanan Responsif' ? `Siswa Prioritas (${targetClass})` : targetClass,
-      priorityPercentage: item.percentage,
+      priorityPercentage: item.relativeWeight || item.percentage,
       isCritical: item.isCritical,
     };
   });

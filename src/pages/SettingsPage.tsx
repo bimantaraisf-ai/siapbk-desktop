@@ -300,11 +300,12 @@ export function SettingsPage({
                     className={inputCls}
                     value={form.education_level}
                     onChange={(e) =>
-                      setForm({ ...form, education_level: e.target.value as 'SMP' | 'SMA' })
+                      setForm({ ...form, education_level: e.target.value as 'SMP' | 'SMA' | 'SMK' })
                     }
                   >
                     <option value="SMP">SMP / MTs</option>
-                    <option value="SMA">SMA / SMK / MA</option>
+                    <option value="SMA">SMA / MA</option>
+                    <option value="SMK">SMK / MAK</option>
                   </select>
                 </div>
               </div>

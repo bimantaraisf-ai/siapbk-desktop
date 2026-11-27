@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
-import type { AkpdQuestionRow, Student } from '../types/models';
+import type { ByoiInstrumentType } from '../data/bkInstruments';
+import type { AkpdQuestionRow, CustomInstrumentItemRow, Student } from '../types/models';
 
 export type StudentImportRow = Omit<Student, 'id' | 'created_at'>;
 
@@ -145,13 +146,15 @@ export function buildAkpdTemplateXlsxBytes(
   XLSX.utils.book_append_sheet(wb, sheet, 'Impor_AKPD');
 
   const legendRows = [
-    ['Kode Butir', 'Bidang', 'Jenjang', 'Pernyataan', 'Keterangan Pengisian'],
+    ['Kode Butir', 'Paket', 'Nomor', 'Bidang', 'Jenjang', 'Pernyataan', 'Keterangan Pengisian'],
     ...questions.map((q) => [
       q.id,
+      q.package_key || `${q.level}-${q.grade_level}`,
+      q.item_number,
       q.domain,
       q.level,
       q.statement,
-      'Isi 1 atau Ya pada sheet Impor_AKPD jika siswa memilih butir ini',
+      'Isi 1 atau Ya pada sheet Impor_AKPD jika siswa memilih butir ini (boleh pakai kode butir atau nomor 1-50)',
     ]),
   ];
   const legendSheet = XLSX.utils.aoa_to_sheet(legendRows);
@@ -206,10 +209,11 @@ export function parseAkpdSpreadsheet(
     for (const [colKey, val] of Object.entries(row)) {
       const upperKey = colKey.trim().toUpperCase();
       const strVal = String(val ?? '').trim();
-      if (validQuestionIds.has(upperKey)) {
-        if (['1', 'ya', 'y', 'v', 'x', 'true', 'iya', 'pilih'].includes(strVal.toLowerCase())) {
-          chosen.add(upperKey);
-        }
+      const targetId = validQuestionIds.has(upperKey)
+        ? upperKey
+        : byNumber.get(colKey.trim().replace(/^no\.?\s*/i, ''));
+      if (targetId && ['1', 'ya', 'y', 'v', 'x', 'true', 'iya', 'pilih'].includes(strVal.toLowerCase())) {
+        chosen.add(targetId);
       }
       if (normHeader(colKey).includes('item terpilih') || normHeader(colKey).includes('butir masalah')) {
         for (const token of strVal.split(/[,;\n]+/).map((t) => t.trim()).filter(Boolean)) {
@@ -227,4 +231,91 @@ export function parseAkpdSpreadsheet(
   }
 
   return { matched, unmatchedNames };
+}
+
+export function buildCustomInstrumentTemplateXlsxBytes(type: ByoiInstrumentType): Uint8Array {
+  const headers = [
+    'Nomor',
+    'Bidang / Kode',
+    'Label Bidang',
+    'Pernyataan Soal (Kosongkan untuk LJD)',
+    'Arah Skor (positif/negatif)',
+    'Opsi A (Opsional VAK)',
+    'Opsi B (Opsional VAK)',
+    'Opsi C (Opsional VAK)',
+  ];
+  const sampleRows =
+    type === 'VAK'
+      ? [
+          [1, 'Visual', 'Visual', '', 'positif', '', '', ''],
+          [2, 'Auditori', 'Auditori', '', 'positif', '', '', ''],
+          [3, 'Kinestetik', 'Kinestetik', '', 'positif', '', '', ''],
+        ]
+      : type === 'RIASEC'
+        ? [
+            [1, 'R', 'Realistic', '', 'positif', '', '', ''],
+            [2, 'I', 'Investigative', '', 'positif', '', '', ''],
+            [3, 'A', 'Artistic', '', 'positif', '', '', ''],
+          ]
+        : type === 'AUM_PTSDL'
+          ? [
+              [1, 'P', 'Prasyarat Penguasaan Materi', '', 'positif', '', '', ''],
+              [2, 'T', 'Keterampilan Belajar', '', 'negatif', '', '', ''],
+              [3, 'S', 'Sarana Belajar', '', 'positif', '', '', ''],
+            ]
+          : [
+              [1, '1. Kesehatan', '1. Kesehatan', '', 'positif', '', '', ''],
+              [2, '7. Kebiasaan Belajar', '7. Kebiasaan Belajar', '', 'positif', '', '', ''],
+            ];
+
+  const sheet = XLSX.utils.aoa_to_sheet([headers, ...sampleRows]);
+  sheet['!cols'] = [
+    { wch: 10 },
+    { wch: 22 },
+    { wch: 26 },
+    { wch: 44 },
+    { wch: 22 },
+    { wch: 22 },
+    { wch: 22 },
+    { wch: 22 },
+  ];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, sheet, `Bank_${type}`);
+  return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+}
+
+export function parseCustomInstrumentSpreadsheet(
+  bytes: Uint8Array,
+  type: ByoiInstrumentType,
+  instrumentId: string,
+): Omit<CustomInstrumentItemRow, 'instrument_id'>[] {
+  const wb = XLSX.read(bytes, { type: 'array' });
+  const sheetName = wb.SheetNames[0];
+  if (!sheetName) return [];
+  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[sheetName], { defval: '' });
+  const items: Omit<CustomInstrumentItemRow, 'instrument_id'>[] = [];
+  rawRows.forEach((row, idx) => {
+    const numRaw = Number(pickCol(row, ['nomor', 'no', 'item']));
+    const itemNumber = Number.isFinite(numRaw) && numRaw > 0 ? Math.round(numRaw) : idx + 1;
+    const domainCodeRaw = pickCol(row, ['bidang kode', 'bidang / kode', 'kode bidang', 'kode', 'bidang']);
+    const domainLabelRaw = pickCol(row, ['label bidang', 'label', 'bidang']);
+    if (!domainCodeRaw && !domainLabelRaw) return;
+    const domainCode = domainCodeRaw || domainLabelRaw;
+    const domainLabel = domainLabelRaw || domainCode;
+    const statement = pickCol(row, ['pernyataan', 'soal', 'butir']);
+    const dirRaw = pickCol(row, ['arah skor', 'arah', 'direction']).toLowerCase();
+    const scoringDirection: 'positif' | 'negatif' = dirRaw.startsWith('neg') ? 'negatif' : 'positif';
+    items.push({
+      id: `${instrumentId}-I${String(itemNumber).padStart(3, '0')}`,
+      item_number: itemNumber,
+      domain_code: domainCode,
+      domain_label: domainLabel,
+      statement,
+      scoring_direction: type === 'AUM_PTSDL' ? scoringDirection : 'positif',
+      option_a_label: pickCol(row, ['opsi a']),
+      option_b_label: pickCol(row, ['opsi b']),
+      option_c_label: pickCol(row, ['opsi c']),
+    });
+  });
+  return items.sort((a, b) => a.item_number - b.item_number);
 }

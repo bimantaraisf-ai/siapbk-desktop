@@ -13,18 +13,17 @@ import {
   Wifi,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
-import {
-  RIASEC_CAREER_MAP,
-  RIASEC_QUESTIONS,
-  VAK_QUESTIONS,
-  VAK_RECOMMENDATIONS,
-} from '../data/bkInstruments';
+import { RIASEC_CAREER_MAP, VAK_RECOMMENDATIONS } from '../data/bkInstruments';
 import { isTauriRuntime } from '../db/client';
-import { DCM_ITEMS } from '../lib/bkLogic';
-import type { AkpdQuestionRow } from '../types/models';
+import type {
+  AkpdQuestionRow,
+  CustomInstrumentItemRow,
+  CustomInstrumentRow,
+  SociometrySession,
+} from '../types/models';
 import { Modal, StatusBadge, btnDanger, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
 
-export type LanAssessmentType = 'AKPD' | 'VAK' | 'RIASEC' | 'DCM';
+export type LanAssessmentType = 'AKPD' | 'SOSIOMETRI' | 'VAK' | 'RIASEC' | 'DCM' | 'AUM_PTSDL';
 
 export interface LanIpOption {
   name: string;
@@ -73,10 +72,12 @@ export async function stopLanServer(): Promise<void> {
 }
 
 const INSTRUMENT_OPTIONS: Array<{ value: LanAssessmentType; label: string; title: string }> = [
-  { value: 'AKPD', label: 'AKPD — Angket Kebutuhan Peserta Didik', title: 'Asesmen Kebutuhan Siswa (AKPD)' },
-  { value: 'VAK', label: 'VAK — Gaya Belajar Siswa', title: 'Asesmen Gaya Belajar (VAK)' },
-  { value: 'RIASEC', label: 'RIASEC — Minat Karier Holland', title: 'Asesmen Minat Karier (RIASEC)' },
-  { value: 'DCM', label: 'DCM — Daftar Cek Masalah (10 Bidang)', title: 'Daftar Cek Masalah (DCM)' },
+  { value: 'AKPD', label: 'AKPD — Angket Kebutuhan Peserta Didik (50 Butir)', title: 'Asesmen Kebutuhan Siswa (AKPD)' },
+  { value: 'SOSIOMETRI', label: 'Sosiometri — Pilihan Teman Sekelas', title: 'Asesmen Sosiometri Kelas' },
+  { value: 'VAK', label: 'VAK — Gaya Belajar (BYOI / Mode LJD)', title: 'Asesmen Gaya Belajar (VAK)' },
+  { value: 'RIASEC', label: 'RIASEC — Minat Karier Holland (BYOI / Mode LJD)', title: 'Asesmen Minat Karier (RIASEC)' },
+  { value: 'DCM', label: 'DCM — Daftar Cek Masalah (BYOI / Mode LJD)', title: 'Daftar Cek Masalah (DCM)' },
+  { value: 'AUM_PTSDL', label: 'AUM PTSDL — Masalah Belajar (BYOI / Mode LJD)', title: 'AUM PTSDL — Evaluasi Belajar' },
 ];
 
 export function LanQrModal({
@@ -87,6 +88,11 @@ export function LanQrModal({
   academicYear,
   classes,
   akpdQuestions,
+  akpdPackageKey,
+  akpdPackageLabel,
+  activeSociometry,
+  customInstruments,
+  customItems,
   status,
   onStatusChange,
   notify,
@@ -98,6 +104,11 @@ export function LanQrModal({
   academicYear: string;
   classes: string[];
   akpdQuestions: AkpdQuestionRow[];
+  akpdPackageKey?: string;
+  akpdPackageLabel?: string;
+  activeSociometry?: SociometrySession | null;
+  customInstruments?: CustomInstrumentRow[];
+  customItems?: CustomInstrumentItemRow[];
   status: LanSessionStatus;
   onStatusChange: (next: LanSessionStatus) => void;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
@@ -117,7 +128,13 @@ export function LanQrModal({
     if (!status.running) {
       setInstrument(defaultInstrument);
     }
-  }, [defaultInstrument, status.running]);
+  }, [defaultInstrument, status.running, open]);
+
+  useEffect(() => {
+    if (instrument === 'SOSIOMETRI' && activeSociometry) {
+      setTargetClass(activeSociometry.class_name);
+    }
+  }, [instrument, activeSociometry]);
 
   useEffect(() => {
     if (open && tauriReady) {
@@ -141,6 +158,20 @@ export function LanQrModal({
       });
     }
   }, [status.ips]);
+
+  const activeByoiConfig = useMemo(() => {
+    if (instrument === 'AKPD' || instrument === 'SOSIOMETRI') return null;
+    const list = (customInstruments ?? []).filter((c) => c.instrument_type === instrument);
+    return list.find((c) => c.is_active === 1) ?? list[0] ?? null;
+  }, [instrument, customInstruments]);
+
+  const activeByoiItems = useMemo(() => {
+    if (!activeByoiConfig) return [];
+    return (customItems ?? [])
+      .filter((it) => it.instrument_id === activeByoiConfig.id)
+      .slice()
+      .sort((a, b) => a.item_number - b.item_number);
+  }, [activeByoiConfig, customItems]);
 
   const activeUrl = useMemo(() => {
     if (!status.running || !status.port || !status.serverPk || !selectedIp) return '';
@@ -188,9 +219,11 @@ export function LanQrModal({
       return {
         assessmentType: 'AKPD',
         academicYear,
-        title: opt.title,
+        title: akpdPackageLabel ? `AKPD (${akpdPackageLabel})` : opt.title,
         targetClass,
         schoolName,
+        packageKey: akpdPackageKey || akpdQuestions[0]?.package_key || '',
+        instrumentMode: 'FULL',
         questions: akpdQuestions.map((q) => ({
           id: q.id,
           domain: `Bidang ${q.domain}`,
@@ -200,53 +233,65 @@ export function LanQrModal({
         })),
       };
     }
-    if (instrument === 'VAK') {
+
+    if (instrument === 'SOSIOMETRI') {
+      if (!activeSociometry) {
+        throw new Error('Buat atau pilih Sesi Sosiometri di Tab 3.2 terlebih dahulu.');
+      }
       return {
-        assessmentType: 'VAK',
-        academicYear,
-        title: opt.title,
-        targetClass,
+        assessmentType: 'SOSIOMETRI',
+        academicYear: activeSociometry.academic_year,
+        title: `Sosiometri Kelas ${activeSociometry.class_name}`,
+        targetClass: activeSociometry.class_name,
         schoolName,
-        questions: VAK_QUESTIONS.map((q, idx) => ({
-          id: q.id,
-          domain: 'Pernyataan Gaya Belajar (VAK)',
-          number: idx + 1,
-          statement: q.statement,
-          categoryTag: q.style,
-        })),
-        vakRecommendations: VAK_RECOMMENDATIONS,
+        instrumentMode: 'FULL',
+        sociometry: {
+          sessionId: activeSociometry.id,
+          criteriaQuestion: activeSociometry.criteria_question,
+          maxChoices: activeSociometry.max_choices,
+          negativeEnabled: activeSociometry.negative_enabled === 1,
+          negativeCriteria: activeSociometry.negative_criteria ?? '',
+          maxNegative: activeSociometry.max_negative ?? 1,
+        },
+        questions: [],
       };
     }
-    if (instrument === 'RIASEC') {
-      return {
-        assessmentType: 'RIASEC',
-        academicYear,
-        title: opt.title,
-        targetClass,
-        schoolName,
-        questions: RIASEC_QUESTIONS.map((q, idx) => ({
-          id: q.id,
-          domain: 'Pernyataan Minat Karier (RIASEC)',
-          number: idx + 1,
-          statement: q.statement,
-          categoryTag: q.code,
-        })),
-        riasecCareerMap: RIASEC_CAREER_MAP,
-      };
+
+    if (!activeByoiConfig || activeByoiItems.length === 0) {
+      throw new Error(
+        `Belum ada bank soal atau konfigurasi LJD aktif untuk ${instrument}. Atur atau buat di tab ${instrument} terlebih dahulu.`,
+      );
     }
+
+    let openQuestions: string[] = [];
+    try {
+      openQuestions = JSON.parse(activeByoiConfig.open_questions_json || '[]') as string[];
+    } catch {
+      openQuestions = [];
+    }
+
     return {
-      assessmentType: 'DCM',
+      assessmentType: instrument,
       academicYear,
-      title: opt.title,
+      title: activeByoiConfig.title || opt.title,
       targetClass,
       schoolName,
-      questions: DCM_ITEMS.map((item, idx) => ({
-        id: item.id,
-        domain: item.domain,
-        number: idx + 1,
-        statement: item.statement,
-        categoryTag: item.domain,
+      instrumentMode: activeByoiConfig.mode,
+      scaleMode: activeByoiConfig.scale_mode,
+      openQuestions,
+      questions: activeByoiItems.map((it) => ({
+        id: it.id,
+        domain: it.domain_label || it.domain_code,
+        number: it.item_number,
+        statement: activeByoiConfig.mode === 'LJD' ? '' : it.statement,
+        categoryTag: it.domain_code,
+        scoringDirection: it.scoring_direction || 'positif',
+        optionA: it.option_a_label || '',
+        optionB: it.option_b_label || '',
+        optionC: it.option_c_label || '',
       })),
+      ...(instrument === 'VAK' ? { vakRecommendations: VAK_RECOMMENDATIONS } : {}),
+      ...(instrument === 'RIASEC' ? { riasecCareerMap: RIASEC_CAREER_MAP } : {}),
     };
   }
 
@@ -254,9 +299,8 @@ export function LanQrModal({
     setErrorMsg('');
     setBusy(true);
     try {
-      const next = await invoke<LanSessionStatus>('lan_start_server', {
-        input: buildSessionPayload(),
-      });
+      const payload = buildSessionPayload();
+      const next = await invoke<LanSessionStatus>('lan_start_server', { input: payload });
       onStatusChange(next);
       notify('success', `Server asesmen lokal aktif pada port ${next.port} dengan enkripsi X25519.`);
     } catch (err) {
@@ -336,10 +380,13 @@ export function LanQrModal({
               <select
                 id="lan-target-class"
                 className={inputCls}
-                value={targetClass}
+                disabled={instrument === 'SOSIOMETRI'}
+                value={instrument === 'SOSIOMETRI' ? activeSociometry?.class_name ?? '' : targetClass}
                 onChange={(e) => setTargetClass(e.target.value)}
               >
-                <option value="">Semua Kelas Aktif ({classes.length} kelas)</option>
+                {instrument !== 'SOSIOMETRI' && (
+                  <option value="">Semua Kelas Aktif ({classes.length} kelas)</option>
+                )}
                 {classes.map((cls) => (
                   <option key={cls} value={cls}>
                     Khusus Kelas {cls}
@@ -347,6 +394,42 @@ export function LanQrModal({
                 ))}
               </select>
             </div>
+          </div>
+
+          {/* Info Ringkas Sesi Terpilih */}
+          <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 text-xs text-[#334155]">
+            {instrument === 'AKPD' && (
+              <span>
+                Paket soal AKPD terpilih: <strong>{akpdPackageLabel || akpdPackageKey || `${akpdQuestions.length} butir`}</strong> ({akpdQuestions.length} butir).
+              </span>
+            )}
+            {instrument === 'SOSIOMETRI' && (
+              activeSociometry ? (
+                <span>
+                  Sesi aktif: <strong>Kelas {activeSociometry.class_name}</strong> • Maks {activeSociometry.max_choices} pilihan positif
+                  {activeSociometry.negative_enabled === 1
+                    ? ` • Pilihan negatif AKTIF (maks ${activeSociometry.max_negative ?? 1})`
+                    : ' • Pilihan negatif NONAKTIF'}.
+                </span>
+              ) : (
+                <span className="font-semibold text-[#B45309]">
+                  Belum ada Sesi Sosiometri aktif. Buat sesi pada Tab 3.2 terlebih dahulu.
+                </span>
+              )
+            )}
+            {instrument !== 'AKPD' && instrument !== 'SOSIOMETRI' && (
+              activeByoiConfig && activeByoiItems.length > 0 ? (
+                <span>
+                  Konfigurasi aktif: <strong>{activeByoiConfig.title}</strong> • Mode{' '}
+                  <strong>{activeByoiConfig.mode === 'LJD' ? 'Lembar Jawaban Digital (Tanpa Teks)' : 'Soal Lengkap'}</strong> •{' '}
+                  <strong className="tabular-nums">{activeByoiItems.length} butir</strong>.
+                </span>
+              ) : (
+                <span className="font-semibold text-[#B45309]">
+                  Belum ada konfigurasi bank soal / LJD aktif untuk {instrument}. Silakan buat di tab {instrument}.
+                </span>
+              )
+            )}
           </div>
 
           <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 text-xs">
@@ -380,12 +463,7 @@ export function LanQrModal({
             <button type="button" onClick={onClose} className={btnSecondary}>
               Batal
             </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleStartServer}
-              className={btnPrimary}
-            >
+            <button type="button" disabled={busy} onClick={handleStartServer} className={btnPrimary}>
               <QrCode className="h-4 w-4" aria-hidden="true" />
               <span>{busy ? 'Menyalakan Server...' : 'Nyalakan Server & Buat QR Code'}</span>
             </button>
@@ -425,7 +503,6 @@ export function LanQrModal({
           </div>
 
           <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
-            {/* Kartu QR Code Offline */}
             <div className={`flex flex-col items-center justify-center rounded-2xl border-2 border-[#0F766E]/20 bg-white p-5 shadow-xs ${largeQr ? 'lg:col-span-7' : 'lg:col-span-5'}`}>
               {qrSvgDataUrl ? (
                 <img
@@ -447,7 +524,6 @@ export function LanQrModal({
               </p>
             </div>
 
-            {/* Kontrol IP LAN, Salin Link & Panduan */}
             <div className={`space-y-4 ${largeQr ? 'lg:col-span-5' : 'lg:col-span-7'}`}>
               <div>
                 <div className="mb-1 flex items-center justify-between gap-2">

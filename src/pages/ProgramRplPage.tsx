@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   SKKPD_ASPECTS,
+  inferAkpdPackageKey,
   type ServiceComponent,
   type ServiceDomain,
 } from '../data/bkInstruments';
@@ -115,10 +116,14 @@ export function ProgramRplPage({
     [activeStudents],
   );
 
-  const visibleQuestions = useMemo(
-    () => questions.filter((q) => q.level === 'ALL' || q.level === settings.education_level),
-    [questions, settings.education_level],
-  );
+  const visibleQuestions = useMemo(() => {
+    if (protaClass !== 'ALL') {
+      const pkgKey = inferAkpdPackageKey(settings.education_level, protaClass);
+      const pkgRows = questions.filter((q) => q.package_key === pkgKey);
+      if (pkgRows.length > 0) return pkgRows;
+    }
+    return questions.filter((q) => q.level === 'ALL' || q.level === settings.education_level);
+  }, [questions, protaClass, settings.education_level]);
 
   const filteredAkpdResponses = useMemo(() => {
     const allowedIds = new Set(

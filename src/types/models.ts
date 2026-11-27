@@ -1,4 +1,4 @@
-import type { EducationLevel, ServiceComponent, ServiceDomain } from '../data/bkInstruments';
+import type { ByoiInstrumentType, EducationLevel, ServiceComponent, ServiceDomain } from '../data/bkInstruments';
 
 export type NavKey =
   | 'beranda'
@@ -22,7 +22,7 @@ export interface SchoolSettings {
   department_name: string;
   school_name: string;
   npsn: string;
-  education_level: 'SMP' | 'SMA';
+  education_level: 'SMP' | 'SMA' | 'SMK';
   address: string;
   phone_email: string;
   logo_base64: string;
@@ -58,7 +58,9 @@ export interface Student {
 
 export interface AkpdQuestionRow {
   id: string;
+  package_key: string;
   level: EducationLevel;
+  grade_level: string;
   domain: ServiceDomain;
   item_number: number;
   statement: string;
@@ -72,6 +74,7 @@ export interface AkpdResponse {
   id: number;
   academic_year: string;
   student_id: number;
+  package_key?: string;
   answers_json: string;
   score_pribadi: number;
   score_sosial: number;
@@ -84,6 +87,9 @@ export interface SociometryChoice {
   studentId: number;
   chosenIds: number[];
   rejectedIds: number[];
+  positiveReason?: string;
+  negativeReason?: string;
+  submittedAt?: string;
 }
 
 export interface SociometrySession {
@@ -92,6 +98,10 @@ export interface SociometrySession {
   class_name: string;
   criteria_question: string;
   max_choices: number;
+  weighting_mode?: 'equal' | 'rank';
+  negative_enabled?: number;
+  negative_criteria?: string;
+  max_negative?: number;
   choices_json: string;
   created_at: string;
 }
@@ -99,10 +109,35 @@ export interface SociometrySession {
 export interface OtherAssessment {
   id: number;
   student_id: number;
-  assessment_type: 'VAK' | 'RIASEC' | 'DCM';
+  assessment_type: ByoiInstrumentType;
   result_summary: string;
   detail_json: string;
   taken_at: string;
+}
+
+export interface CustomInstrumentRow {
+  id: string;
+  instrument_type: ByoiInstrumentType;
+  title: string;
+  mode: 'FULL' | 'LJD';
+  scale_mode: string;
+  is_active: number;
+  item_count: number;
+  open_questions_json: string;
+  updated_at?: string;
+}
+
+export interface CustomInstrumentItemRow {
+  id: string;
+  instrument_id: string;
+  item_number: number;
+  domain_code: string;
+  domain_label: string;
+  statement: string;
+  scoring_direction: 'positif' | 'negatif';
+  option_a_label: string;
+  option_b_label: string;
+  option_c_label: string;
 }
 
 export interface RplSteps {

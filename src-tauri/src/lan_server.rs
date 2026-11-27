@@ -29,8 +29,44 @@ pub struct LanQuestion {
     pub id: String,
     pub domain: String,
     pub number: i64,
+    #[serde(default)]
     pub statement: String,
+    #[serde(default)]
     pub category_tag: String,
+    #[serde(default = "default_scoring_direction")]
+    pub scoring_direction: String,
+    #[serde(default)]
+    pub option_a: String,
+    #[serde(default)]
+    pub option_b: String,
+    #[serde(default)]
+    pub option_c: String,
+}
+
+fn default_scoring_direction() -> String {
+    "positif".to_string()
+}
+
+fn default_instrument_mode() -> String {
+    "FULL".to_string()
+}
+
+fn default_one() -> usize {
+    1
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SociometrySessionConfig {
+    pub session_id: i64,
+    pub criteria_question: String,
+    pub max_choices: usize,
+    #[serde(default)]
+    pub negative_enabled: bool,
+    #[serde(default)]
+    pub negative_criteria: String,
+    #[serde(default = "default_one")]
+    pub max_negative: usize,
 }
 
 #[derive(Clone, Deserialize)]
@@ -48,6 +84,17 @@ pub struct StartLanSessionInput {
     pub title: String,
     pub target_class: String,
     pub school_name: String,
+    #[serde(default)]
+    pub package_key: String,
+    #[serde(default = "default_instrument_mode")]
+    pub instrument_mode: String,
+    #[serde(default)]
+    pub scale_mode: String,
+    #[serde(default)]
+    pub open_questions: Vec<String>,
+    #[serde(default)]
+    pub sociometry: Option<SociometrySessionConfig>,
+    #[serde(default)]
     pub questions: Vec<LanQuestion>,
     #[serde(default)]
     pub vak_recommendations: HashMap<String, String>,
@@ -94,7 +141,17 @@ struct DecryptedSubmission {
     #[serde(default)]
     checked_ids: Vec<String>,
     #[serde(default)]
-    scale_answers: HashMap<String, i64>,
+    scale_answers: HashMap<String, JsonValue>,
+    #[serde(default)]
+    chosen_ids: Vec<i64>,
+    #[serde(default)]
+    rejected_ids: Vec<i64>,
+    #[serde(default)]
+    positive_reason: String,
+    #[serde(default)]
+    negative_reason: String,
+    #[serde(default)]
+    open_answers: Vec<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -104,6 +161,10 @@ struct PortalQuestionDto {
     domain: String,
     number: i64,
     statement: String,
+    category_tag: String,
+    option_a: String,
+    option_b: String,
+    option_c: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -122,6 +183,10 @@ struct PortalSessionResponse {
     assessment_type: String,
     title: String,
     target_class: String,
+    instrument_mode: String,
+    scale_mode: String,
+    open_questions: Vec<String>,
+    sociometry: Option<SociometrySessionConfig>,
     questions: Vec<PortalQuestionDto>,
     classes: Vec<String>,
     students: Vec<PortalStudentDto>,
@@ -436,6 +501,74 @@ fn query_active_students(
     Ok((classes, students))
 }
 
+fn parse_vak_choice_or_score(val: &JsonValue, is_abc: bool) -> Result<(&'static str, i64), String> {
+    if is_abc {
+        if let Some(s) = val.as_str() {
+            return match s.trim().to_ascii_uppercase().as_str() {
+                "A" | "V" | "0" => Ok(("Visual", 1)),
+                "B" | "1" => Ok(("Auditori", 1)),
+                "C" | "K" | "2" => Ok(("Kinestetik", 1)),
+                _ => Err("Pilihan VAK A/B/C tidak valid.".to_string()),
+            };
+        }
+        if let Some(n) = val.as_i64() {
+            return match n {
+                0 => Ok(("Visual", 1)),
+                1 => Ok(("Auditori", 1)),
+                2 => Ok(("Kinestetik", 1)),
+                _ => Err("Pilihan VAK A/B/C harus 0, 1, atau 2.".to_string()),
+            };
+        }
+        return Err("Format jawaban VAK tidak valid.".to_string());
+    }
+    let n = val
+        .as_i64()
+        .ok_or_else(|| "Nilai skala VAK harus berupa angka.".to_string())?;
+    if !(0..=5).contains(&n) {
+        return Err("Nilai skala VAK harus di antara 0 sampai 5.".to_string());
+    }
+    Ok(("", n))
+}
+
+fn parse_riasec_value(val: &JsonValue, max_val: i64) -> Result<i64, String> {
+    let n = if let Some(s) = val.as_str() {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "YA" | "Y" | "1" => 1,
+            "TIDAK" | "T" | "0" => 0,
+            other => other
+                .parse::<i64>()
+                .map_err(|_| "Nilai RIASEC harus angka valid.".to_string())?,
+        }
+    } else {
+        val.as_i64()
+            .ok_or_else(|| "Nilai skala RIASEC harus angka.".to_string())?
+    };
+    if n < 0 || n > max_val {
+        return Err(format!("Nilai skala RIASEC harus di antara 0 sampai {max_val}."));
+    }
+    Ok(n)
+}
+
+fn parse_aum_scale_value(val: &JsonValue) -> Result<i64, String> {
+    if let Some(s) = val.as_str() {
+        return match s.trim().to_ascii_uppercase().as_str() {
+            "J" | "0" => Ok(0),
+            "K" | "1" => Ok(1),
+            "S" | "2" => Ok(2),
+            "U" | "3" => Ok(3),
+            "SL" | "4" => Ok(4),
+            _ => Err("Pilihan AUM PTSDL harus salah satu dari J, K, S, U, atau SL.".to_string()),
+        };
+    }
+    let n = val
+        .as_i64()
+        .ok_or_else(|| "Nilai skala AUM PTSDL tidak valid.".to_string())?;
+    if !(0..=4).contains(&n) {
+        return Err("Nilai skala AUM PTSDL harus di antara 0 (J) sampai 4 (SL).".to_string());
+    }
+    Ok(n)
+}
+
 fn save_decrypted_submission(
     conn: &Connection,
     session: &StartLanSessionInput,
@@ -477,7 +610,7 @@ fn save_decrypted_submission(
                         "Pribadi" => pribadi += 1,
                         "Sosial" => sosial += 1,
                         "Belajar" => belajar += 1,
-                        "Karier" => karier += 1,
+                        "Karier" | "Karir" => karier += 1,
                         _ => {}
                     }
                 }
@@ -486,10 +619,11 @@ fn save_decrypted_submission(
                 serde_json::to_string(&valid_ids).map_err(|_| "Gagal menyusun JSON AKPD.")?;
             conn.execute(
                 "INSERT INTO akpd_responses (
-                    academic_year, student_id, answers_json,
+                    academic_year, student_id, package_key, answers_json,
                     score_pribadi, score_sosial, score_belajar, score_karier, submitted_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'))
                  ON CONFLICT(academic_year, student_id) DO UPDATE SET
+                    package_key = excluded.package_key,
                     answers_json = excluded.answers_json,
                     score_pribadi = excluded.score_pribadi,
                     score_sosial = excluded.score_sosial,
@@ -499,6 +633,7 @@ fn save_decrypted_submission(
                 params![
                     session.academic_year,
                     sub.student_id,
+                    session.package_key,
                     answers_json,
                     pribadi,
                     sosial,
@@ -508,16 +643,108 @@ fn save_decrypted_submission(
             )
             .map_err(|_| "Gagal menyimpan hasil AKPD ke database SQLCipher.".to_string())?;
         }
+        "SOSIOMETRI" => {
+            let soc = session
+                .sociometry
+                .as_ref()
+                .ok_or_else(|| "Konfigurasi sesi Sosiometri tidak tersedia.".to_string())?;
+            if session.target_class.trim().is_empty() {
+                return Err("Sesi Sosiometri harus terkunci pada satu kelas.".to_string());
+            }
+
+            let mut stmt = conn
+                .prepare("SELECT id FROM students WHERE status = 'Aktif' AND class_name = ?1;")
+                .map_err(|_| "Gagal memuat daftar teman sekelas.".to_string())?;
+            let class_ids: HashSet<i64> = stmt
+                .query_map([&session.target_class], |r| r.get::<_, i64>(0))
+                .map_err(|_| "Gagal membaca daftar teman sekelas.".to_string())?
+                .filter_map(Result::ok)
+                .collect();
+
+            if sub.chosen_ids.is_empty() {
+                return Err("Pilih minimal 1 teman sekelas pada pilihan positif.".to_string());
+            }
+            if sub.chosen_ids.len() > soc.max_choices {
+                return Err(format!("Pilihan positif maksimal {} siswa.", soc.max_choices));
+            }
+            if !soc.negative_enabled && !sub.rejected_ids.is_empty() {
+                return Err("Pilihan negatif sedang dinonaktifkan oleh Guru BK.".to_string());
+            }
+            if sub.rejected_ids.len() > soc.max_negative {
+                return Err(format!("Pilihan negatif maksimal {} siswa.", soc.max_negative));
+            }
+
+            let mut pos_seen = HashSet::new();
+            for &id in &sub.chosen_ids {
+                if id == sub.student_id {
+                    return Err("Tidak diperbolehkan memilih diri sendiri.".to_string());
+                }
+                if !class_ids.contains(&id) {
+                    return Err("Teman yang dipilih harus berada di kelas yang sama.".to_string());
+                }
+                if !pos_seen.insert(id) {
+                    return Err("Pilihan teman positif tidak boleh ganda.".to_string());
+                }
+            }
+
+            let mut neg_seen = HashSet::new();
+            for &id in &sub.rejected_ids {
+                if id == sub.student_id {
+                    return Err("Tidak diperbolehkan memilih diri sendiri.".to_string());
+                }
+                if !class_ids.contains(&id) {
+                    return Err("Teman yang dipilih harus berada di kelas yang sama.".to_string());
+                }
+                if !neg_seen.insert(id) {
+                    return Err("Pilihan teman negatif tidak boleh ganda.".to_string());
+                }
+                if pos_seen.contains(&id) {
+                    return Err("Siswa yang sama tidak boleh berada pada pilihan positif dan negatif.".to_string());
+                }
+            }
+
+            let (existing_json, db_class): (String, String) = conn
+                .query_row(
+                    "SELECT choices_json, class_name FROM sociometry_sessions WHERE id = ?1 LIMIT 1;",
+                    params![soc.session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|_| "Sesi sosiometri tidak ditemukan di database.".to_string())?;
+            if db_class != session.target_class {
+                return Err("Kelas sesi sosiometri tidak cocok.".to_string());
+            }
+
+            let mut entries: Vec<JsonValue> =
+                serde_json::from_str(&existing_json).unwrap_or_default();
+            entries.retain(|item| item.get("studentId").and_then(JsonValue::as_i64) != Some(sub.student_id));
+            entries.push(json!({
+                "studentId": sub.student_id,
+                "chosenIds": sub.chosen_ids,
+                "rejectedIds": if soc.negative_enabled { sub.rejected_ids } else { Vec::<i64>::new() },
+                "positiveReason": sub.positive_reason.trim(),
+                "negativeReason": if soc.negative_enabled { sub.negative_reason.trim() } else { "" },
+            }));
+            let updated_json =
+                serde_json::to_string(&entries).map_err(|_| "Gagal menyusun pilihan sosiometri.")?;
+            conn.execute(
+                "UPDATE sociometry_sessions SET choices_json = ?1 WHERE id = ?2;",
+                params![updated_json, soc.session_id],
+            )
+            .map_err(|_| "Gagal menyimpan pilihan sosiometri ke database.".to_string())?;
+        }
         "VAK" => {
             let mut scores: HashMap<&str, i64> =
                 HashMap::from([("Visual", 0), ("Auditori", 0), ("Kinestetik", 0)]);
+            let session_abc = session.scale_mode.eq_ignore_ascii_case("ABC");
             for q in &session.questions {
-                let val = sub.scale_answers.get(&q.id).copied().unwrap_or(0);
-                if !(0..=2).contains(&val) {
-                    return Err("Nilai skala VAK harus di antara 0 sampai 2.".to_string());
-                }
-                if let Some(slot) = scores.get_mut(q.category_tag.as_str()) {
-                    *slot += val;
+                let Some(val) = sub.scale_answers.get(&q.id) else {
+                    continue;
+                };
+                let is_abc = session_abc || q.category_tag.eq_ignore_ascii_case("ABC");
+                let (style_override, points) = parse_vak_choice_or_score(val, is_abc)?;
+                let target_style = if is_abc { style_override } else { q.category_tag.as_str() };
+                if let Some(slot) = scores.get_mut(target_style) {
+                    *slot += points;
                 }
             }
             let order = ["Visual", "Auditori", "Kinestetik"];
@@ -562,12 +789,19 @@ fn save_decrypted_submission(
         }
         "RIASEC" => {
             let codes = ["R", "I", "A", "S", "E", "C"];
+            let max_val = if session.scale_mode.eq_ignore_ascii_case("LIKERT_5") {
+                5
+            } else if session.scale_mode.eq_ignore_ascii_case("YN") {
+                1
+            } else {
+                2
+            };
             let mut scores: HashMap<&str, i64> = codes.iter().map(|&c| (c, 0)).collect();
             for q in &session.questions {
-                let val = sub.scale_answers.get(&q.id).copied().unwrap_or(0);
-                if !(0..=2).contains(&val) {
-                    return Err("Nilai skala RIASEC harus di antara 0 sampai 2.".to_string());
-                }
+                let Some(raw) = sub.scale_answers.get(&q.id) else {
+                    continue;
+                };
+                let val = parse_riasec_value(raw, max_val)?;
                 if let Some(slot) = scores.get_mut(q.category_tag.as_str()) {
                     *slot += val;
                 }
@@ -675,6 +909,87 @@ fn save_decrypted_submission(
                 params![sub.student_id, summary, detail_json],
             )
             .map_err(|_| "Gagal menyimpan hasil DCM ke database.".to_string())?;
+        }
+        "AUM_PTSDL" => {
+            let domain_meta = [
+                ("P", "Prasyarat Penguasaan Materi (P)"),
+                ("T", "Keterampilan Belajar (T)"),
+                ("S", "Sarana Belajar (S)"),
+                ("D", "Diri Pribadi (D)"),
+                ("L", "Lingkungan Belajar & Sosio-Emosional (L)"),
+            ];
+            let mut stats: HashMap<&str, (i64, i64, usize)> = domain_meta
+                .iter()
+                .map(|&(code, _)| (code, (0, 0, 0)))
+                .collect();
+
+            for q in &session.questions {
+                let Some(slot) = stats.get_mut(q.category_tag.as_str()) else {
+                    continue;
+                };
+                slot.2 += 1;
+                slot.1 += 4;
+                if let Some(raw_val) = sub.scale_answers.get(&q.id) {
+                    let mut val = parse_aum_scale_value(raw_val)?;
+                    if q.scoring_direction.eq_ignore_ascii_case("negatif") {
+                        val = 4 - val;
+                    }
+                    slot.0 += val;
+                }
+            }
+
+            let mut total_score = 0i64;
+            let mut max_total_score = 0i64;
+            let mut domain_rows: Vec<(&str, &str, i64, i64, usize, i64)> = Vec::new();
+            for &(code, label) in &domain_meta {
+                let (score, max_score, count) = stats[code];
+                total_score += score;
+                max_total_score += max_score;
+                let pct = if max_score > 0 {
+                    ((score as f64 / max_score as f64) * 100.0).round() as i64
+                } else {
+                    0
+                };
+                domain_rows.push((code, label, score, max_score, count, pct));
+            }
+            let overall_pct = if max_total_score > 0 {
+                ((total_score as f64 / max_total_score as f64) * 100.0).round() as i64
+            } else {
+                0
+            };
+            let priority = domain_rows
+                .iter()
+                .filter(|r| r.4 > 0)
+                .min_by_key(|r| r.5)
+                .map(|r| format!("{} ({}%)", r.0, r.5))
+                .unwrap_or_else(|| "-".to_string());
+            let summary = format!(
+                "Skor Mutu Belajar {overall_pct}% ({total_score}/{max_total_score}) — Prioritas Pembinaan: {priority}"
+            );
+            let clean_open: Vec<String> = sub.open_answers.into_iter().map(|s| s.trim().to_string()).collect();
+            let detail_json = serde_json::to_string(&json!({
+                "domains": domain_rows.iter().map(|(c, l, sc, mx, cnt, pct)| json!({
+                    "code": c,
+                    "label": l,
+                    "score": sc,
+                    "maxScore": mx,
+                    "itemCount": cnt,
+                    "percentage": pct,
+                })).collect::<Vec<_>>(),
+                "totalScore": total_score,
+                "maxTotalScore": max_total_score,
+                "overallPercentage": overall_pct,
+                "openAnswers": clean_open,
+                "summary": summary,
+            }))
+            .map_err(|_| "Gagal menyusun detail AUM PTSDL.")?;
+
+            conn.execute(
+                "INSERT INTO other_assessments (student_id, assessment_type, result_summary, detail_json)
+                 VALUES (?1, 'AUM_PTSDL', ?2, ?3);",
+                params![sub.student_id, summary, detail_json],
+            )
+            .map_err(|_| "Gagal menyimpan hasil AUM PTSDL ke database.".to_string())?;
         }
         _ => return Err("Jenis asesmen sesi tidak dikenali.".to_string()),
     }
@@ -800,6 +1115,10 @@ fn handle_request(
                 assessment_type: session.assessment_type.clone(),
                 title: session.title.clone(),
                 target_class: session.target_class.clone(),
+                instrument_mode: session.instrument_mode.clone(),
+                scale_mode: session.scale_mode.clone(),
+                open_questions: session.open_questions.clone(),
+                sociometry: session.sociometry.clone(),
                 questions: session
                     .questions
                     .iter()
@@ -808,6 +1127,10 @@ fn handle_request(
                         domain: q.domain.clone(),
                         number: q.number,
                         statement: q.statement.clone(),
+                        category_tag: q.category_tag.clone(),
+                        option_a: q.option_a.clone(),
+                        option_b: q.option_b.clone(),
+                        option_c: q.option_c.clone(),
                     })
                     .collect(),
                 classes,
@@ -887,14 +1210,18 @@ fn spawn_lan_server_inner(
     conn_arc: Arc<Mutex<Option<Connection>>>,
     on_submit: Option<SubmitCallback>,
 ) -> Result<RunningServer, String> {
-    if session.questions.is_empty() {
-        return Err("Daftar butir soal asesmen tidak boleh kosong.".to_string());
-    }
     if !matches!(
         session.assessment_type.as_str(),
-        "AKPD" | "VAK" | "RIASEC" | "DCM"
+        "AKPD" | "SOSIOMETRI" | "VAK" | "RIASEC" | "DCM" | "AUM_PTSDL"
     ) {
         return Err("Jenis instrumen tidak didukung untuk sesi QR.".to_string());
+    }
+    if session.assessment_type == "SOSIOMETRI" {
+        if session.sociometry.is_none() || session.target_class.trim().is_empty() {
+            return Err("Sesi Sosiometri mewajibkan kelas sasaran dan konfigurasi sesi.".to_string());
+        }
+    } else if session.questions.is_empty() {
+        return Err("Daftar butir soal atau konfigurasi LJD tidak boleh kosong.".to_string());
     }
     {
         let guard = conn_arc
@@ -1021,6 +1348,11 @@ mod tests {
             title: "AKPD Siswa".to_string(),
             target_class: "".to_string(),
             school_name: "SMA Negeri Uji".to_string(),
+            package_key: "SMA-X".to_string(),
+            instrument_mode: "FULL".to_string(),
+            scale_mode: String::new(),
+            open_questions: Vec::new(),
+            sociometry: None,
             questions: vec![
                 LanQuestion {
                     id: "AKPD-P01".to_string(),
@@ -1028,6 +1360,10 @@ mod tests {
                     number: 1,
                     statement: "Mudah cemas".to_string(),
                     category_tag: "Pribadi".to_string(),
+                    scoring_direction: "positif".to_string(),
+                    option_a: String::new(),
+                    option_b: String::new(),
+                    option_c: String::new(),
                 },
                 LanQuestion {
                     id: "AKPD-S01".to_string(),
@@ -1035,6 +1371,10 @@ mod tests {
                     number: 2,
                     statement: "Kesulitan komunikasi".to_string(),
                     category_tag: "Sosial".to_string(),
+                    scoring_direction: "positif".to_string(),
+                    option_a: String::new(),
+                    option_b: String::new(),
+                    option_c: String::new(),
                 },
             ],
             vak_recommendations: HashMap::new(),
@@ -1276,5 +1616,228 @@ mod tests {
         assert_eq!(running.submission_count.load(Ordering::SeqCst), 1);
 
         running.shutdown();
+    }
+
+    #[test]
+    fn sociometry_e2ee_validates_illegal_choices_and_persists_valid() {
+        let dir = TempDirGuard::new("soc_e2ee");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "246810".to_string()).unwrap();
+
+        let (s1, s2, s3, other_cls_id, soc_id): (i64, i64, i64, i64, i64) = {
+            let conn = slot.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO students (full_name, class_name, status) VALUES ('Adi', 'X-A', 'Aktif');",
+                [],
+            ).unwrap();
+            let s1 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO students (full_name, class_name, status) VALUES ('Budi', 'X-A', 'Aktif');",
+                [],
+            ).unwrap();
+            let s2 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO students (full_name, class_name, status) VALUES ('Cici', 'X-A', 'Aktif');",
+                [],
+            ).unwrap();
+            let s3 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO students (full_name, class_name, status) VALUES ('Deni', 'X-B', 'Aktif');",
+                [],
+            ).unwrap();
+            let other_cls_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO sociometry_sessions (academic_year, class_name, criteria_question, max_choices, negative_enabled, max_negative)
+                 VALUES ('2026/2027', 'X-A', 'Teman diskusi', 2, 1, 1);",
+                [],
+            ).unwrap();
+            let soc_id = conn.last_insert_rowid();
+            (s1, s2, s3, other_cls_id, soc_id)
+        };
+
+        let conn_arc = Arc::new(Mutex::new(slot));
+        let (server_sk, server_pk, _) = generate_ephemeral_keypair().unwrap();
+        let session = StartLanSessionInput {
+            assessment_type: "SOSIOMETRI".to_string(),
+            academic_year: "2026/2027".to_string(),
+            title: "Sosiometri X-A".to_string(),
+            target_class: "X-A".to_string(),
+            school_name: "SMA Uji".to_string(),
+            package_key: String::new(),
+            instrument_mode: "FULL".to_string(),
+            scale_mode: String::new(),
+            open_questions: Vec::new(),
+            sociometry: Some(SociometrySessionConfig {
+                session_id: soc_id,
+                criteria_question: "Teman diskusi".to_string(),
+                max_choices: 2,
+                negative_enabled: true,
+                negative_criteria: "Kurang cocok".to_string(),
+                max_negative: 1,
+            }),
+            questions: Vec::new(),
+            vak_recommendations: HashMap::new(),
+            riasec_career_map: HashMap::new(),
+        };
+
+        let send = |payload: JsonValue| {
+            let pkt = client_encrypt_for_test(&payload, &server_pk, [21u8; 32], [8u8; 12]);
+            let bytes = serde_json::to_vec(&json!({
+                "epk": pkt.epk,
+                "nonce": pkt.nonce,
+                "ciphertext": pkt.ciphertext,
+            })).unwrap();
+            process_encrypted_submission_bytes(&bytes, &server_sk, &server_pk, &session, &conn_arc)
+        };
+
+        // Tolak pilih diri sendiri
+        assert!(send(json!({
+            "studentId": s1, "assessmentType": "SOSIOMETRI", "chosenIds": [s1]
+        })).is_err());
+        // Tolak duplikat
+        assert!(send(json!({
+            "studentId": s1, "assessmentType": "SOSIOMETRI", "chosenIds": [s2, s2]
+        })).is_err());
+        // Tolak beda kelas
+        assert!(send(json!({
+            "studentId": s1, "assessmentType": "SOSIOMETRI", "chosenIds": [other_cls_id]
+        })).is_err());
+        // Tolak tumpang tindih positif & negatif
+        assert!(send(json!({
+            "studentId": s1, "assessmentType": "SOSIOMETRI", "chosenIds": [s2], "rejectedIds": [s2]
+        })).is_err());
+
+        // Paket valid tersimpan
+        assert!(send(json!({
+            "studentId": s1,
+            "assessmentType": "SOSIOMETRI",
+            "chosenIds": [s2],
+            "rejectedIds": [s3],
+            "positiveReason": "Kompak",
+            "negativeReason": "Pasif"
+        })).is_ok());
+
+        let guard = conn_arc.lock().unwrap();
+        let saved: String = guard
+            .as_ref()
+            .unwrap()
+            .query_row("SELECT choices_json FROM sociometry_sessions WHERE id = ?1;", [soc_id], |r| r.get(0))
+            .unwrap();
+        let parsed: Vec<JsonValue> = serde_json::from_str(&saved).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["studentId"], s1);
+        assert_eq!(parsed[0]["chosenIds"][0], s2);
+        assert_eq!(parsed[0]["rejectedIds"][0], s3);
+    }
+
+    #[test]
+    fn byoi_ljd_vak_and_aum_ptsdl_direction_scoring_e2ee() {
+        let dir = TempDirGuard::new("byoi_ljd");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "246810".to_string()).unwrap();
+
+        let student_id: i64 = {
+            let conn = slot.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO students (full_name, class_name, status) VALUES ('Rina Wati', 'XI-1', 'Aktif');",
+                [],
+            ).unwrap();
+            conn.last_insert_rowid()
+        };
+
+        let conn_arc = Arc::new(Mutex::new(slot));
+        let (server_sk, server_pk, _) = generate_ephemeral_keypair().unwrap();
+
+        // 1. VAK LJD Mode ABC
+        let vak_session = StartLanSessionInput {
+            assessment_type: "VAK".to_string(),
+            academic_year: "2026/2027".to_string(),
+            title: "VAK LJD".to_string(),
+            target_class: "XI-1".to_string(),
+            school_name: "SMA Uji".to_string(),
+            package_key: String::new(),
+            instrument_mode: "LJD".to_string(),
+            scale_mode: "ABC".to_string(),
+            open_questions: Vec::new(),
+            sociometry: None,
+            questions: vec![
+                LanQuestion {
+                    id: "V1".to_string(), domain: "VAK".to_string(), number: 1,
+                    statement: String::new(), category_tag: "ABC".to_string(),
+                    scoring_direction: "positif".to_string(),
+                    option_a: String::new(), option_b: String::new(), option_c: String::new(),
+                },
+                LanQuestion {
+                    id: "V2".to_string(), domain: "VAK".to_string(), number: 2,
+                    statement: String::new(), category_tag: "ABC".to_string(),
+                    scoring_direction: "positif".to_string(),
+                    option_a: String::new(), option_b: String::new(), option_c: String::new(),
+                },
+            ],
+            vak_recommendations: HashMap::new(),
+            riasec_career_map: HashMap::new(),
+        };
+        let pkt = client_encrypt_for_test(
+            &json!({ "studentId": student_id, "assessmentType": "VAK", "scaleAnswers": { "V1": "A", "V2": "A" } }),
+            &server_pk, [31u8; 32], [4u8; 12],
+        );
+        let bytes = serde_json::to_vec(&json!({ "epk": pkt.epk, "nonce": pkt.nonce, "ciphertext": pkt.ciphertext })).unwrap();
+        process_encrypted_submission_bytes(&bytes, &server_sk, &server_pk, &vak_session, &conn_arc).unwrap();
+
+        // 2. AUM PTSDL positif/negatif + openAnswers
+        let aum_session = StartLanSessionInput {
+            assessment_type: "AUM_PTSDL".to_string(),
+            academic_year: "2026/2027".to_string(),
+            title: "AUM PTSDL LJD".to_string(),
+            target_class: "XI-1".to_string(),
+            school_name: "SMA Uji".to_string(),
+            package_key: String::new(),
+            instrument_mode: "LJD".to_string(),
+            scale_mode: "AUM_5".to_string(),
+            open_questions: vec!["Kendala belajar".to_string()],
+            sociometry: None,
+            questions: vec![
+                LanQuestion {
+                    id: "A1".to_string(), domain: "P".to_string(), number: 1,
+                    statement: String::new(), category_tag: "P".to_string(),
+                    scoring_direction: "positif".to_string(),
+                    option_a: String::new(), option_b: String::new(), option_c: String::new(),
+                },
+                LanQuestion {
+                    id: "A2".to_string(), domain: "T".to_string(), number: 2,
+                    statement: String::new(), category_tag: "T".to_string(),
+                    scoring_direction: "negatif".to_string(),
+                    option_a: String::new(), option_b: String::new(), option_c: String::new(),
+                },
+            ],
+            vak_recommendations: HashMap::new(),
+            riasec_career_map: HashMap::new(),
+        };
+        // A1 positif SL=4, A2 negatif J=0 -> reversed to 4 => total 8/8 = 100%
+        let pkt_aum = client_encrypt_for_test(
+            &json!({
+                "studentId": student_id,
+                "assessmentType": "AUM_PTSDL",
+                "scaleAnswers": { "A1": "SL", "A2": "J" },
+                "openAnswers": ["Sulit fokus sore hari"]
+            }),
+            &server_pk, [32u8; 32], [5u8; 12],
+        );
+        let bytes_aum = serde_json::to_vec(&json!({ "epk": pkt_aum.epk, "nonce": pkt_aum.nonce, "ciphertext": pkt_aum.ciphertext })).unwrap();
+        process_encrypted_submission_bytes(&bytes_aum, &server_sk, &server_pk, &aum_session, &conn_arc).unwrap();
+
+        let guard = conn_arc.lock().unwrap();
+        let aum_summary: String = guard
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT result_summary FROM other_assessments WHERE student_id = ?1 AND assessment_type = 'AUM_PTSDL';",
+                [student_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(aum_summary.contains("100% (8/8)"));
     }
 }

@@ -7,6 +7,7 @@ import type { AkpdQuestionRow, Student } from '../types/models';
 export function AkpdKioskView({
   schoolName,
   academicYear,
+  packageLabel,
   pinHash,
   students,
   questions,
@@ -15,6 +16,7 @@ export function AkpdKioskView({
 }: {
   schoolName: string;
   academicYear: string;
+  packageLabel?: string;
   pinHash: string;
   students: Student[];
   questions: AkpdQuestionRow[];
@@ -94,9 +96,11 @@ export function AkpdKioskView({
             <Monitor className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-base font-bold">Mode Kios Pengisian AKPD — {schoolName}</h1>
+            <h1 className="text-base font-bold">
+              Mode Kios Pengisian AKPD — {schoolName}
+            </h1>
             <p className="text-xs text-teal-100">
-              Tahun Ajaran {academicYear} • Jawaban dijamin rahasia sesuai Kode Etik BK
+              {packageLabel ? `${packageLabel} • ` : ''}Tahun Ajaran {academicYear} • Jawaban dijamin rahasia sesuai Kode Etik BK
             </p>
           </div>
         </div>

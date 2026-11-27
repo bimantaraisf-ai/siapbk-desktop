@@ -23,6 +23,8 @@ const ALL_TABLES = [
   'akpd_responses',
   'sociometry_sessions',
   'other_assessments',
+  'custom_instruments',
+  'custom_instrument_items',
   'rpl_documents',
   'counseling_records',
   'student_inbox',
@@ -177,10 +179,22 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
     };
   }
   if (table === 'students') return { created_at: ts, ...row };
-  if (table === 'akpd_responses') return { submitted_at: ts, ...row };
-  if (table === 'sociometry_sessions' || table === 'rpl_documents' || table === 'student_inbox') {
+  if (table === 'akpd_responses') return { submitted_at: ts, package_key: '', ...row };
+  if (table === 'akpd_questions') return { package_key: '', grade_level: '', ...row };
+  if (table === 'sociometry_sessions') {
+    return {
+      created_at: ts,
+      weighting_mode: 'equal',
+      negative_enabled: 0,
+      negative_criteria: '',
+      max_negative: 1,
+      ...row,
+    };
+  }
+  if (table === 'rpl_documents' || table === 'student_inbox') {
     return { created_at: ts, ...row };
   }
+  if (table === 'custom_instruments') return { updated_at: ts, open_questions_json: '[]', ...row };
   if (table === 'other_assessments') return { taken_at: ts, ...row };
   return row;
 }
@@ -198,7 +212,18 @@ function parseInsertStatement(q: string) {
 
   const valsOpenIdx = colsParen.endIdx + 1 + valsKwMatch[0].length - 1;
   const valsParen = extractBalancedParens(q, valsOpenIdx);
-  const tail = q.slice(valsParen.endIdx + 1).trim();
+  const valTuples: string[][] = [splitTopLevelCsv(valsParen.inner)];
+  let cursor = valsParen.endIdx + 1;
+  while (cursor < q.length) {
+    const rest = q.slice(cursor);
+    const commaMatch = rest.match(/^\s*,\s*\(/);
+    if (!commaMatch) break;
+    const nextOpenIdx = cursor + commaMatch[0].length - 1;
+    const nextParen = extractBalancedParens(q, nextOpenIdx);
+    valTuples.push(splitTopLevelCsv(nextParen.inner));
+    cursor = nextParen.endIdx + 1;
+  }
+  const tail = q.slice(cursor).trim();
 
   let conflictColsRaw: string | undefined;
   let doUpdateRaw: string | undefined;
@@ -213,7 +238,7 @@ function parseInsertStatement(q: string) {
     orIgnore,
     table,
     cols: splitTopLevelCsv(colsParen.inner),
-    valTokens: splitTopLevelCsv(valsParen.inner),
+    valTuples,
     conflictColsRaw,
     doUpdateRaw,
   };
@@ -261,60 +286,69 @@ export function createBrowserLocalDb(storageKey = STORAGE_KEY): SqlExecutor {
       const state = loadState();
       const parsedInsert = parseInsertStatement(q);
       if (parsedInsert) {
-        const { orIgnore, table, cols, valTokens, conflictColsRaw, doUpdateRaw } = parsedInsert;
+        const { orIgnore, table, cols, valTuples, conflictColsRaw, doUpdateRaw } = parsedInsert;
         const rows = state.tables[table] ?? [];
-        const newRow: RowRecord = {};
-        cols.forEach((col, i) => {
-          newRow[col] = resolveExpr(valTokens[i] ?? 'NULL', bindValues);
-        });
+        const stringIdTables = new Set(['akpd_questions', 'custom_instruments', 'custom_instrument_items']);
+        let rowsAffected = 0;
+        let lastInsertId = 0;
 
-        if (orIgnore && newRow.id !== undefined && rows.some((r) => r.id === newRow.id)) {
-          return { rowsAffected: 0, lastInsertId: 0 };
-        }
+        for (const valTokens of valTuples) {
+          const newRow: RowRecord = {};
+          cols.forEach((col, i) => {
+            newRow[col] = resolveExpr(valTokens[i] ?? 'NULL', bindValues);
+          });
 
-        if (conflictColsRaw && doUpdateRaw) {
-          const conflictCols = splitTopLevelCsv(conflictColsRaw);
-          const existingIdx = rows.findIndex((r) => conflictCols.every((c) => r[c] === newRow[c]));
-          if (existingIdx >= 0) {
-            const target = { ...rows[existingIdx] };
-            for (const assign of splitTopLevelCsv(doUpdateRaw)) {
-              const eqIdx = assign.indexOf('=');
-              if (eqIdx < 0) continue;
-              const k = assign.slice(0, eqIdx).trim();
-              const rhs = assign.slice(eqIdx + 1).trim();
-              if (/^excluded\.(\w+)$/i.test(rhs)) {
-                target[k] = newRow[rhs.replace(/^excluded\./i, '')];
-              } else {
-                target[k] = resolveExpr(rhs, bindValues);
+          if (orIgnore && newRow.id !== undefined && rows.some((r) => r.id === newRow.id)) {
+            continue;
+          }
+
+          if (conflictColsRaw && doUpdateRaw) {
+            const conflictCols = splitTopLevelCsv(conflictColsRaw);
+            const existingIdx = rows.findIndex((r) => conflictCols.every((c) => r[c] === newRow[c]));
+            if (existingIdx >= 0) {
+              const target = { ...rows[existingIdx] };
+              for (const assign of splitTopLevelCsv(doUpdateRaw)) {
+                const eqIdx = assign.indexOf('=');
+                if (eqIdx < 0) continue;
+                const k = assign.slice(0, eqIdx).trim();
+                const rhs = assign.slice(eqIdx + 1).trim();
+                if (/^excluded\.(\w+)$/i.test(rhs)) {
+                  target[k] = newRow[rhs.replace(/^excluded\./i, '')];
+                } else {
+                  target[k] = resolveExpr(rhs, bindValues);
+                }
               }
+              rows[existingIdx] = target;
+              rowsAffected += 1;
+              lastInsertId = Number(target.id ?? 0);
+              continue;
             }
-            rows[existingIdx] = target;
-            state.tables[table] = rows;
-            saveState(state);
-            return { rowsAffected: 1, lastInsertId: Number(target.id ?? 0) };
           }
-        }
 
-        if (table === 'students') {
-          const nisn = String(newRow.nisn ?? '').trim();
-          if (nisn && rows.some((r) => String(r.nisn ?? '').trim() === nisn)) {
-            throw new Error(`UNIQUE constraint failed: students.nisn (${nisn})`);
+          if (table === 'students') {
+            const nisn = String(newRow.nisn ?? '').trim();
+            if (nisn && rows.some((r) => String(r.nisn ?? '').trim() === nisn)) {
+              throw new Error(`UNIQUE constraint failed: students.nisn (${nisn})`);
+            }
           }
+
+          let assignedId = Number(newRow.id ?? 0);
+          if (newRow.id === undefined && !stringIdTables.has(table)) {
+            assignedId = (state.seq[table] ?? 0) + 1;
+            state.seq[table] = assignedId;
+            newRow.id = assignedId;
+          } else if (typeof newRow.id === 'number') {
+            state.seq[table] = Math.max(state.seq[table] ?? 0, newRow.id);
+          }
+
+          rows.push(applyRowDefaults(table, newRow));
+          rowsAffected += 1;
+          lastInsertId = assignedId;
         }
 
-        let assignedId = Number(newRow.id ?? 0);
-        if (newRow.id === undefined && table !== 'akpd_questions') {
-          assignedId = (state.seq[table] ?? 0) + 1;
-          state.seq[table] = assignedId;
-          newRow.id = assignedId;
-        } else if (typeof newRow.id === 'number') {
-          state.seq[table] = Math.max(state.seq[table] ?? 0, newRow.id);
-        }
-
-        rows.push(applyRowDefaults(table, newRow));
         state.tables[table] = rows;
         saveState(state);
-        return { rowsAffected: 1, lastInsertId: assignedId };
+        return { rowsAffected, lastInsertId };
       }
 
       const updateMatch = q.match(/^UPDATE\s+(\w+)\s+SET\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+))?$/i);
