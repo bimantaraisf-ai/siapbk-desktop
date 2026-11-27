@@ -75,6 +75,10 @@ import {
   hashPin,
   verifyPin,
 } from '../src/lib/security.ts';
+import {
+  encryptAssessmentSubmission,
+  extractPublicKeyFromHash,
+} from '../src/mobile/portalCrypto.ts';
 
 const TINY_PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
@@ -517,4 +521,36 @@ test('Sosiometri mendeteksi Star, Isolated, dan Neglected dengan tepat', () => {
   assert.equal(byId.get(3), 'Isolated');
   assert.equal(byId.get(4), 'Isolated');
   assert.equal(byId.get(5), 'Isolated');
+});
+
+test('portalCrypto berjalan tanpa crypto.subtle dan cocok dengan vektor lintas-bahasa Rust', () => {
+  const hash = '#pk=E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20';
+  const serverPk = extractPublicKeyFromHash(hash);
+  assert.equal(serverPk, 'E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20');
+  assert.throws(() => extractPublicKeyFromHash('#pk=pendek'));
+
+  const prevCrypto = globalThis.crypto;
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: {
+      getRandomValues: (arr: Uint8Array) => {
+        arr.fill(arr.length === 32 ? 11 : 22);
+        return arr;
+      },
+    },
+  });
+  try {
+    const packet = encryptAssessmentSubmission(
+      { studentId: 42, assessmentType: 'AKPD', checkedIds: ['AKPD-P01', 'AKPD-B02'] },
+      serverPk,
+    );
+    assert.equal(packet.epk, 'c7LYt2qptTZgAyvI9di-46OuTjs6f9Sa3oH3NHo0qmg');
+    assert.equal(packet.nonce, 'FhYWFhYWFhYWFhYW');
+    assert.equal(
+      packet.ciphertext,
+      '42tZEL-PrVBi8WqGyOh27x8ei6l2eecKCrB8OyHJRZFFsDN5OTzO-xv__dWY6cupUbybtafxEcAqssnC-zEY-fIBwXKlP89z9LzBwB4YktdWCHrBdf4Qvk3CxZkn',
+    );
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: prevCrypto });
+  }
 });

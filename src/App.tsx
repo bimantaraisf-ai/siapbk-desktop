@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import {
   BarChart3,
   BookOpenCheck,
@@ -11,6 +12,12 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react';
+import {
+  EMPTY_LAN_STATUS,
+  getLanServerStatus,
+  stopLanServer,
+  type LanSessionStatus,
+} from './components/LanQrModal';
 import { PinLockScreen, type PinScreenMode } from './components/PinLockScreen';
 import {
   Card,
@@ -88,6 +95,7 @@ const SIDEBAR_ITEMS: Array<{
 export function App() {
   const [db, setDb] = useState<SqlExecutor | null>(null);
   const [dbStatus, setDbStatus] = useState<DbStatus | null>(null);
+  const [lanStatus, setLanStatus] = useState<LanSessionStatus>(EMPTY_LAN_STATUS);
   const [bootError, setBootError] = useState('');
   const [loading, setLoading] = useState(true);
 
@@ -174,6 +182,9 @@ export function App() {
     await seedDatabase(executor);
     const cfg = await loadAllData(executor);
     setDb(executor);
+    if (isTauriRuntime()) {
+      setLanStatus(await getLanServerStatus().catch(() => EMPTY_LAN_STATUS));
+    }
     return cfg;
   }, [loadAllData]);
 
@@ -181,11 +192,31 @@ export function App() {
     setLocked(true);
     setSensitiveUnlocked(false);
     if (isTauriRuntime()) {
+      await stopLanServer().catch(() => {});
+      setLanStatus(EMPTY_LAN_STATUS);
       await lockDb().catch(() => {});
       const status = await getDbStatus().catch(() => null);
       if (status) setDbStatus(status);
     }
   }, []);
+
+  useEffect(() => {
+    if (!db || !isTauriRuntime()) return;
+    let active = true;
+    const unlistenPromise = listen<{ submissionCount?: number }>('lan-assessment-submitted', (event) => {
+      if (!active) return;
+      const nextCount = event.payload?.submissionCount;
+      setLanStatus((prev) => ({
+        ...prev,
+        submissionCount: typeof nextCount === 'number' ? nextCount : prev.submissionCount + 1,
+      }));
+      void loadAllData(db);
+    });
+    return () => {
+      active = false;
+      void unlistenPromise.then((fn) => fn());
+    };
+  }, [db, loadAllData]);
 
   useEffect(() => {
     let active = true;
@@ -232,7 +263,8 @@ export function App() {
     window.addEventListener('keydown', handleKey);
 
     let idleHandle: number | null = null;
-    const minutes = settings?.auto_lock_minutes ?? 5;
+    // Jeda idle auto-lock saat sesi QR kelas aktif agar pengumpulan jawaban siswa tidak terputus.
+    const minutes = lanStatus.running ? 0 : (settings?.auto_lock_minutes ?? 5);
     const resetIdle = () => {
       if (idleHandle) window.clearTimeout(idleHandle);
       if (minutes > 0) {
@@ -256,7 +288,7 @@ export function App() {
       window.removeEventListener('keydown', resetIdle);
       if (idleHandle) window.clearTimeout(idleHandle);
     };
-  }, [settings?.pin_hash, settings?.auto_lock_minutes, locked, lockApp]);
+  }, [settings?.pin_hash, settings?.auto_lock_minutes, locked, lockApp, lanStatus.running]);
 
   const warnings = useMemo(
     () =>
@@ -488,6 +520,8 @@ export function App() {
               otherAssessments={otherAssessments}
               academicYear={academicYear}
               onChangeAcademicYear={setAcademicYear}
+              lanStatus={lanStatus}
+              onLanStatusChange={setLanStatus}
               onReload={reloadAll}
               onCreateRplFromTopic={(topicRank, cls) => {
                 setPrefillRpl({

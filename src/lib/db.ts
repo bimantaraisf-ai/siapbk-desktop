@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 
 export interface SqlExecutor {
   execute(query: string, bindValues?: unknown[]): Promise<{ rowsAffected: number; lastInsertId?: number }>;
@@ -41,7 +41,11 @@ interface BrowserStoreState {
 let dbPromise: Promise<SqlExecutor> | null = null;
 
 export function isTauriRuntime(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  return (
+    isTauri() ||
+    (typeof window !== 'undefined' &&
+      Boolean((window as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__?.invoke))
+  );
 }
 
 function nowSqlite(): string {

@@ -18,6 +18,7 @@ import {
   Monitor,
   Network,
   Plus,
+  QrCode,
   Save,
   Trash2,
   Upload,
@@ -27,6 +28,7 @@ import {
   VAK_QUESTIONS,
 } from '../data/bkInstruments';
 import { AkpdKioskView } from '../components/AkpdKioskView';
+import { LanQrModal, type LanSessionStatus } from '../components/LanQrModal';
 import { SociogramGraph } from '../components/SociogramGraph';
 import {
   Card,
@@ -80,6 +82,8 @@ export function AssessmentsPage({
   otherAssessments,
   academicYear,
   onChangeAcademicYear,
+  lanStatus,
+  onLanStatusChange,
   onReload,
   onCreateRplFromTopic,
   notify,
@@ -93,12 +97,15 @@ export function AssessmentsPage({
   otherAssessments: OtherAssessment[];
   academicYear: string;
   onChangeAcademicYear: (year: string) => void;
+  lanStatus: LanSessionStatus;
+  onLanStatusChange: (next: LanSessionStatus) => void;
   onReload: () => Promise<void>;
   onCreateRplFromTopic: (topic: AkpdTopicRank, targetClass: string) => void;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [tab, setTab] = useState<AssessmentTab>('akpd');
   const [kioskMode, setKioskMode] = useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
 
   // AKPD filters & manual entry
   const [akpdLevelFilter, setAkpdLevelFilter] = useState<'AUTO' | 'ALL'>('AUTO');
@@ -352,9 +359,21 @@ export function AssessmentsPage({
     <div className="space-y-5">
       <SectionHeader
         title="Pusat Asesmen & Diagnostik Non-Tes"
-        subtitle="Modul 3 — AKPD (Manual, Impor Excel, Mode Kios), Sosiometri & Sosiogram, VAK, RIASEC, dan DCM."
+        subtitle="Modul 3 — AKPD (Manual, Impor Excel, Mode Kios, QR Wi-Fi Terenkripsi), Sosiometri & Sosiogram, VAK, RIASEC, dan DCM."
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setQrModalOpen(true)}
+              className={lanStatus.running ? btnPrimary : btnSecondary}
+            >
+              <QrCode className="h-4 w-4" aria-hidden="true" />
+              <span>
+                {lanStatus.running
+                  ? `QR Wi-Fi Aktif (${lanStatus.submissionCount} masuk)`
+                  : 'Bagikan QR Wi-Fi (E2E)'}
+              </span>
+            </button>
             <label htmlFor="assess-year" className="text-xs font-semibold text-[#475569]">
               Tahun Ajaran:
             </label>
@@ -370,6 +389,19 @@ export function AssessmentsPage({
             </select>
           </div>
         }
+      />
+
+      <LanQrModal
+        open={qrModalOpen}
+        onClose={() => setQrModalOpen(false)}
+        defaultInstrument={tab === 'vak_riasec' ? 'VAK' : tab === 'dcm' ? 'DCM' : 'AKPD'}
+        schoolName={settings.school_name}
+        academicYear={academicYear}
+        classes={classes}
+        akpdQuestions={visibleQuestions}
+        status={lanStatus}
+        onStatusChange={onLanStatusChange}
+        notify={notify}
       />
 
       {/* Tab Navigasi Instrumen */}

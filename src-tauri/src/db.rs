@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use rightkit_db::rusqlite::types::{Value as SqlValue, ValueRef};
@@ -10,7 +10,6 @@ use rightkit_db::rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{Map, Number, Value as JsonValue};
 use sha2::{Digest as _, Sha256};
-use tauri::{AppHandle, Manager, State};
 use zeroize::{Zeroize as _, Zeroizing};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -35,12 +34,22 @@ impl DbPaths {
 
 #[derive(Default)]
 pub struct DbState {
-    conn: Mutex<Option<Connection>>,
+    conn: Arc<Mutex<Option<Connection>>>,
 }
 
 impl DbState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn shared_conn(&self) -> Arc<Mutex<Option<Connection>>> {
+        Arc::clone(&self.conn)
+    }
+
+    pub fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Option<Connection>>, String> {
+        self.conn
+            .lock()
+            .map_err(|_| "Kunci internal database sedang tidak tersedia.".to_string())
     }
 }
 
@@ -67,26 +76,6 @@ struct LegacyInspection {
     has_pin: bool,
     pin_hash: Zeroizing<String>,
     school_name: String,
-}
-
-pub fn resolve_db_paths(app: &AppHandle) -> Result<DbPaths, String> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Direktori data aplikasi tidak tersedia.".to_string())?;
-
-    let primary_db = data_dir.join("siapbk.db");
-    if !primary_db.exists()
-        && let Ok(cfg_dir) = app.path().app_config_dir()
-        && cfg_dir != data_dir
-        && cfg_dir.join("siapbk.db").exists()
-    {
-        return Ok(DbPaths::from_dir(&cfg_dir));
-    }
-
-    fs::create_dir_all(&data_dir)
-        .map_err(|_| "Gagal menyiapkan direktori database lokal.".to_string())?;
-    Ok(DbPaths::from_dir(&data_dir))
 }
 
 fn temp_sibling(base: &Path, suffix: &str) -> PathBuf {
@@ -728,93 +717,6 @@ pub fn execute_on_conn(
         rows_affected,
         last_insert_id,
     })
-}
-
-fn lock_state<'a>(state: &'a State<'_, DbState>) -> Result<std::sync::MutexGuard<'a, Option<Connection>>, String> {
-    state
-        .conn
-        .lock()
-        .map_err(|_| "Kunci internal database sedang tidak tersedia.".to_string())
-}
-
-#[tauri::command]
-pub fn db_status(app: AppHandle, state: State<'_, DbState>) -> Result<DbStatusResponse, String> {
-    let paths = resolve_db_paths(&app)?;
-    let guard = lock_state(&state)?;
-    inspect_status_with_paths(guard.is_some(), &paths)
-}
-
-#[tauri::command]
-pub fn db_setup_pin(
-    app: AppHandle,
-    state: State<'_, DbState>,
-    pin: String,
-) -> Result<(), String> {
-    let paths = resolve_db_paths(&app)?;
-    let mut guard = lock_state(&state)?;
-    setup_pin_with_paths(&mut guard, &paths, pin)
-}
-
-#[tauri::command]
-pub fn db_unlock(app: AppHandle, state: State<'_, DbState>, pin: String) -> Result<(), String> {
-    let paths = resolve_db_paths(&app)?;
-    let mut guard = lock_state(&state)?;
-    unlock_with_paths(&mut guard, &paths, pin)
-}
-
-#[tauri::command]
-pub fn db_lock(state: State<'_, DbState>) -> Result<(), String> {
-    let mut guard = lock_state(&state)?;
-    lock_slot(&mut guard);
-    Ok(())
-}
-
-#[tauri::command]
-pub fn db_verify_pin(app: AppHandle, state: State<'_, DbState>, pin: String) -> Result<bool, String> {
-    let paths = resolve_db_paths(&app)?;
-    let guard = lock_state(&state)?;
-    if guard.is_none() {
-        return Ok(false);
-    }
-    verify_pin_with_paths(&paths, pin)
-}
-
-#[tauri::command]
-pub fn db_change_pin(
-    app: AppHandle,
-    state: State<'_, DbState>,
-    current_pin: String,
-    new_pin: String,
-) -> Result<(), String> {
-    let paths = resolve_db_paths(&app)?;
-    let mut guard = lock_state(&state)?;
-    change_pin_with_paths(&mut guard, &paths, current_pin, new_pin)
-}
-
-#[tauri::command]
-pub fn db_select(
-    state: State<'_, DbState>,
-    query: String,
-    bind_values: Option<Vec<JsonValue>>,
-) -> Result<Vec<Map<String, JsonValue>>, String> {
-    let guard = lock_state(&state)?;
-    let conn = guard
-        .as_ref()
-        .ok_or_else(|| "Database masih terkunci. Masukkan PIN untuk mengakses data.".to_string())?;
-    select_on_conn(conn, &query, bind_values.unwrap_or_default())
-}
-
-#[tauri::command]
-pub fn db_execute(
-    state: State<'_, DbState>,
-    query: String,
-    bind_values: Option<Vec<JsonValue>>,
-) -> Result<ExecuteResult, String> {
-    let guard = lock_state(&state)?;
-    let conn = guard
-        .as_ref()
-        .ok_or_else(|| "Database masih terkunci. Masukkan PIN untuk menyimpan perubahan.".to_string())?;
-    execute_on_conn(conn, &query, bind_values.unwrap_or_default())
 }
 
 #[cfg(test)]
