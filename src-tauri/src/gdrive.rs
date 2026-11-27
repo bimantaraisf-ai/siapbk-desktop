@@ -203,15 +203,45 @@ fn is_valid_client_id(val: &str) -> bool {
     !trimmed.is_empty() && trimmed != PLACEHOLDER_CLIENT_ID
 }
 
-pub fn read_google_oauth_config(app_dir: &Path) -> Option<GoogleOAuthConfig> {
-    let mut client_id = std::env::var("GOOGLE_CLIENT_ID")
-        .ok()
-        .filter(|v| is_valid_client_id(v));
-    let mut client_secret = std::env::var("GOOGLE_CLIENT_SECRET")
-        .ok()
+fn resolve_google_oauth_config_with(
+    env_id: Option<String>,
+    env_secret: Option<String>,
+    dotenv_candidates: &[PathBuf],
+    embedded_id: Option<&str>,
+    embedded_secret: Option<&str>,
+) -> Option<GoogleOAuthConfig> {
+    let mut client_id = env_id.filter(|v| is_valid_client_id(v));
+    let mut client_secret = env_secret
         .filter(|v| !v.trim().is_empty())
         .map(Zeroizing::new);
 
+    for path in dotenv_candidates {
+        if client_id.is_some() && client_secret.is_some() {
+            break;
+        }
+        load_env_pairs_from_file(path, &mut client_id, &mut client_secret);
+    }
+
+    let valid_embedded_id = embedded_id.map(str::trim).filter(|v| is_valid_client_id(v));
+    let id_from_runtime = client_id.is_some();
+    if client_id.is_none() {
+        client_id = valid_embedded_id.map(str::to_string);
+    }
+    // Jangan pasang client_secret tertanam jika client_id berasal dari override runtime yang berbeda.
+    if client_secret.is_none()
+        && let Some(sec) = embedded_secret.map(str::trim).filter(|v| !v.is_empty())
+        && (!id_from_runtime || client_id.as_deref().map(str::trim) == valid_embedded_id)
+    {
+        client_secret = Some(Zeroizing::new(sec.to_string()));
+    }
+
+    client_id.map(|id| GoogleOAuthConfig {
+        client_id: id.trim().to_string(),
+        client_secret,
+    })
+}
+
+pub fn read_google_oauth_config(app_dir: &Path) -> Option<GoogleOAuthConfig> {
     let mut candidates = vec![app_dir.join(".env")];
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
@@ -225,17 +255,13 @@ pub fn read_google_oauth_config(app_dir: &Path) -> Option<GoogleOAuthConfig> {
         }
     }
 
-    for path in candidates {
-        if client_id.is_some() && client_secret.is_some() {
-            break;
-        }
-        load_env_pairs_from_file(&path, &mut client_id, &mut client_secret);
-    }
-
-    client_id.map(|id| GoogleOAuthConfig {
-        client_id: id.trim().to_string(),
-        client_secret,
-    })
+    resolve_google_oauth_config_with(
+        std::env::var("GOOGLE_CLIENT_ID").ok(),
+        std::env::var("GOOGLE_CLIENT_SECRET").ok(),
+        &candidates,
+        option_env!("GOOGLE_CLIENT_ID"),
+        option_env!("GOOGLE_CLIENT_SECRET"),
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -1323,5 +1349,74 @@ mod tests {
         assert!(!protected.windows(b"demo-refresh".len()).any(|w| w == b"demo-refresh"));
         let restored = unprotect_bytes(&protected).unwrap();
         assert_eq!(restored.as_slice(), secret);
+    }
+
+    #[test]
+    fn oauth_config_priority_env_then_dotenv_then_embedded_fallback() {
+        let dir = TempDirGuard::in_dir(&std::env::temp_dir(), "oauth_prio").unwrap();
+        let dotenv_path = dir.0.join(".env");
+        fs::write(
+            &dotenv_path,
+            "# file env\nGOOGLE_CLIENT_ID='file-id.apps.googleusercontent.com'\nGOOGLE_CLIENT_SECRET=\"file-sec\"\n",
+        )
+        .unwrap();
+
+        // (a) std::env::var mengalahkan .env runtime dan embedded
+        let from_env = resolve_google_oauth_config_with(
+            Some("env-id.apps.googleusercontent.com".into()),
+            Some("env-sec".into()),
+            std::slice::from_ref(&dotenv_path),
+            Some("emb-id.apps.googleusercontent.com"),
+            Some("emb-sec"),
+        )
+        .unwrap();
+        assert_eq!(from_env.client_id, "env-id.apps.googleusercontent.com");
+        assert_eq!(
+            from_env.client_secret.as_deref().map(String::as_str),
+            Some("env-sec")
+        );
+
+        // (b) file .env runtime mengalahkan embedded (placeholder di env diabaikan)
+        let from_file = resolve_google_oauth_config_with(
+            Some(PLACEHOLDER_CLIENT_ID.into()),
+            None,
+            std::slice::from_ref(&dotenv_path),
+            Some("emb-id.apps.googleusercontent.com"),
+            Some("emb-sec"),
+        )
+        .unwrap();
+        assert_eq!(from_file.client_id, "file-id.apps.googleusercontent.com");
+        assert_eq!(
+            from_file.client_secret.as_deref().map(String::as_str),
+            Some("file-sec")
+        );
+
+        // (c) fallback embedded saat env dan .env runtime tidak ada
+        let missing_path = dir.0.join("missing.env");
+        let from_embedded = resolve_google_oauth_config_with(
+            None,
+            None,
+            &[missing_path],
+            Some("emb-id.apps.googleusercontent.com"),
+            Some("emb-sec"),
+        )
+        .unwrap();
+        assert_eq!(from_embedded.client_id, "emb-id.apps.googleusercontent.com");
+        assert_eq!(
+            from_embedded.client_secret.as_deref().map(String::as_str),
+            Some("emb-sec")
+        );
+
+        // Placeholder di embedded juga tetap ditolak
+        assert!(
+            resolve_google_oauth_config_with(
+                None,
+                None,
+                &[],
+                Some(PLACEHOLDER_CLIENT_ID),
+                Some("emb-sec"),
+            )
+            .is_none()
+        );
     }
 }
