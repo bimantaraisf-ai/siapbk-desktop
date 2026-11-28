@@ -58,6 +58,10 @@ import {
 import {
   analyzeAkpdClass,
   analyzeSociometry,
+  buildDuplicateNameClassSet,
+  formatStudentOptionLabel,
+  normalizeClassToken,
+  normalizeStudentNameToken,
   validateSociometryChoice,
   type AkpdTopicRank,
 } from '../lib/bkLogic';
@@ -138,8 +142,17 @@ export function AssessmentsPage({
   const [editingChoices, setEditingChoices] = useState<
     Record<number, { chosen: number[]; rejected: number[]; positiveReason?: string; negativeReason?: string }>
   >({});
+  const [akpdImportNotice, setAkpdImportNotice] = useState<{
+    matchedCount: number;
+    ambiguousNames: string[];
+    duplicateNameClassNames: string[];
+  } | null>(null);
 
   const activeStudents = useMemo(() => students.filter((s) => s.status === 'Aktif'), [students]);
+  const duplicateNameClassSet = useMemo(
+    () => buildDuplicateNameClassSet(activeStudents),
+    [activeStudents],
+  );
   const classes = useMemo(
     () => Array.from(new Set(activeStudents.map((s) => s.class_name))).sort((a, b) => a.localeCompare(b)),
     [activeStudents],
@@ -289,9 +302,20 @@ export function AssessmentsPage({
         extensions: ['xlsx', 'xls', 'csv'],
       });
       if (!picked) return;
-      const { matched, unmatchedNames, warning } = parseAkpdSpreadsheet(picked.data, activeStudents, visibleQuestions);
+      const {
+        matched,
+        unmatchedNames,
+        ambiguousNames,
+        duplicateNameClassNames,
+        warning,
+      } = parseAkpdSpreadsheet(picked.data, activeStudents, visibleQuestions);
       if (matched.length === 0) {
-        notify('error', 'Tidak ada baris siswa yang cocok dengan data siswa di database.');
+        notify(
+          'error',
+          ambiguousNames.length > 0
+            ? `Semua baris ambigu atau tidak cocok (${ambiguousNames.length} baris memiliki nama+kelas kembar tanpa NISN/NIS).`
+            : 'Tidak ada baris siswa yang cocok dengan data siswa tersimpan.',
+        );
         return;
       }
       if (warning) {
@@ -308,12 +332,27 @@ export function AssessmentsPage({
         });
       }
       await onReload();
-      notify(
-        'success',
-        `Impor AKPD (${activePackageKey}) selesai: ${matched.length} siswa tersimpan${
-          unmatchedNames.length ? `, ${unmatchedNames.length} baris tidak cocok nama/NISN` : ''
-        }.`,
-      );
+      if (ambiguousNames.length > 0 || duplicateNameClassNames.length > 0) {
+        setAkpdImportNotice({
+          matchedCount: matched.length,
+          ambiguousNames,
+          duplicateNameClassNames,
+        });
+        notify(
+          'info',
+          `Impor AKPD (${activePackageKey}) selesai: ${matched.length} siswa tersimpan${
+            ambiguousNames.length ? `, ${ambiguousNames.length} baris ambigu dilewati` : ''
+          }. Periksa peringatan identitas siswa.`,
+        );
+      } else {
+        setAkpdImportNotice(null);
+        notify(
+          'success',
+          `Impor AKPD (${activePackageKey}) selesai: ${matched.length} siswa tersimpan${
+            unmatchedNames.length ? `, ${unmatchedNames.length} baris tidak cocok nama/NISN` : ''
+          }.`,
+        );
+      }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal mengimpor file AKPD.');
     }
@@ -474,7 +513,7 @@ export function AssessmentsPage({
     <div className="space-y-5">
       <SectionHeader
         title="Pusat Asesmen & Diagnostik Non-Tes"
-        subtitle="Modul 3 — Bank 450 Butir AKPD (9 Paket), Sosiometri & Target Sociogram, serta instrumen BYOI/LJD (VAK, RIASEC, DCM, AUM PTSDL) terenkripsi E2EE."
+        subtitle="Modul 3 — Bank 450 Butir AKPD (9 Paket), Sosiometri & Target Sosiogram, serta instrumen VAK, RIASEC, DCM, dan AUM PTSDL yang terjaga kerahasiaannya."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -500,7 +539,7 @@ export function AssessmentsPage({
               <span>
                 {lanStatus.running
                   ? `QR Wi-Fi Aktif (${lanStatus.submissionCount} masuk)`
-                  : 'Bagikan QR Wi-Fi (E2E)'}
+                  : 'Bagikan QR Wi-Fi'}
               </span>
             </button>
             <label htmlFor="assess-year" className="text-xs font-semibold text-[#475569]">
@@ -572,6 +611,37 @@ export function AssessmentsPage({
       {/* ==================== TAB 3.1: AKPD ==================== */}
       {tab === 'akpd' && (
         <div className="space-y-6">
+          {akpdImportNotice && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <p className="font-semibold">
+                    Peringatan Identitas Saat Impor AKPD ({akpdImportNotice.matchedCount} tersimpan)
+                  </p>
+                  {akpdImportNotice.duplicateNameClassNames.length > 0 && (
+                    <p>
+                      Nama + kelas kembar ditemukan di berkas ({akpdImportNotice.duplicateNameClassNames.slice(0, 5).join(', ')}
+                      {akpdImportNotice.duplicateNameClassNames.length > 5 ? ', ...' : ''}) — dipisahkan via NISN/NIS.
+                    </p>
+                  )}
+                  {akpdImportNotice.ambiguousNames.length > 0 && (
+                    <p>
+                      {akpdImportNotice.ambiguousNames.length} baris dilewati karena nama + kelas sama tanpa NISN/NIS:{' '}
+                      {akpdImportNotice.ambiguousNames.slice(0, 5).join(', ')}
+                      {akpdImportNotice.ambiguousNames.length > 5 ? ', ...' : ''}.
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAkpdImportNotice(null)}
+                  className="shrink-0 font-semibold text-amber-800 hover:underline"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+          )}
           <Card className="p-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-3">
@@ -745,7 +815,7 @@ export function AssessmentsPage({
                     <option value={0}>-- Pilih siswa --</option>
                     {activeStudents.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.full_name} ({s.class_name})
+                        {formatStudentOptionLabel(s, duplicateNameClassSet)}
                       </option>
                     ))}
                   </select>
@@ -1029,7 +1099,9 @@ export function AssessmentsPage({
                         return (
                           <div key={st.id} className="rounded-xl border border-[#E2E8F0] p-3">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <p className="text-sm font-semibold text-[#0F172A]">{st.full_name}</p>
+                              <p className="text-sm font-semibold text-[#0F172A]">
+                                {formatStudentOptionLabel(st, duplicateNameClassSet, { includeClass: false })}
+                              </p>
                               {ch.chosen.length === 0 && ch.rejected.length === 0 && (
                                 <span className="text-[11px] font-medium text-[#D97706]">Belum mengisi</span>
                               )}
@@ -1039,6 +1111,16 @@ export function AssessmentsPage({
                                 const rankIdx = ch.chosen.indexOf(peer.id);
                                 const isPos = rankIdx >= 0;
                                 const isNeg = negAllowed && ch.rejected.includes(peer.id);
+                                const isPeerDup = duplicateNameClassSet.has(
+                                  `${normalizeStudentNameToken(peer.full_name)}|${normalizeClassToken(peer.class_name)}`,
+                                );
+                                const peerTag = isPeerDup
+                                  ? peer.nisn?.trim()
+                                    ? ` (${peer.nisn.trim().slice(-4)})`
+                                    : peer.nis?.trim()
+                                      ? ` (${peer.nis.trim().slice(-4)})`
+                                      : ` (#${peer.id})`
+                                  : '';
                                 return (
                                   <div key={peer.id} className="inline-flex items-center overflow-hidden rounded-lg border border-[#CBD5E1] text-xs">
                                     <button
@@ -1049,10 +1131,11 @@ export function AssessmentsPage({
                                           ? 'bg-[#0F766E] text-white'
                                           : 'bg-white text-[#334155] hover:bg-slate-50'
                                       }`}
-                                      title={`Pilih ${peer.full_name} (+)`}
+                                      title={`Pilih ${formatStudentOptionLabel(peer, duplicateNameClassSet, { includeClass: false })} (+)`}
                                     >
                                       {isPos ? `#${rankIdx + 1} ` : '+ '}
                                       {peer.full_name.split(' ')[0]}
+                                      {peerTag}
                                     </button>
                                     {negAllowed && (
                                       <button

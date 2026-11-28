@@ -15,7 +15,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
-const CURRENT_DB_SCHEMA_VERSION: u32 = 3;
+const CURRENT_DB_SCHEMA_VERSION: u32 = 5;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 
 #[derive(Clone)]
@@ -337,9 +337,13 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("sociometry_sessions", "max_negative", "ALTER TABLE sociometry_sessions ADD COLUMN max_negative INTEGER NOT NULL DEFAULT 1;"),
         ("school_settings", "confirm_student_delete", "ALTER TABLE school_settings ADD COLUMN confirm_student_delete INTEGER NOT NULL DEFAULT 1;"),
         ("school_settings", "hide_sidebar_donation", "ALTER TABLE school_settings ADD COLUMN hide_sidebar_donation INTEGER NOT NULL DEFAULT 0;"),
+        ("students", "nis", "ALTER TABLE students ADD COLUMN nis TEXT NOT NULL DEFAULT '';"),
         ("students", "cohort_year", "ALTER TABLE students ADD COLUMN cohort_year TEXT NOT NULL DEFAULT '';"),
+        ("students", "intervention_status", "ALTER TABLE students ADD COLUMN intervention_status TEXT NOT NULL DEFAULT 'none';"),
+        ("students", "intervention_updated_at", "ALTER TABLE students ADD COLUMN intervention_updated_at TEXT NOT NULL DEFAULT '';"),
         ("students", "updated_at", "ALTER TABLE students ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"),
         ("student_inbox", "nisn", "ALTER TABLE student_inbox ADD COLUMN nisn TEXT NOT NULL DEFAULT '';"),
+        ("student_inbox", "nis", "ALTER TABLE student_inbox ADD COLUMN nis TEXT NOT NULL DEFAULT '';"),
         ("student_inbox", "urgency", "ALTER TABLE student_inbox ADD COLUMN urgency TEXT NOT NULL DEFAULT 'Sedang';"),
         ("student_inbox", "contact", "ALTER TABLE student_inbox ADD COLUMN contact TEXT NOT NULL DEFAULT '';"),
         ("student_inbox", "reported_at", "ALTER TABLE student_inbox ADD COLUMN reported_at TEXT NOT NULL DEFAULT '';"),
@@ -1179,6 +1183,19 @@ mod tests {
         let inbox_count: i64 = conn.query_row("SELECT count(*) FROM student_inbox;", [], |r| r.get(0)).unwrap();
         assert_eq!(st_count, 1);
         assert_eq!(inbox_count, 1);
+        let intv_status: String = conn
+            .query_row("SELECT intervention_status FROM students WHERE nisn = '990011';", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(intv_status, "none");
+        conn.execute(
+            "UPDATE students SET intervention_status = 'in_progress', intervention_updated_at = datetime('now') WHERE nisn = '990011';",
+            [],
+        )
+        .unwrap();
+        let intv_after: String = conn
+            .query_row("SELECT intervention_status FROM students WHERE nisn = '990011';", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(intv_after, "in_progress");
         let hide_don: i64 = conn
             .query_row("SELECT hide_sidebar_donation FROM school_settings WHERE id = 1;", [], |r| r.get(0))
             .unwrap_or(0);

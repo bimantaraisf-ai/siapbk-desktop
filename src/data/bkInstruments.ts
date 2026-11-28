@@ -64,7 +64,7 @@ export type AumDomainCode = 'P' | 'T' | 'S' | 'D' | 'L';
 export type AumScaleCode = 'J' | 'K' | 'S' | 'U' | 'SL';
 
 export const BYOI_COPYRIGHT_NOTICE =
-  'SI Guru BK tidak menyematkan teks butir soal instrumen berhak cipta (VAK, RIASEC, DCM, dan AUM PTSDL). Masukkan atau impor bank soal/kunci milik sekolah Anda sendiri, gunakan Mode Lembar Jawaban Digital (LJD) jika siswa membaca dari lembar/proyektor, atau input langsung rekap skor hasil pemetaan.';
+  'SI Guru BK tidak menyematkan teks butir soal instrumen berhak cipta (VAK, RIASEC, DCM, dan AUM PTSDL). Masukkan atau unggah bank soal/kunci milik sekolah Anda sendiri, gunakan Mode Lembar Jawab Cepat (nomor tanpa teks soal) jika siswa membaca dari lembar cetak/proyektor, atau impor/input langsung hasil skor pemetaan.';
 
 export const VAK_STYLE_DOMAINS = [
   { code: 'Visual', label: 'Visual (V)' },

@@ -1,5 +1,11 @@
 import { isTauriRuntime, type SqlExecutor } from '../db/client';
-import { computeAkpdScores, inferCohortYear } from '../lib/bkLogic';
+import {
+  computeAkpdScores,
+  inferCohortYear,
+  normalizeClassToken,
+  normalizeStudentNameToken,
+  resolveStudentMatch,
+} from '../lib/bkLogic';
 import type {
   AkpdQuestionRow,
   AkpdResponse,
@@ -22,13 +28,14 @@ import type {
   Student360Detail,
   StudentInboxItem,
   StudentInboxStatus,
+  StudentInterventionStatus,
 } from '../types/models';
 import type { ByoiInstrumentType, EducationLevel, ServiceComponent, ServiceDomain } from '../data/bkInstruments';
 
 export async function getSchoolSettings(db: SqlExecutor): Promise<SchoolSettings> {
   const rows = await db.select<SchoolSettings[]>('SELECT * FROM school_settings WHERE id = 1;');
   if (rows.length === 0) {
-    throw new Error('Data pengaturan sekolah belum terinisialisasi.');
+    throw new Error('Data identitas sekolah belum disiapkan.');
   }
   return rows[0];
 }
@@ -110,18 +117,20 @@ export async function saveStudent(
   input: Omit<Student, 'id' | 'created_at' | 'updated_at'> & { id?: number },
 ): Promise<number> {
   const cleanNisn = input.nisn.trim();
+  const cleanNis = (input.nis ?? '').trim();
   const cleanClass = input.class_name.trim();
   const cleanGrade = input.grade_level.trim();
   const cohortYear = (input.cohort_year ?? '').trim() || inferCohortYear(cleanGrade, cleanClass);
   if (input.id) {
     await db.execute(
       `UPDATE students SET
-        nisn = $1, full_name = $2, gender = $3, class_name = $4, grade_level = $5,
-        cohort_year = $6, birth_place_date = $7, address = $8, parent_name = $9, parent_phone = $10,
-        family_condition = $11, is_kip = $12, risk_flag = $13, status = $14, updated_at = datetime('now')
-      WHERE id = $15;`,
+        nisn = $1, nis = $2, full_name = $3, gender = $4, class_name = $5, grade_level = $6,
+        cohort_year = $7, birth_place_date = $8, address = $9, parent_name = $10, parent_phone = $11,
+        family_condition = $12, is_kip = $13, risk_flag = $14, status = $15, updated_at = datetime('now')
+      WHERE id = $16;`,
       [
         cleanNisn,
+        cleanNis,
         input.full_name.trim(),
         input.gender,
         cleanClass,
@@ -143,12 +152,13 @@ export async function saveStudent(
 
   const res = await db.execute(
     `INSERT INTO students (
-      nisn, full_name, gender, class_name, grade_level, cohort_year,
+      nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
       birth_place_date, address, parent_name, parent_phone,
       family_condition, is_kip, risk_flag, status, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,datetime('now'));`,
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,datetime('now'));`,
     [
       cleanNisn,
+      cleanNis,
       input.full_name.trim(),
       input.gender,
       cleanClass,
@@ -167,13 +177,58 @@ export async function saveStudent(
   return res.lastInsertId ?? 0;
 }
 
+export async function updateStudentInterventionStatus(
+  db: SqlExecutor,
+  studentId: number,
+  status: StudentInterventionStatus,
+): Promise<string> {
+  const updatedAt = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  await db.execute(
+    `UPDATE students
+     SET intervention_status = $1,
+         intervention_updated_at = $2,
+         updated_at = datetime('now')
+     WHERE id = $3;`,
+    [status, updatedAt, studentId],
+  );
+  return updatedAt;
+}
+
 export async function importStudentsBatch(
   db: SqlExecutor,
   rows: Array<Omit<Student, 'id' | 'created_at' | 'updated_at'>>,
-): Promise<{ inserted: number; updated: number; skipped: number }> {
+): Promise<{
+  inserted: number;
+  updated: number;
+  skipped: number;
+  ambiguousCount: number;
+  ambiguousRows: string[];
+  duplicateNamesInFile: string[];
+}> {
   let inserted = 0;
   let updated = 0;
   let skipped = 0;
+  let ambiguousCount = 0;
+  const ambiguousRows: string[] = [];
+
+  // Deteksi baris bernama + kelas sama di dalam file impor agar guru BK mendapat peringatan jelas.
+  const fileNameClassCount = new Map<string, { label: string; count: number }>();
+  for (const r of rows) {
+    const fn = r.full_name.trim();
+    const cl = r.class_name.trim();
+    if (!fn || !cl) continue;
+    const key = `${normalizeStudentNameToken(fn)}|${normalizeClassToken(cl)}`;
+    const prev = fileNameClassCount.get(key);
+    fileNameClassCount.set(key, {
+      label: prev?.label ?? `${fn} (${cl})`,
+      count: (prev?.count ?? 0) + 1,
+    });
+  }
+  const duplicateNamesInFile = Array.from(fileNameClassCount.values())
+    .filter((v) => v.count >= 2)
+    .map((v) => `${v.label} ×${v.count}`);
+
+  const workingStudents = await listStudents(db);
 
   for (const row of rows) {
     const fullName = row.full_name.trim();
@@ -184,36 +239,57 @@ export async function importStudentsBatch(
     }
 
     const nisn = row.nisn.trim();
-    let existing: Student[] = [];
-    if (nisn) {
-      existing = await db.select<Student[]>('SELECT * FROM students WHERE nisn = $1 LIMIT 1;', [nisn]);
-    } else {
-      existing = await db.select<Student[]>(
-        'SELECT * FROM students WHERE lower(full_name) = lower($1) AND lower(class_name) = lower($2) LIMIT 1;',
-        [fullName, className],
-      );
+    const nis = (row.nis ?? '').trim();
+    const resolution = resolveStudentMatch(
+      { nisn, nis, fullName, className },
+      workingStudents,
+      { allowBackfillBlankIds: true },
+    );
+
+    if (resolution.kind === 'ambiguous') {
+      ambiguousCount += 1;
+      skipped += 1;
+      if (ambiguousRows.length < 10) {
+        ambiguousRows.push(`${fullName} (${className})`);
+      }
+      continue;
     }
 
-    if (existing.length > 0) {
-      const prev = existing[0];
-      await saveStudent(db, {
+    if (resolution.kind === 'matched') {
+      const prev = resolution.student;
+      const merged: Omit<Student, 'id' | 'created_at' | 'updated_at'> & { id: number } = {
         ...row,
         id: prev.id,
+        nisn: nisn || prev.nisn,
+        nis: nis || (prev.nis ?? ''),
         cohort_year: (row.cohort_year ?? '').trim() || prev.cohort_year || inferCohortYear(row.grade_level, className),
         birth_place_date: row.birth_place_date.trim() || prev.birth_place_date,
         address: row.address.trim() || prev.address,
         parent_name: row.parent_name.trim() || prev.parent_name,
         parent_phone: row.parent_phone.trim() || prev.parent_phone,
         family_condition: row.family_condition.trim() || prev.family_condition,
-      });
+        intervention_status: prev.intervention_status ?? 'none',
+        intervention_updated_at: prev.intervention_updated_at ?? '',
+      };
+      await saveStudent(db, merged);
+      const idx = workingStudents.findIndex((s) => s.id === prev.id);
+      if (idx >= 0) workingStudents[idx] = { ...prev, ...merged };
       updated += 1;
     } else {
-      await saveStudent(db, row);
+      const newId = await saveStudent(db, row);
+      workingStudents.push({ ...row, id: newId });
       inserted += 1;
     }
   }
 
-  return { inserted, updated, skipped };
+  return {
+    inserted,
+    updated,
+    skipped,
+    ambiguousCount,
+    ambiguousRows,
+    duplicateNamesInFile,
+  };
 }
 
 export async function archiveCohortStudents(
@@ -430,13 +506,27 @@ export async function saveOtherAssessment(
     assessment_type: ByoiInstrumentType;
     result_summary: string;
     detail: unknown;
+    taken_at?: string;
   },
 ): Promise<number> {
-  const res = await db.execute(
-    `INSERT INTO other_assessments (student_id, assessment_type, result_summary, detail_json)
-     VALUES ($1, $2, $3, $4);`,
-    [input.student_id, input.assessment_type, input.result_summary, JSON.stringify(input.detail)],
-  );
+  const cleanDate = (input.taken_at ?? '').trim();
+  const res = cleanDate
+    ? await db.execute(
+        `INSERT INTO other_assessments (student_id, assessment_type, result_summary, detail_json, taken_at)
+         VALUES ($1, $2, $3, $4, $5);`,
+        [
+          input.student_id,
+          input.assessment_type,
+          input.result_summary,
+          JSON.stringify(input.detail),
+          cleanDate.length === 10 ? `${cleanDate} 08:00:00` : cleanDate,
+        ],
+      )
+    : await db.execute(
+        `INSERT INTO other_assessments (student_id, assessment_type, result_summary, detail_json)
+         VALUES ($1, $2, $3, $4);`,
+        [input.student_id, input.assessment_type, input.result_summary, JSON.stringify(input.detail)],
+      );
   return res.lastInsertId ?? 0;
 }
 
@@ -781,12 +871,13 @@ export async function createStudentInboxItem(
 ): Promise<number> {
   const res = await db.execute(
     `INSERT INTO student_inbox (
-      student_name, class_name, nisn, category, message, urgency, contact, reported_at, preferred_time, status
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Baru');`,
+      student_name, class_name, nisn, nis, category, message, urgency, contact, reported_at, preferred_time, status
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'Baru');`,
     [
       input.student_name.trim(),
       input.class_name.trim(),
       (input.nisn ?? '').trim(),
+      (input.nis ?? '').trim(),
       input.category.trim(),
       input.message.trim(),
       input.urgency ?? 'Sedang',
@@ -804,6 +895,7 @@ export async function importStudentInboxBatch(
     rows: Array<{
       reported_at?: string;
       nisn?: string;
+      nis?: string;
       student_name: string;
       class_name: string;
       category: string;
@@ -815,6 +907,9 @@ export async function importStudentInboxBatch(
     skippedEmpty?: number;
     unmatchedCount?: number;
     unmatchedSamples?: string[];
+    ambiguousCount?: number;
+    ambiguousSamples?: string[];
+    duplicateNameClassNames?: string[];
   },
 ): Promise<{
   inserted: number;
@@ -822,17 +917,24 @@ export async function importStudentInboxBatch(
   skippedEmpty: number;
   unmatchedCount: number;
   unmatchedSamples: string[];
+  ambiguousCount: number;
+  ambiguousSamples: string[];
+  duplicateNameClassNames: string[];
 }> {
   const existing = await listStudentInbox(db);
   const norm = (v: string | undefined) => (v ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
   const buildSig = (item: {
     student_name: string;
     class_name: string;
+    nisn?: string;
+    nis?: string;
     category: string;
     message: string;
     reported_at?: string;
   }) =>
     [
+      norm(item.nisn),
+      norm(item.nis),
       norm(item.student_name),
       norm(item.class_name),
       norm(item.category),
@@ -855,6 +957,7 @@ export async function importStudentInboxBatch(
       student_name: row.student_name,
       class_name: row.class_name,
       nisn: row.nisn ?? '',
+      nis: row.nis ?? '',
       category: row.category,
       message: row.message,
       urgency: row.urgency ?? 'Sedang',
@@ -871,6 +974,9 @@ export async function importStudentInboxBatch(
     skippedEmpty: parsed.skippedEmpty ?? 0,
     unmatchedCount: parsed.unmatchedCount ?? 0,
     unmatchedSamples: parsed.unmatchedSamples ?? [],
+    ambiguousCount: parsed.ambiguousCount ?? 0,
+    ambiguousSamples: parsed.ambiguousSamples ?? [],
+    duplicateNameClassNames: parsed.duplicateNameClassNames ?? [],
   };
 }
 

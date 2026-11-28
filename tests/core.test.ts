@@ -49,6 +49,7 @@ import {
   updateHideDonationPref,
   updateSchoolSettings,
   updateStudentInboxStatus,
+  updateStudentInterventionStatus,
   type BackupSnapshot,
 } from '../src/db/queries.ts';
 import { seedDatabase } from '../src/db/seed.ts';
@@ -57,31 +58,39 @@ import {
   aggregateLapelprog,
   analyzeAkpdClass,
   analyzeSociometry,
+  buildDuplicateNameClassSet,
   buildWhatsAppUrl,
   calculateWorkload24Jp,
   computeEarlyWarnings,
   fillWhatsAppTemplate,
+  formatAkpdSummaryLines,
   formatOfficialLetterNumber,
+  formatStudentOptionLabel,
   formatStudentReportWhatsApp,
   generateLetterDefaults,
   generateProtaPromes,
   generateRplDraft,
+  getVisibleStudentBadges,
   inferCohortYear,
+  resolveStudentMatch,
   scoreAumPtsdlAssessment,
   scoreDcmAssessment,
   scoreRiasecAssessment,
   scoreVakAssessment,
+  summarizeStudentAkpdResponse,
   validateSociometryChoice,
 } from '../src/lib/bkLogic.ts';
 import {
   buildAkpdTemplateXlsxBytes,
   buildCustomInstrumentTemplateXlsxBytes,
   buildInboxTemplateXlsxBytes,
+  buildOtherAssessmentResultTemplateXlsxBytes,
   buildStudentTemplateXlsxBytes,
   formatExcelDateOrText,
   parseAkpdSpreadsheet,
   parseCustomInstrumentSpreadsheet,
   parseInboxSpreadsheet,
+  parseOtherAssessmentResultsSpreadsheet,
   parseStudentsSpreadsheet,
 } from '../src/lib/excel.ts';
 import { applyAppTheme, getStoredTheme } from '../src/lib/theme.ts';
@@ -114,6 +123,7 @@ import {
   encryptAssessmentSubmission,
   extractPublicKeyFromHash,
 } from '../src/mobile/portalCrypto.ts';
+import type { CustomInstrumentItemRow } from '../src/types/models.ts';
 
 const TINY_PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
@@ -184,8 +194,8 @@ async function runEndToEndVerification(db: SqlExecutor) {
   assert.equal(importRes2.updated, 1);
 
   const noNisnRes = await importStudentsBatch(db, [
-    { ...parsedSample[0], nisn: '', full_name: 'Siswa Tanpa NISN 1', class_name: 'X-B' },
-    { ...parsedSample[0], nisn: '', full_name: 'Siswa Tanpa NISN 2', class_name: 'X-B' },
+    { ...parsedSample[0], nisn: '', nis: '', full_name: 'Siswa Tanpa NISN 1', class_name: 'X-B' },
+    { ...parsedSample[0], nisn: '', nis: '', full_name: 'Siswa Tanpa NISN 2', class_name: 'X-B' },
   ]);
   assert.equal(noNisnRes.inserted, 2);
 
@@ -1357,6 +1367,491 @@ test('Kotak Masalah Template, Parser Google Form (Excel/CSV), Deduplikasi Impor,
     assert.equal(getStoredTheme(), 'light');
   } finally {
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+    raw.close();
+  }
+});
+
+test('twin same-name same-class students: student/AKPD/inbox resolution, no overwrite, ambiguity warnings & UI labels', async () => {
+  const { db, raw } = createSqliteTestExecutor();
+  const makeXlsx = (rows: unknown[][], sheetName = 'Sheet1') => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), sheetName);
+    return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+  };
+
+  try {
+    await seedDatabase(db);
+    const questions = (await listAkpdQuestions(db)).filter((q) => q.package_key === 'SMA-X');
+    assert.ok(questions.length >= 2);
+
+    // 1. Impor Data Siswa awal: 2 siswa bernama persis sama di kelas X-A + 1 teman sekelas beda nama
+    const initialBytes = makeXlsx([
+      ['NISN', 'NIS / NIPD', 'Nama Lengkap', 'L/P', 'Kelas', 'Nama Orang Tua/Wali'],
+      ['0090001111', '1001', 'Ahmad Fauzi', 'L', 'X-A', 'Pak Hendra'],
+      ['0090002222', '1002', 'Ahmad Fauzi', 'L', 'X-A', 'Bu Siti'],
+      ['0090003333', '1003', 'Budi Santoso', 'L', 'X-A', 'Pak Joko'],
+    ]);
+    const initialParsed = parseStudentsSpreadsheet(initialBytes);
+    assert.equal(initialParsed.length, 3);
+    const impInit = await importStudentsBatch(db, initialParsed);
+    assert.equal(impInit.inserted, 3);
+    assert.equal(impInit.ambiguousCount, 0);
+    assert.ok(impInit.duplicateNamesInFile.some((d) => d.includes('Ahmad Fauzi (X-A)')));
+
+    let allStudents = await listStudents(db);
+    assert.equal(allStudents.length, 3);
+    const twinA = allStudents.find((s) => s.nisn === '0090001111');
+    const twinB = allStudents.find((s) => s.nisn === '0090002222');
+    const peerBudi = allStudents.find((s) => s.nisn === '0090003333');
+    assert.ok(twinA && twinB && peerBudi);
+    assert.notEqual(twinA.id, twinB.id);
+
+    // 2. Re-impor: update twinB via NIS (tanpa NISN), tambah twinC (tanpa NISN) via NIS baru, dan 1 baris ambigu tanpa NISN/NIS
+    const followUpBytes = makeXlsx([
+      ['NISN', 'NIS / NIPD', 'Nama Lengkap', 'L/P', 'Kelas', 'Nama Orang Tua/Wali'],
+      ['', '1002', 'Ahmad Fauzi', 'L', 'X-A', 'Bu Siti (Diperbarui)'],
+      ['', '1004', 'Ahmad Fauzi', 'L', 'X-A', 'Pak Dedi'],
+      ['', '', 'Ahmad Fauzi', 'L', 'X-A', 'Harus Dilewati'],
+    ]);
+    const impFollow = await importStudentsBatch(db, parseStudentsSpreadsheet(followUpBytes));
+    assert.equal(impFollow.inserted, 1);
+    assert.equal(impFollow.updated, 1);
+    assert.equal(impFollow.skipped, 1);
+    assert.equal(impFollow.ambiguousCount, 1);
+    assert.equal(impFollow.ambiguousRows.length, 1);
+
+    allStudents = await listStudents(db);
+    assert.equal(allStudents.length, 4);
+    assert.equal(allStudents.find((s) => s.nisn === '0090001111')?.parent_name, 'Pak Hendra');
+    assert.equal(allStudents.find((s) => s.nis === '1002')?.parent_name, 'Bu Siti (Diperbarui)');
+    const twinC = allStudents.find((s) => s.nis === '1004');
+    assert.ok(twinC);
+    assert.equal(twinC.nisn, '');
+
+    // Pastikan NISN yang dimiliki twinB tidak tertukar ke twinA walau nama+kelas sama
+    const directRes = resolveStudentMatch(
+      { nisn: '0090002222', fullName: 'Ahmad Fauzi', className: 'X-A' },
+      allStudents,
+    );
+    assert.equal(directRes.kind, 'matched');
+    assert.equal(directRes.student?.id, twinB.id);
+
+    // 3. Impor AKPD: pisahkan twinA lewat NISN, twinC lewat NIS, dan flag baris ambigu tanpa NISN/NIS
+    const akpdBytes = makeXlsx([
+      ['NISN', 'NIS', 'Nama Siswa', 'Kelas', questions[0].id, questions[1].id],
+      ['0090001111', '', 'Ahmad Fauzi', 'X-A', '1', ''],
+      ['', '1004', 'Ahmad Fauzi', 'X-A', '', 'Ya'],
+      ['', '', 'Ahmad Fauzi', 'X-A', '1', '1'],
+    ], 'Impor_AKPD');
+    const akpdParsed = parseAkpdSpreadsheet(akpdBytes, allStudents, questions);
+    assert.equal(akpdParsed.warning, undefined);
+    assert.equal(akpdParsed.matched.length, 2);
+    assert.equal(akpdParsed.matched[0].studentId, twinA.id);
+    assert.deepEqual(akpdParsed.matched[0].answerIds, [questions[0].id]);
+    assert.equal(akpdParsed.matched[1].studentId, twinC.id);
+    assert.deepEqual(akpdParsed.matched[1].answerIds, [questions[1].id]);
+    assert.equal(akpdParsed.ambiguousNames.length, 1);
+    assert.ok(akpdParsed.duplicateNameClassNames.some((d) => d.includes('Ahmad Fauzi (X-A)')));
+
+    // 4. Impor Kotak Masalah: pisahkan twinA (NISN) & twinB (NIS) dengan isi identik di hari sama + deteksi baris ambigu
+    const inboxBytes = makeXlsx([
+      ['Cap Waktu', 'NISN', 'NIS', 'Nama Siswa', 'Kelas', 'Kategori', 'Isi Pesan'],
+      ['28/11/2026 08:00', '0090001111', '', 'Ahmad Fauzi', 'X-A', 'Belajar', 'Jadwal belajar padat'],
+      ['28/11/2026 08:00', '', '1002', 'Ahmad Fauzi', 'X-A', 'Belajar', 'Jadwal belajar padat'],
+      ['28/11/2026 09:00', '', '', 'Ahmad Fauzi', 'X-A', 'Pribadi', 'Butuh konsultasi pribadi'],
+    ]);
+    const inboxParsed = parseInboxSpreadsheet(inboxBytes, allStudents);
+    assert.equal(inboxParsed.rows.length, 3);
+    assert.equal(inboxParsed.rows[0].matched_student_id, twinA.id);
+    assert.equal(inboxParsed.rows[1].matched_student_id, twinB.id);
+    assert.equal(inboxParsed.rows[2].matched_student_id, null);
+    assert.equal(inboxParsed.rows[2].is_ambiguous, true);
+    assert.equal(inboxParsed.ambiguousCount, 1);
+    assert.ok(inboxParsed.duplicateNameClassNames.some((d) => d.includes('Ahmad Fauzi (X-A)')));
+
+    const inboxImp = await importStudentInboxBatch(db, inboxParsed);
+    assert.equal(inboxImp.inserted, 3);
+    assert.equal(inboxImp.duplicates, 0);
+    assert.equal(inboxImp.ambiguousCount, 1);
+
+    // 5. Label UI pembeda untuk nama kembar di kelas yang sama + info ringkas NISN/NIS
+    const dupSet = buildDuplicateNameClassSet(allStudents);
+    assert.match(formatStudentOptionLabel(twinA, dupSet), /NISN 0090001111/);
+    assert.match(formatStudentOptionLabel(twinC, dupSet), /NIS 1004/);
+    assert.equal(formatStudentOptionLabel(peerBudi, dupSet), 'Budi Santoso (X-A • NISN 0090003333)');
+    assert.equal(
+      formatStudentOptionLabel(
+        { id: 99, full_name: 'Ahmad Fauzi', class_name: 'X-A', nisn: '', nis: '' },
+        dupSet,
+      ),
+      'Ahmad Fauzi (X-A • ID #99)',
+    );
+    assert.equal(
+      formatStudentOptionLabel(
+        { id: 100, full_name: 'Citra Kirana', class_name: 'X-A', nisn: '', nis: '' },
+        dupSet,
+      ),
+      'Citra Kirana (X-A)',
+    );
+  } finally {
+    raw.close();
+  }
+});
+
+test('Student PDF report renders 4-domain AKPD horizontal bar chart & readable priority summary', async () => {
+  const { db, raw } = createSqliteTestExecutor();
+  try {
+    await seedDatabase(db);
+    const allQuestions = await listAkpdQuestions(db);
+    const smaX = allQuestions.filter((q) => q.package_key === 'SMA-X');
+    const pribadiIds = smaX.filter((q) => q.domain === 'Pribadi').slice(0, 3).map((q) => q.id);
+    const sosialIds = smaX.filter((q) => q.domain === 'Sosial').slice(0, 1).map((q) => q.id);
+    const belajarIds = smaX.filter((q) => q.domain === 'Belajar').slice(0, 2).map((q) => q.id);
+    const karierIds = smaX.filter((q) => q.domain === 'Karier').slice(0, 1).map((q) => q.id);
+    const chosenIds = [...pribadiIds, ...sosialIds, ...belajarIds, ...karierIds];
+
+    const sid = await saveStudent(db, {
+      nisn: '0091234567',
+      nis: '26999',
+      full_name: 'Nadia Kusuma',
+      gender: 'P',
+      class_name: 'X-A',
+      grade_level: 'X',
+      cohort_year: '2026',
+      birth_place_date: 'Sleman, 2010-08-17',
+      address: 'Jl. Magelang Km 5',
+      parent_name: 'Ibu Dewi',
+      parent_phone: '081233445566',
+      family_condition: 'Lengkap',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif',
+    });
+    await saveAkpdResponse(db, {
+      academic_year: '2026/2027',
+      student_id: sid,
+      package_key: 'SMA-X',
+      answerIds: chosenIds,
+      questions: smaX,
+    });
+
+    const detail = await getStudent360Detail(db, sid);
+    assert.equal(detail.akpdResponses.length, 1);
+
+    const summary = summarizeStudentAkpdResponse(detail.akpdResponses[0], allQuestions);
+    assert.equal(summary.totalScore, 7);
+    assert.deepEqual(summary.topDomains, ['Pribadi']);
+    assert.equal(summary.domains.find((d) => d.domain === 'Pribadi')?.score, 3);
+    assert.equal(summary.domains.find((d) => d.domain === 'Pribadi')?.sharePercent, 43);
+    assert.equal(
+      summary.domains.reduce((s, d) => s + d.domainQuestionCount, 0),
+      smaX.length,
+    );
+
+    const summaryLines = formatAkpdSummaryLines(summary);
+    assert.equal(summaryLines.length, 4);
+    assert.ok(summaryLines[0].startsWith('• Pribadi (3 butir, 43% • Prioritas):'));
+    assert.ok(summaryLines[0].includes('(+1 butir lainnya)'));
+
+    const fallbackSummary = summarizeStudentAkpdResponse(detail.akpdResponses[0], []);
+    const fallbackLines = formatAkpdSummaryLines(fallbackSummary);
+    assert.equal(fallbackLines.length, 4);
+    assert.equal(fallbackLines[0], '• Pribadi (3 butir, 43% • Prioritas)');
+
+    const cfg = await getSchoolSettings(db);
+    const pdfBytes = buildStudentReportPdfBytes(detail, cfg, allQuestions);
+    assert.equal(String.fromCharCode(...pdfBytes.slice(0, 4)), '%PDF');
+    const pdfLatin = new TextDecoder('latin1').decode(pdfBytes);
+    assert.ok(pdfLatin.includes('Komposisi Kebutuhan 4 Bidang AKPD'));
+    assert.ok(pdfLatin.includes('3 butir \\(43%\\) [Prioritas]') || pdfLatin.includes('3 butir (43%) [Prioritas]'));
+    assert.ok(pdfLatin.includes('Belajar'));
+    assert.ok(pdfLatin.includes('Karier'));
+  } finally {
+    raw.close();
+  }
+});
+
+test('Migrasi & status intervensi siswa + lencana Aktif berdampingan EWS + sinkronisasi', async () => {
+  const { db, raw } = createSqliteTestExecutor();
+  const { db: dbPeer, raw: rawPeer } = createSqliteTestExecutor();
+  try {
+    // Simulasikan tabel siswa lama sebelum kolom intervention_status ditambahkan, lalu jalankan migrasi aman
+    const legacy = new DatabaseSync(':memory:');
+    legacy.exec(`
+      CREATE TABLE students (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nisn TEXT NOT NULL DEFAULT '',
+        full_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'Aktif'
+      );
+      INSERT INTO students (nisn, full_name, status) VALUES ('0077770001', 'Rafi Lama', 'Aktif');
+    `);
+    const cols = legacy.prepare('PRAGMA table_info(students);').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'intervention_status')) {
+      legacy.exec("ALTER TABLE students ADD COLUMN intervention_status TEXT NOT NULL DEFAULT 'none';");
+    }
+    if (!cols.some((c) => c.name === 'intervention_updated_at')) {
+      legacy.exec("ALTER TABLE students ADD COLUMN intervention_updated_at TEXT NOT NULL DEFAULT '';");
+    }
+    const migratedRow = legacy.prepare("SELECT intervention_status, status FROM students WHERE nisn = '0077770001';").get() as {
+      intervention_status: string;
+      status: string;
+    };
+    assert.equal(migratedRow.intervention_status, 'none');
+    assert.equal(migratedRow.status, 'Aktif');
+    legacy.close();
+
+    await seedDatabase(db);
+    await seedDatabase(dbPeer);
+
+    const sid = await saveStudent(db, {
+      nisn: '0095550001',
+      nis: '26555',
+      full_name: 'Bagas Prasetyo',
+      gender: 'L',
+      class_name: 'XI-A',
+      grade_level: 'XI',
+      cohort_year: '2025',
+      birth_place_date: '',
+      address: '',
+      parent_name: 'Ibu Lina',
+      parent_phone: '081299990000',
+      family_condition: 'Lengkap',
+      is_kip: 1,
+      risk_flag: 0,
+      status: 'Aktif',
+    });
+
+    let student = (await listStudents(db)).find((s) => s.id === sid)!;
+    assert.equal(student.intervention_status, 'none');
+
+    // Siswa Aktif + EWS Tinggi + default 'none': wajib tampil 'Aktif' + 'EWS Tinggi', TIDAK menampilkan 'Tidak Ada Intervensi'
+    const defaultBadges = getVisibleStudentBadges(student, { severity: 'high' });
+    assert.deepEqual(
+      defaultBadges.map((b) => b.label),
+      ['Aktif', 'EWS Tinggi', 'KIP'],
+    );
+    assert.ok(!defaultBadges.some((b) => b.label.includes('Tidak Ada Intervensi')));
+
+    // Ubah status intervensi menjadi Sedang Intervensi
+    await updateStudentInterventionStatus(db, sid, 'in_progress');
+    student = (await listStudents(db)).find((s) => s.id === sid)!;
+    assert.equal(student.intervention_status, 'in_progress');
+    assert.ok((student.intervention_updated_at ?? '').length >= 10);
+    assert.deepEqual(
+      getVisibleStudentBadges(student, { severity: 'high' }).map((b) => b.label),
+      ['Aktif', 'EWS Tinggi', 'Sedang Intervensi', 'KIP'],
+    );
+
+    // Ubah ke Intervensi Selesai & pastikan re-impor data siswa tidak menghapus status intervensi
+    await updateStudentInterventionStatus(db, sid, 'completed');
+    await importStudentsBatch(db, [
+      {
+        nisn: '0095550001',
+        nis: '26555',
+        full_name: 'Bagas Prasetyo',
+        gender: 'L',
+        class_name: 'XI-A',
+        grade_level: 'XI',
+        cohort_year: '2025',
+        birth_place_date: 'Sleman, 2009-01-01',
+        address: '',
+        parent_name: '',
+        parent_phone: '',
+        family_condition: '',
+        is_kip: 1,
+        risk_flag: 0,
+        status: 'Aktif',
+      },
+    ]);
+    student = (await listStudents(db)).find((s) => s.id === sid)!;
+    assert.equal(student.intervention_status, 'completed');
+    assert.deepEqual(
+      getVisibleStudentBadges(student, { severity: 'medium' }).map((b) => b.label),
+      ['Aktif', 'EWS Pantau', 'Intervensi Selesai', 'KIP'],
+    );
+
+    // Pastikan kolom intervensi ikut tersinkronisasi melalui Wi-Fi delta sync
+    const delta = await buildSyncDelta(db, '', 'dev-intv');
+    assert.equal(delta.students[0].intervention_status, 'completed');
+    await mergeSyncDelta(dbPeer, delta);
+    const peerStudents = await listStudents(dbPeer);
+    assert.equal(peerStudents.length, 1);
+    assert.equal(peerStudents[0].intervention_status, 'completed');
+  } finally {
+    raw.close();
+    rawPeer.close();
+  }
+});
+
+test('Template & Impor Hasil Excel VAK, RIASEC, DCM, dan AUM PTSDL (Mode Rekap Bidang & Mode Per Butir)', async () => {
+  const { db, raw } = createSqliteTestExecutor();
+  const makeXlsx = (rows: unknown[][], sheetName = 'Data') => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), sheetName);
+    return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+  };
+
+  try {
+    await seedDatabase(db);
+    const idTwin1 = await saveStudent(db, {
+      nisn: '0081110001',
+      nis: '3001',
+      full_name: 'Citra Dewi',
+      gender: 'P',
+      class_name: 'X-A',
+      grade_level: 'X',
+      cohort_year: '2026',
+      birth_place_date: '',
+      address: '',
+      parent_name: '',
+      parent_phone: '',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif',
+    });
+    const idTwin2 = await saveStudent(db, {
+      nisn: '',
+      nis: '3002',
+      full_name: 'Citra Dewi',
+      gender: 'P',
+      class_name: 'X-A',
+      grade_level: 'X',
+      cohort_year: '2026',
+      birth_place_date: '',
+      address: '',
+      parent_name: '',
+      parent_phone: '',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif',
+    });
+    const students = await listStudents(db);
+
+    // 1. Cek Template Excel tiap instrumen (NISN & NIS teks '@', 1 baris contoh, sheet Petunjuk)
+    for (const instrType of ['VAK', 'RIASEC', 'DCM', 'AUM_PTSDL'] as const) {
+      const bytes = buildOtherAssessmentResultTemplateXlsxBytes(instrType, students);
+      const wb = XLSX.read(bytes, { type: 'array', cellStyles: true });
+      assert.equal(wb.SheetNames.length, 2);
+      assert.equal(wb.SheetNames[1], 'Petunjuk');
+      const sheet = wb.Sheets[wb.SheetNames[0]];
+      assert.equal(sheet['A2']?.z, '@');
+      assert.equal(sheet['B2']?.z, '@');
+      assert.equal(sheet['A2']?.t, 's');
+      assert.equal(sheet['B2']?.t, 's');
+      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet);
+      assert.equal(rows.length, 1);
+    }
+
+    // 2. Uji Mode Rekap Skor untuk VAK & RIASEC & DCM & AUM_PTSDL + validasi baris gagal/ambigu
+    const vakRekapBytes = makeXlsx([
+      ['NISN', 'NIS', 'Nama Siswa', 'Kelas', 'Tanggal Asesmen', 'Visual', 'Auditori', 'Kinestetik'],
+      ['0081110001', '', 'Citra Dewi', 'X-A', '2026-11-28', 18, 8, 4],
+      ['', '3002', 'Citra Dewi', 'X-A', '2026-11-28', 6, 15, 9],
+      ['', '', 'Citra Dewi', 'X-A', '2026-11-28', 10, 10, 10], // ambigu kembar tanpa NISN/NIS
+      ['0099999999', '', 'Tidak Ada', 'X-Z', '2026-11-28', 12, 9, 8], // tidak cocok DB
+      ['0081110001', '', 'Citra Dewi', 'X-A', '2026-11-28', '', '', ''], // nilai kosong
+    ]);
+    const vakRekap = parseOtherAssessmentResultsSpreadsheet(vakRekapBytes, 'VAK', students);
+    assert.equal(vakRekap.detectedFormat, 'rekap');
+    assert.equal(vakRekap.matched.length, 2);
+    assert.equal(vakRekap.matched[0].studentId, idTwin1);
+    assert.match(vakRekap.matched[0].resultSummary, /Dominan Visual/);
+    assert.equal(vakRekap.matched[1].studentId, idTwin2);
+    assert.match(vakRekap.matched[1].resultSummary, /Dominan Auditori/);
+    assert.equal(vakRekap.ambiguousCount, 1);
+    assert.equal(vakRekap.skippedReasons.length, 3);
+
+    const riasecRekapBytes = makeXlsx([
+      ['NISN', 'NIS', 'Nama Siswa', 'Kelas', 'Tanggal Asesmen', 'R', 'I', 'A', 'S', 'E', 'C'],
+      ['', '3002', 'Citra Dewi', 'X-A', '2026-11-28', 4, 15, 11, 13, 6, 3],
+    ]);
+    const riasecRekap = parseOtherAssessmentResultsSpreadsheet(riasecRekapBytes, 'RIASEC', students);
+    assert.equal(riasecRekap.detectedFormat, 'rekap');
+    assert.equal(riasecRekap.matched[0].studentId, idTwin2);
+    assert.match(riasecRekap.matched[0].resultSummary, /Kode Holland ISA/);
+
+    const dcmRekapBytes = buildOtherAssessmentResultTemplateXlsxBytes('DCM', students);
+    const dcmRekap = parseOtherAssessmentResultsSpreadsheet(dcmRekapBytes, 'DCM', students);
+    assert.equal(dcmRekap.detectedFormat, 'rekap');
+    assert.equal(dcmRekap.matched.length, 1);
+    assert.match(dcmRekap.matched[0].resultSummary, /Total 4 butir/);
+
+    const aumRekapBytes = buildOtherAssessmentResultTemplateXlsxBytes('AUM_PTSDL', students);
+    const aumRekap = parseOtherAssessmentResultsSpreadsheet(aumRekapBytes, 'AUM_PTSDL', students);
+    assert.equal(aumRekap.detectedFormat, 'rekap');
+    assert.equal(aumRekap.matched.length, 1);
+    assert.match(aumRekap.matched[0].resultSummary, /P:75 T:80 S:70 D:68 L:82/);
+
+    // 3. Uji Mode Jawaban per Nomor Butir untuk VAK (A/B/C), RIASEC (1/0/Ya), DCM (1/0/Ya/V), AUM_PTSDL (J/K/S/U/SL & 1-5 +/-)
+    const vakItemBytes = makeXlsx([
+      ['NISN', 'Nama Siswa', 'Kelas', '1', '2', '3', '4'],
+      ['0081110001', 'Citra Dewi', 'X-A', 'C', 'C', 'A', 'C'],
+    ]);
+    const vakItemsParsed = parseOtherAssessmentResultsSpreadsheet(vakItemBytes, 'VAK', students);
+    assert.equal(vakItemsParsed.detectedFormat, 'butir');
+    assert.equal(vakItemsParsed.matched.length, 1);
+    assert.match(vakItemsParsed.matched[0].resultSummary, /Dominan Kinestetik/);
+
+    const riasecBank: CustomInstrumentItemRow[] = [
+      { id: 'RI-1', instrument_id: 'RI', item_number: 1, domain_code: 'S', domain_label: 'Social', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
+      { id: 'RI-2', instrument_id: 'RI', item_number: 2, domain_code: 'E', domain_label: 'Enterprising', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
+      { id: 'RI-3', instrument_id: 'RI', item_number: 3, domain_code: 'A', domain_label: 'Artistic', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
+    ];
+    const riasecItemBytes = makeXlsx([
+      ['NIS', 'Nama Siswa', 'Kelas', '1', '2', '3'],
+      ['3002', 'Citra Dewi', 'X-A', 'Ya', 5, '0'],
+    ]);
+    const riasecItemParsed = parseOtherAssessmentResultsSpreadsheet(riasecItemBytes, 'RIASEC', students, riasecBank);
+    assert.equal(riasecItemParsed.detectedFormat, 'butir');
+    assert.equal(riasecItemParsed.matched[0].studentId, idTwin2);
+    assert.match(riasecItemParsed.matched[0].resultSummary, /Kode Holland ES/);
+
+    const dcmBank: CustomInstrumentItemRow[] = [
+      { id: 'D-1', instrument_id: 'DC', item_number: 1, domain_code: '1. Kesehatan', domain_label: '1. Kesehatan', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
+      { id: 'D-2', instrument_id: 'DC', item_number: 2, domain_code: '7. Kebiasaan Belajar', domain_label: '7. Kebiasaan Belajar', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
+    ];
+    const dcmItemBytes = makeXlsx([
+      ['NISN', 'Nama Siswa', 'Kelas', 'No 1', 'No 2'],
+      ['0081110001', 'Citra Dewi', 'X-A', '0', 'V'],
+    ]);
+    const dcmItemParsed = parseOtherAssessmentResultsSpreadsheet(dcmItemBytes, 'DCM', students, dcmBank);
+    assert.equal(dcmItemParsed.detectedFormat, 'butir');
+    assert.match(dcmItemParsed.matched[0].resultSummary, /1\/2 butir — Fokus: 7\. Kebiasaan Belajar/);
+
+    const aumBank: CustomInstrumentItemRow[] = [
+      { id: 'AU-1', instrument_id: 'AU', item_number: 1, domain_code: 'P', domain_label: 'P', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
+      { id: 'AU-2', instrument_id: 'AU', item_number: 2, domain_code: 'T', domain_label: 'T', statement: '', scoring_direction: 'negatif', option_a_label: '', option_b_label: '', option_c_label: '' },
+    ];
+    // Uji campuran huruf (SL=4) & angka skala 1-5 (5 => 4, negatif dibalik => 0), jadi total 4/8 = 50%
+    const aumItemBytes = makeXlsx([
+      ['NISN', 'Nama Siswa', 'Kelas', '1', '2'],
+      ['0081110001', 'Citra Dewi', 'X-A', 'SL', 5],
+    ]);
+    const aumItemParsed = parseOtherAssessmentResultsSpreadsheet(aumItemBytes, 'AUM_PTSDL', students, aumBank);
+    assert.equal(aumItemParsed.detectedFormat, 'butir');
+    assert.match(aumItemParsed.matched[0].resultSummary, /50% \(4\/8\)/);
+
+    // Simpan ke DB dan pastikan aman tanpa crash pada file tidak valid
+    await saveOtherAssessment(db, {
+      student_id: aumItemParsed.matched[0].studentId,
+      assessment_type: 'AUM_PTSDL',
+      result_summary: aumItemParsed.matched[0].resultSummary,
+      detail: aumItemParsed.matched[0].detail,
+      taken_at: aumItemParsed.matched[0].takenAt,
+    });
+    assert.equal((await getStudent360Detail(db, idTwin1)).otherAssessments.length, 1);
+
+    const invalidFileRes = parseOtherAssessmentResultsSpreadsheet(
+      new Uint8Array([1, 2, 3, 4]),
+      'VAK',
+      students,
+    );
+    assert.equal(invalidFileRes.matched.length, 0);
+    assert.ok(invalidFileRes.skippedReasons.length >= 1);
+  } finally {
     raw.close();
   }
 });

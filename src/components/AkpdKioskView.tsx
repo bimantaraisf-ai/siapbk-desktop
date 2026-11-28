@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { CheckCircle2, Lock, Monitor, ShieldCheck } from 'lucide-react';
 import { Modal, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
+import { buildDuplicateNameClassSet, formatStudentOptionLabel } from '../lib/bkLogic';
 import { verifyPin } from '../lib/security';
 import type { AkpdQuestionRow, Student } from '../types/models';
 
@@ -45,6 +46,10 @@ export function AkpdKioskView({
   const classStudents = useMemo(
     () => activeStudents.filter((s) => s.class_name === selectedClass),
     [activeStudents, selectedClass],
+  );
+  const dupNameClassSet = useMemo(
+    () => buildDuplicateNameClassSet(activeStudents),
+    [activeStudents],
   );
 
   const domains: Array<'Pribadi' | 'Sosial' | 'Belajar' | 'Karier'> = [
@@ -168,7 +173,7 @@ export function AkpdKioskView({
                   <option value={0}>-- Pilih nama kamu --</option>
                   {classStudents.map((st) => (
                     <option key={st.id} value={st.id}>
-                      {st.full_name}
+                      {formatStudentOptionLabel(st, dupNameClassSet, { includeClass: false })}
                     </option>
                   ))}
                 </select>

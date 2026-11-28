@@ -41,13 +41,21 @@ import {
   importStudentsBatch,
   saveStudent,
   updateConfirmStudentDeletePref,
+  updateStudentInterventionStatus,
 } from '../db/queries';
 import {
+  INTERVENTION_STATUS_OPTIONS,
   analyzeSociometry,
+  buildDuplicateNameClassSet,
   buildWhatsAppUrl,
   fillWhatsAppTemplate,
   formatStudentReportWhatsApp,
+  getVisibleStudentBadges,
   inferCohortYear,
+  normalizeClassToken,
+  normalizeInterventionStatus,
+  normalizeStudentNameToken,
+  summarizeStudentAkpdResponse,
 } from '../lib/bkLogic';
 import { buildStudentTemplateXlsxBytes, parseStudentsSpreadsheet } from '../lib/excel';
 import { buildStudentReportPdfBytes } from '../lib/exporters';
@@ -61,10 +69,12 @@ import type {
   SociometryChoice,
   Student,
   Student360Detail,
+  StudentInterventionStatus,
 } from '../types/models';
 
 const EMPTY_FORM: Omit<Student, 'id' | 'created_at' | 'updated_at'> = {
   nisn: '',
+  nis: '',
   full_name: '',
   gender: 'L',
   class_name: '',
@@ -78,6 +88,13 @@ const EMPTY_FORM: Omit<Student, 'id' | 'created_at' | 'updated_at'> = {
   is_kip: 0,
   risk_flag: 0,
   status: 'Aktif',
+};
+
+const DOMAIN_BAR_STYLES: Record<string, { bar: string; badge: string }> = {
+  Pribadi: { bar: 'bg-[#0F766E]', badge: 'border-teal-200 bg-teal-50 text-[#0F766E]' },
+  Sosial: { bar: 'bg-[#1D4ED8]', badge: 'border-blue-200 bg-blue-50 text-[#1D4ED8]' },
+  Belajar: { bar: 'bg-[#B45309]', badge: 'border-amber-200 bg-amber-50 text-[#B45309]' },
+  Karier: { bar: 'bg-[#6D28D9]', badge: 'border-violet-200 bg-violet-50 text-[#6D28D9]' },
 };
 
 type Profile360Tab = 'ringkasan' | 'asesmen' | 'konseling' | 'panggilan' | 'perilaku';
@@ -138,6 +155,7 @@ export function StudentsPage({
   const [detail360, setDetail360] = useState<Student360Detail | null>(null);
   const [detailTab, setDetailTab] = useState<Profile360Tab>('ringkasan');
   const [copiedSummary, setCopiedSummary] = useState(false);
+  const [savingIntervention, setSavingIntervention] = useState(false);
 
   const [waStudent, setWaStudent] = useState<Student | null>(null);
   const [waTemplateId, setWaTemplateId] = useState(WHATSAPP_TEMPLATES[0].id);
@@ -151,15 +169,20 @@ export function StudentsPage({
   const [deleting, setDeleting] = useState(false);
 
   const [wifiSyncOpen, setWifiSyncOpen] = useState(false);
+  const [importNotice, setImportNotice] = useState<{
+    ambiguousCount: number;
+    ambiguousRows: string[];
+    duplicateNamesInFile: string[];
+  } | null>(null);
+
+  const duplicateNameClassSet = useMemo(
+    () => buildDuplicateNameClassSet(students),
+    [students],
+  );
 
   const warningByStudent = useMemo(
     () => new Map(warnings.map((w) => [w.student.id, w])),
     [warnings],
-  );
-
-  const questionById = useMemo(
-    () => new Map(questions.map((q) => [q.id, q])),
-    [questions],
   );
 
   const viewStudents = useMemo(() => {
@@ -201,6 +224,7 @@ export function StudentsPage({
       return (
         s.full_name.toLowerCase().includes(q) ||
         s.nisn.toLowerCase().includes(q) ||
+        (s.nis ?? '').toLowerCase().includes(q) ||
         s.class_name.toLowerCase().includes(q) ||
         resolveStudentCohort(s).includes(q) ||
         s.parent_name.toLowerCase().includes(q)
@@ -268,12 +292,54 @@ export function StudentsPage({
       }
       const res = await importStudentsBatch(db, rows);
       await onReload();
-      notify(
-        'success',
-        `Impor selesai: ${res.inserted} siswa ditambahkan, ${res.updated} diperbarui, ${res.skipped} dilewati.`,
-      );
+      if (res.ambiguousCount > 0 || res.duplicateNamesInFile.length > 0) {
+        setImportNotice({
+          ambiguousCount: res.ambiguousCount,
+          ambiguousRows: res.ambiguousRows,
+          duplicateNamesInFile: res.duplicateNamesInFile,
+        });
+        notify(
+          'info',
+          `Impor selesai (${res.inserted} baru, ${res.updated} diperbarui, ${res.skipped} dilewati). Periksa peringatan nama sama/ambigu.`,
+        );
+      } else {
+        setImportNotice(null);
+        notify(
+          'success',
+          `Impor selesai: ${res.inserted} siswa ditambahkan, ${res.updated} diperbarui, ${res.skipped} dilewati.`,
+        );
+      }
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal mengimpor file spreadsheet.');
+      notify('error', err instanceof Error ? err.message : 'Gagal mengimpor berkas Excel/CSV.');
+    }
+  }
+
+  async function handleChangeInterventionStatus(nextStatus: StudentInterventionStatus) {
+    if (!detail360?.student) return;
+    setSavingIntervention(true);
+    try {
+      const updatedAt = await updateStudentInterventionStatus(db, detail360.student.id, nextStatus);
+      setDetail360((prev) =>
+        prev?.student
+          ? {
+              ...prev,
+              student: {
+                ...prev.student,
+                intervention_status: nextStatus,
+                intervention_updated_at: updatedAt,
+              },
+            }
+          : prev,
+      );
+      await onReload();
+      const label =
+        INTERVENTION_STATUS_OPTIONS.find((opt) => opt.value === nextStatus)?.label ??
+        'Tidak Ada Intervensi';
+      notify('success', `Status intervensi siswa diperbarui: ${label}.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal menyimpan status intervensi siswa.');
+    } finally {
+      setSavingIntervention(false);
     }
   }
 
@@ -365,7 +431,7 @@ export function StudentsPage({
     if (!text) return;
     void navigator.clipboard.writeText(text).then(() => {
       setCopiedSummary(true);
-      notify('success', 'Ringkasan laporan siswa disalin ke clipboard.');
+      notify('success', 'Ringkasan laporan siswa disalin ke papan klip.');
       setTimeout(() => setCopiedSummary(false), 1800);
     });
   }
@@ -555,6 +621,36 @@ export function StudentsPage({
         </div>
       </Card>
 
+      {importNotice && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <p className="font-semibold">Peringatan Identitas Siswa Saat Impor</p>
+              {importNotice.duplicateNamesInFile.length > 0 && (
+                <p>
+                  Ditemukan nama + kelas sama dalam berkas ({importNotice.duplicateNamesInFile.slice(0, 5).join(', ')}
+                  {importNotice.duplicateNamesInFile.length > 5 ? ', ...' : ''}) — sistem memisahkan lewat NISN/NIS.
+                </p>
+              )}
+              {importNotice.ambiguousCount > 0 && (
+                <p>
+                  {importNotice.ambiguousCount} baris dilewati agar tidak menimpa siswa lain karena nama+kelas sama tanpa NISN/NIS:{' '}
+                  {importNotice.ambiguousRows.slice(0, 5).join(', ')}
+                  {importNotice.ambiguousRows.length > 5 ? ', ...' : ''}.
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setImportNotice(null)}
+              className="shrink-0 font-semibold text-amber-800 hover:underline"
+            >
+              Tutup
+            </button>
+          </div>
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <EmptyState
           icon={<Users className="h-6 w-6" />}
@@ -593,12 +689,25 @@ export function StudentsPage({
                 {filtered.map((s) => {
                   const warn = warningByStudent.get(s.id);
                   const cohort = resolveStudentCohort(s);
+                  const isDupTwin = duplicateNameClassSet.has(
+                    `${normalizeStudentNameToken(s.full_name)}|${normalizeClassToken(s.class_name)}`,
+                  );
                   return (
                     <tr key={s.id} className="hover:bg-slate-50/70">
                       <td className="px-4 py-3">
-                        <p className="font-semibold text-[#0F172A]">{s.full_name}</p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-semibold text-[#0F172A]">{s.full_name}</p>
+                          {isDupTwin && (
+                            <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                              Nama kembar
+                            </span>
+                          )}
+                        </div>
                         <p className="text-xs text-[#64748B] tabular-nums">
-                          {s.nisn ? `NISN ${s.nisn}` : 'Tanpa NISN'} • {s.gender === 'P' ? 'Perempuan' : 'Laki-laki'}
+                          {s.nisn ? `NISN ${s.nisn}` : 'Tanpa NISN'}
+                          {s.nis ? ` • NIS ${s.nis}` : ''}
+                          {isDupTwin && !s.nisn && !s.nis ? ` • ID #${s.id}` : ''}
+                          {' '}• {s.gender === 'P' ? 'Perempuan' : 'Laki-laki'}
                         </p>
                       </td>
                       <td className="px-4 py-3">
@@ -617,19 +726,15 @@ export function StudentsPage({
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap gap-1.5">
-                          {warn ? (
+                          {getVisibleStudentBadges(s, warn).map((badge) => (
                             <StatusBadge
-                              tone={warn.severity === 'high' ? 'danger' : 'warning'}
-                              icon={<AlertTriangle className="h-3 w-3" />}
+                              key={`${badge.kind}-${badge.label}`}
+                              tone={badge.tone}
+                              icon={badge.kind === 'ews' ? <AlertTriangle className="h-3 w-3" /> : undefined}
                             >
-                              {warn.severity === 'high' ? 'EWS Tinggi' : 'EWS Pantau'}
+                              {badge.label}
                             </StatusBadge>
-                          ) : (
-                            <StatusBadge tone={s.status === 'Aktif' ? 'success' : 'neutral'}>
-                              {s.status}
-                            </StatusBadge>
-                          )}
-                          {s.is_kip === 1 && <StatusBadge tone="teal">KIP</StatusBadge>}
+                          ))}
                         </div>
                         {warn && (
                           <p className="mt-1 max-w-xs text-[11px] text-[#B91C1C]">
@@ -666,6 +771,7 @@ export function StudentsPage({
                               setEditingId(s.id);
                               setForm({
                                 nisn: s.nisn,
+                                nis: s.nis ?? '',
                                 full_name: s.full_name,
                                 gender: s.gender,
                                 class_name: s.class_name,
@@ -773,14 +879,25 @@ export function StudentsPage({
                 onChange={(e) => setForm({ ...form, full_name: e.target.value })}
               />
             </div>
-            <div>
-              <label htmlFor="st-nisn" className={labelCls}>NISN</label>
-              <input
-                id="st-nisn"
-                className={`${inputCls} tabular-nums`}
-                value={form.nisn}
-                onChange={(e) => setForm({ ...form, nisn: e.target.value })}
-              />
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label htmlFor="st-nisn" className={labelCls}>NISN</label>
+                <input
+                  id="st-nisn"
+                  className={`${inputCls} tabular-nums`}
+                  value={form.nisn}
+                  onChange={(e) => setForm({ ...form, nisn: e.target.value })}
+                />
+              </div>
+              <div>
+                <label htmlFor="st-nis" className={labelCls}>NIS / NIPD</label>
+                <input
+                  id="st-nis"
+                  className={`${inputCls} tabular-nums`}
+                  value={form.nis ?? ''}
+                  onChange={(e) => setForm({ ...form, nis: e.target.value })}
+                />
+              </div>
             </div>
             <div>
               <label htmlFor="st-class" className={labelCls}>Kelas / Rombel *</label>
@@ -934,9 +1051,26 @@ export function StudentsPage({
                     <StatusBadge tone={detail360.student.status === 'Aktif' ? 'success' : 'neutral'}>
                       {detail360.student.status}
                     </StatusBadge>
+                    {warningByStudent.get(detail360.student.id) && (
+                      <StatusBadge
+                        tone={warningByStudent.get(detail360.student.id)!.severity === 'high' ? 'danger' : 'warning'}
+                        icon={<AlertTriangle className="h-3 w-3" />}
+                      >
+                        {warningByStudent.get(detail360.student.id)!.severity === 'high' ? 'EWS Tinggi' : 'EWS Pantau'}
+                      </StatusBadge>
+                    )}
+                    {normalizeInterventionStatus(detail360.student.intervention_status) === 'in_progress' && (
+                      <StatusBadge tone="warning">Sedang Intervensi</StatusBadge>
+                    )}
+                    {normalizeInterventionStatus(detail360.student.intervention_status) === 'completed' && (
+                      <StatusBadge tone="teal">Intervensi Selesai</StatusBadge>
+                    )}
+                    {duplicateNameClassSet.has(
+                      `${normalizeStudentNameToken(detail360.student.full_name)}|${normalizeClassToken(detail360.student.class_name)}`,
+                    ) && <StatusBadge tone="warning">Nama Kembar di Kelas</StatusBadge>}
                   </div>
                   <p className="mt-1 text-xs text-[#475569] tabular-nums">
-                    NISN: {detail360.student.nisn || '-'} • {detail360.student.birth_place_date || 'TTL belum diisi'} • Orang Tua/Wali: {detail360.student.parent_name || '-'} ({detail360.student.parent_phone || '-'})
+                    NISN: {detail360.student.nisn || '-'} • NIS: {detail360.student.nis || '-'} • {detail360.student.birth_place_date || 'TTL belum diisi'} • Orang Tua/Wali: {detail360.student.parent_name || '-'} ({detail360.student.parent_phone || '-'})
                   </p>
                 </div>
 
@@ -975,10 +1109,60 @@ export function StudentsPage({
 
             {warningByStudent.get(detail360.student.id) && (
               <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-3 text-xs text-[#991B1B]">
-                <p className="font-semibold">Status Early Warning Aktif:</p>
+                <p className="font-semibold">Peringatan Dini (EWS) Aktif:</p>
                 <p className="mt-1">{warningByStudent.get(detail360.student.id)!.reasons.join(' • ')}</p>
               </div>
             )}
+
+            {/* Kontrol Status Intervensi BK */}
+            <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="font-semibold text-[#0F172A]">Status Intervensi Layanan BK</p>
+                  <p className="mt-0.5 text-[11px] text-[#64748B]">
+                    Bawaan tanpa lencana tabel untuk siswa tanpa tindak lanjut; ubah saat siswa didampingi atau telah tuntas.
+                  </p>
+                </div>
+                {detail360.student.intervention_updated_at && (
+                  <span className="text-[11px] text-[#64748B] tabular-nums">
+                    Diperbarui: {detail360.student.intervention_updated_at.slice(0, 16)}
+                  </span>
+                )}
+              </div>
+              <div
+                role="group"
+                aria-label="Pilih Status Intervensi Siswa"
+                className="mt-2.5 flex flex-wrap gap-2"
+              >
+                {INTERVENTION_STATUS_OPTIONS.map((opt) => {
+                  const currentIntv = normalizeInterventionStatus(detail360.student?.intervention_status);
+                  const active = currentIntv === opt.value;
+                  const activeStyle =
+                    opt.value === 'in_progress'
+                      ? 'border-[#D97706] bg-[#FFFBEB] text-[#92400E] ring-1 ring-[#F59E0B]'
+                      : opt.value === 'completed'
+                        ? 'border-[#0F766E] bg-[#F0FDFA] text-[#0F766E] ring-1 ring-[#0F766E]'
+                        : 'border-[#334155] bg-[#0F172A] text-white';
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={savingIntervention}
+                      aria-pressed={active}
+                      title={opt.description}
+                      onClick={() => void handleChangeInterventionStatus(opt.value)}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-60 ${
+                        active
+                          ? activeStyle
+                          : 'border-[#CBD5E1] bg-white text-[#334155] hover:bg-slate-50'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             {/* Navigasi Tab Profil 360° */}
             <div className="flex flex-wrap gap-1.5 border-b border-[#E2E8F0] pb-2">
@@ -1092,39 +1276,90 @@ export function StudentsPage({
                   ) : (
                     <div className="mt-2.5 space-y-3 text-xs">
                       {detail360.akpdResponses.map((r) => {
-                        const checkedIds = parseJsonSafe<string[]>(r.answers_json, []);
+                        const summary = summarizeStudentAkpdResponse(r, questions);
+                        const prioritizedDomains = summary.domains
+                          .filter((d) => d.score > 0 || d.items.length > 0)
+                          .slice()
+                          .sort((a, b) => b.score - a.score);
                         return (
-                          <div key={r.id} className="rounded-lg border border-slate-200 bg-[#F8FAFC] p-3">
+                          <div key={r.id} className="space-y-3 rounded-lg border border-slate-200 bg-[#F8FAFC] p-3">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <span className="font-semibold text-[#0F766E]">
                                 Tahun Ajaran {r.academic_year} {r.package_key ? `(${r.package_key})` : ''}
                               </span>
-                              <span className="text-[#64748B]">{r.submitted_at.slice(0, 10)}</span>
+                              <span className="text-[#64748B] tabular-nums">
+                                Total {summary.totalScore} butir • {r.submitted_at.slice(0, 10)}
+                              </span>
                             </div>
-                            <p className="mt-1 font-medium text-[#0F172A] tabular-nums">
-                              Pribadi: {r.score_pribadi} • Sosial: {r.score_sosial} • Belajar: {r.score_belajar} • Karier: {r.score_karier}
-                            </p>
-                            {checkedIds.length > 0 && (
-                              <div className="mt-2 max-h-40 overflow-y-auto rounded border border-slate-200 bg-white p-2">
-                                <p className="mb-1 text-[11px] font-semibold text-[#475569]">
-                                  Butir Kebutuhan yang Dipilih ({checkedIds.length} item):
-                                </p>
-                                <ul className="space-y-1 text-[11px] text-[#334155]">
-                                  {checkedIds.map((qid) => {
-                                    const q = questionById.get(qid);
-                                    return (
-                                      <li key={qid}>
-                                        {q ? (
-                                          <span>
-                                            <strong>[{q.domain} #{q.item_number}]</strong> {q.statement}
+
+                            {/* Diagram Batang Horizontal 4 Bidang */}
+                            <div className="space-y-2 rounded-lg border border-slate-200 bg-white p-3">
+                              {summary.domains.map((d) => {
+                                const style = DOMAIN_BAR_STYLES[d.domain] ?? DOMAIN_BAR_STYLES.Pribadi;
+                                const barPct = d.score > 0 ? Math.max(4, d.sharePercent) : 0;
+                                return (
+                                  <div key={d.domain} className="space-y-1">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="font-semibold text-[#0F172A]">{d.domain}</span>
+                                        {d.isTop && (
+                                          <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${style.badge}`}>
+                                            Prioritas
                                           </span>
-                                        ) : (
-                                          <span>Butir {qid}</span>
                                         )}
-                                      </li>
-                                    );
-                                  })}
-                                </ul>
+                                      </div>
+                                      <span className="font-medium text-[#334155] tabular-nums">
+                                        {d.score} butir ({d.sharePercent}%)
+                                        {d.domainQuestionCount > 0 ? ` dari ${d.domainQuestionCount} soal` : ''}
+                                      </span>
+                                    </div>
+                                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                                      <div
+                                        className={`h-full rounded-full transition-all ${style.bar}`}
+                                        style={{ width: `${Math.min(100, barPct)}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {prioritizedDomains.length > 0 && (
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                {prioritizedDomains.map((d) => {
+                                  const style = DOMAIN_BAR_STYLES[d.domain] ?? DOMAIN_BAR_STYLES.Pribadi;
+                                  return (
+                                    <div
+                                      key={d.domain}
+                                      className="rounded-lg border border-slate-200 bg-white p-2.5"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${style.badge}`}>
+                                          {d.domain}{d.isTop ? ' • Utama' : ''}
+                                        </span>
+                                        <span className="text-[11px] font-medium text-[#475569] tabular-nums">
+                                          {d.score} butir
+                                        </span>
+                                      </div>
+                                      {d.items.length > 0 ? (
+                                        <ul className="mt-2 max-h-32 space-y-1 overflow-y-auto text-[11px] leading-snug text-[#334155]">
+                                          {d.items.map((it) => (
+                                            <li key={it.id} className="flex gap-1.5">
+                                              <span className="shrink-0 font-mono text-[10px] text-[#64748B]">
+                                                {it.itemNumber ? `#${it.itemNumber}` : '•'}
+                                              </span>
+                                              <span>{it.statement}</span>
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      ) : (
+                                        <p className="mt-1.5 text-[11px] text-[#64748B]">
+                                          Tercatat {d.score} butir kebutuhan bidang {d.domain.toLowerCase()}.
+                                        </p>
+                                      )}
+                                    </div>
+                                  );
+                                })}
                               </div>
                             )}
                           </div>
@@ -1404,7 +1639,7 @@ export function StudentsPage({
                 type="button"
                 onClick={() => {
                   void navigator.clipboard.writeText(waText);
-                  notify('info', 'Teks pesan disalin ke clipboard.');
+                  notify('info', 'Teks pesan disalin ke papan klip.');
                 }}
                 className={btnSecondary}
               >

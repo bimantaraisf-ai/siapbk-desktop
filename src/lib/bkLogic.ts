@@ -28,7 +28,73 @@ import type {
   SociometrySession,
   Student,
   Student360Detail,
+  StudentInterventionStatus,
 } from '../types/models';
+
+export const INTERVENTION_STATUS_OPTIONS: Array<{
+  value: StudentInterventionStatus;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: 'none',
+    label: 'Tidak Ada Intervensi',
+    description: 'Status bawaan bagi siswa tanpa catatan tindak lanjut khusus.',
+  },
+  {
+    value: 'in_progress',
+    label: 'Sedang Intervensi',
+    description: 'Siswa sedang menjalani pendampingan, konseling, atau pemantauan aktif.',
+  },
+  {
+    value: 'completed',
+    label: 'Intervensi Selesai',
+    description: 'Rangkaian pendampingan telah tuntas dan kondisi siswa membaik.',
+  },
+];
+
+export function normalizeInterventionStatus(raw?: string | null): StudentInterventionStatus {
+  if (raw === 'in_progress' || raw === 'completed') return raw;
+  return 'none';
+}
+
+export function getVisibleStudentBadges(
+  student: Pick<Student, 'status' | 'is_kip' | 'intervention_status'>,
+  warning?: Pick<EarlyWarningItem, 'severity'>,
+): Array<{
+  kind: 'status' | 'ews' | 'intervention' | 'kip';
+  label: string;
+  tone: 'success' | 'neutral' | 'danger' | 'warning' | 'teal';
+}> {
+  const badges: Array<{
+    kind: 'status' | 'ews' | 'intervention' | 'kip';
+    label: string;
+    tone: 'success' | 'neutral' | 'danger' | 'warning' | 'teal';
+  }> = [
+    {
+      kind: 'status',
+      label: student.status,
+      tone: student.status === 'Aktif' ? 'success' : 'neutral',
+    },
+  ];
+  if (warning) {
+    badges.push({
+      kind: 'ews',
+      label: warning.severity === 'high' ? 'EWS Tinggi' : 'EWS Pantau',
+      tone: warning.severity === 'high' ? 'danger' : 'warning',
+    });
+  }
+  const intv = normalizeInterventionStatus(student.intervention_status);
+  if (intv === 'in_progress') {
+    badges.push({ kind: 'intervention', label: 'Sedang Intervensi', tone: 'warning' });
+  } else if (intv === 'completed') {
+    badges.push({ kind: 'intervention', label: 'Intervensi Selesai', tone: 'teal' });
+  }
+  if (student.is_kip === 1) {
+    badges.push({ kind: 'kip', label: 'KIP', tone: 'teal' });
+  }
+  return badges;
+}
 
 export interface AkpdDomainScores {
   pribadi: number;
@@ -177,6 +243,130 @@ export function computeAkpdScores(answerIds: string[], questions: AkpdQuestionRo
     else if (q.domain === 'Karier') scores.karier += 1;
   }
   return scores;
+}
+
+export const AKPD_SERVICE_DOMAINS: readonly ServiceDomain[] = ['Pribadi', 'Sosial', 'Belajar', 'Karier'];
+
+export interface StudentAkpdDomainSummary {
+  domain: ServiceDomain;
+  score: number;
+  domainQuestionCount: number;
+  sharePercent: number;
+  saturationPercent: number | null;
+  isTop: boolean;
+  items: Array<{ id: string; itemNumber?: number; statement: string }>;
+}
+
+export interface StudentAkpdSummary {
+  checkedIds: string[];
+  totalScore: number;
+  topDomains: ServiceDomain[];
+  domains: StudentAkpdDomainSummary[];
+}
+
+function truncateText(text: string, maxChars: number): string {
+  const clean = text.trim().replace(/\s+/g, ' ');
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+export function summarizeStudentAkpdResponse(
+  response: AkpdResponse,
+  questions: AkpdQuestionRow[] = [],
+): StudentAkpdSummary {
+  let checkedIds: string[] = [];
+  try {
+    const parsed = JSON.parse(response.answers_json);
+    if (Array.isArray(parsed)) checkedIds = Array.from(new Set(parsed.map(String)));
+  } catch {
+    checkedIds = [];
+  }
+
+  const qMap = new Map(questions.map((q) => [q.id, q]));
+  const inferredPkg =
+    response.package_key ||
+    checkedIds.map((id) => qMap.get(id)?.package_key).find((k): k is string => Boolean(k)) ||
+    '';
+  const pkgQuestions = inferredPkg
+    ? questions.filter((q) => q.package_key === inferredPkg)
+    : questions;
+
+  const itemsByDomain: Record<ServiceDomain, Array<{ id: string; itemNumber?: number; statement: string }>> = {
+    Pribadi: [],
+    Sosial: [],
+    Belajar: [],
+    Karier: [],
+  };
+  for (const qid of checkedIds) {
+    const q = qMap.get(qid);
+    if (!q) continue;
+    itemsByDomain[q.domain].push({
+      id: qid,
+      itemNumber: q.item_number,
+      statement: q.statement,
+    });
+  }
+  for (const domain of AKPD_SERVICE_DOMAINS) {
+    itemsByDomain[domain].sort((a, b) => (a.itemNumber ?? 9999) - (b.itemNumber ?? 9999));
+  }
+
+  const scoreMap: Record<ServiceDomain, number> = {
+    Pribadi: response.score_pribadi || 0,
+    Sosial: response.score_sosial || 0,
+    Belajar: response.score_belajar || 0,
+    Karier: response.score_karier || 0,
+  };
+  const totalScore = AKPD_SERVICE_DOMAINS.reduce((sum, d) => sum + scoreMap[d], 0);
+  const maxScore = Math.max(0, ...AKPD_SERVICE_DOMAINS.map((d) => scoreMap[d]));
+
+  const domains: StudentAkpdDomainSummary[] = AKPD_SERVICE_DOMAINS.map((domain) => {
+    const score = scoreMap[domain];
+    const domainQuestionCount = pkgQuestions.filter((q) => q.domain === domain).length;
+    return {
+      domain,
+      score,
+      domainQuestionCount,
+      sharePercent: totalScore > 0 ? Math.round((score / totalScore) * 100) : 0,
+      saturationPercent:
+        domainQuestionCount > 0 ? Math.round((score / domainQuestionCount) * 100) : null,
+      isTop: maxScore > 0 && score === maxScore,
+      items: itemsByDomain[domain],
+    };
+  });
+
+  return {
+    checkedIds,
+    totalScore,
+    topDomains: domains.filter((d) => d.isTop).map((d) => d.domain),
+    domains,
+  };
+}
+
+export function formatAkpdSummaryLines(
+  summary: StudentAkpdSummary,
+  options?: { maxItemsPerDomain?: number; maxStatementChars?: number },
+): string[] {
+  const maxItemsPerDomain = options?.maxItemsPerDomain ?? 2;
+  const maxStatementChars = options?.maxStatementChars ?? 64;
+  const activeDomains = summary.domains
+    .filter((d) => d.score > 0 || d.items.length > 0)
+    .slice()
+    .sort((a, b) => b.score - a.score);
+
+  if (activeDomains.length === 0) {
+    return ['Belum ada butir kebutuhan spesifik yang dipilih.'];
+  }
+
+  return activeDomains.map((d) => {
+    const priorityTag = d.isTop ? ' • Prioritas' : '';
+    const header = `• ${d.domain} (${d.score} butir, ${d.sharePercent}%${priorityTag})`;
+    if (d.items.length === 0) return header;
+    const shown = d.items
+      .slice(0, maxItemsPerDomain)
+      .map((it) => `${it.itemNumber ? `#${it.itemNumber} ` : ''}${truncateText(it.statement, maxStatementChars)}`);
+    const extraCount = d.items.length - shown.length;
+    return `${header}: ${shown.join('; ')}${extraCount > 0 ? ` (+${extraCount} butir lainnya)` : ''}`;
+  });
 }
 
 export function analyzeAkpdClass(
@@ -1380,4 +1570,164 @@ export function formatStudentReportWhatsApp(
     `Apabila Bapak/Ibu memerlukan koordinasi lanjutan, silakan membalas pesan ini atau menghubungi Guru BK (*${school.counselor_name || 'Tim BK'}*). Terima kasih atas kerja sama Bapak/Ibu.`,
   );
   return lines.join('\n');
+}
+
+export function normalizeStudentNameToken(name: string): string {
+  return name.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+export function normalizeClassToken(className: string): string {
+  return className.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+export function buildDuplicateNameClassSet(
+  items: Array<Pick<Student, 'full_name' | 'class_name'>>,
+): Set<string> {
+  const counts = new Map<string, number>();
+  for (const s of items) {
+    const k = `${normalizeStudentNameToken(s.full_name)}|${normalizeClassToken(s.class_name)}`;
+    if (k !== '|') counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  const dupes = new Set<string>();
+  for (const [k, cnt] of counts.entries()) {
+    if (cnt >= 2) dupes.add(k);
+  }
+  return dupes;
+}
+
+export function getStudentIdentityBadge(
+  student: Pick<Student, 'id' | 'nisn' | 'nis'>,
+  forceIdFallback = false,
+): string {
+  const nisn = (student.nisn ?? '').trim();
+  if (nisn) return `NISN ${nisn}`;
+  const nis = (student.nis ?? '').trim();
+  if (nis) return `NIS ${nis}`;
+  return forceIdFallback ? `ID #${student.id}` : '';
+}
+
+export function formatStudentOptionLabel(
+  student: Pick<Student, 'id' | 'nisn' | 'nis' | 'full_name' | 'class_name'>,
+  duplicateNameClassSet?: Set<string>,
+  options?: { includeClass?: boolean },
+): string {
+  const includeClass = options?.includeClass ?? true;
+  const key = `${normalizeStudentNameToken(student.full_name)}|${normalizeClassToken(student.class_name)}`;
+  const isDuplicate = duplicateNameClassSet ? duplicateNameClassSet.has(key) : false;
+  const idTag = getStudentIdentityBadge(student, isDuplicate);
+  if (includeClass) {
+    return idTag
+      ? `${student.full_name} (${student.class_name} • ${idTag})`
+      : `${student.full_name} (${student.class_name})`;
+  }
+  return idTag ? `${student.full_name} (${idTag})` : student.full_name;
+}
+
+export interface StudentIdentityLookupInput {
+  nisn?: string;
+  nis?: string;
+  fullName?: string;
+  className?: string;
+}
+
+export type StudentMatchResolution =
+  | { kind: 'matched'; student: Student; matchedBy: 'nisn' | 'nis' | 'name_class' | 'name_only' }
+  | { kind: 'ambiguous'; candidates: Student[]; reason: string }
+  | { kind: 'unmatched' };
+
+export function resolveStudentMatch(
+  input: StudentIdentityLookupInput,
+  students: Student[],
+  options?: { allowNameOnlyFallback?: boolean; allowBackfillBlankIds?: boolean },
+): StudentMatchResolution {
+  const cleanNisn = (input.nisn ?? '').trim();
+  const cleanNis = (input.nis ?? '').trim();
+  const normName = normalizeStudentNameToken(input.fullName ?? '');
+  const normClass = normalizeClassToken(input.className ?? '');
+
+  // Prioritas 1: NISN persis
+  if (cleanNisn) {
+    const byNisn = students.filter((s) => s.nisn.trim() === cleanNisn);
+    if (byNisn.length === 1) {
+      return { kind: 'matched', student: byNisn[0], matchedBy: 'nisn' };
+    }
+    if (byNisn.length > 1) {
+      return { kind: 'ambiguous', candidates: byNisn, reason: `Ditemukan beberapa siswa dengan NISN ${cleanNisn}` };
+    }
+  }
+
+  // Prioritas 2: NIS/NIPD persis (tanpa konflik NISN berbeda)
+  if (cleanNis) {
+    const byNis = students.filter((s) => {
+      const sNis = (s.nis ?? '').trim();
+      if (!sNis || sNis !== cleanNis) return false;
+      const sNisn = s.nisn.trim();
+      return !cleanNisn || !sNisn || sNisn === cleanNisn;
+    });
+    if (byNis.length === 1) {
+      return { kind: 'matched', student: byNis[0], matchedBy: 'nis' };
+    }
+    if (byNis.length > 1) {
+      return { kind: 'ambiguous', candidates: byNis, reason: `Ditemukan beberapa siswa dengan NIS ${cleanNis}` };
+    }
+  }
+
+  const hasExplicitId = Boolean(cleanNisn || cleanNis);
+  if (hasExplicitId && !options?.allowBackfillBlankIds) {
+    return { kind: 'unmatched' };
+  }
+
+  // Prioritas 3: cadangan nama + kelas
+  if (normName && normClass) {
+    const exactNameClass = students.filter(
+      (s) =>
+        normalizeStudentNameToken(s.full_name) === normName &&
+        normalizeClassToken(s.class_name) === normClass,
+    );
+    const compatible = exactNameClass.filter((s) => {
+      const sNisn = s.nisn.trim();
+      const sNis = (s.nis ?? '').trim();
+      if (cleanNisn && sNisn && sNisn !== cleanNisn) return false;
+      if (cleanNis && sNis && sNis !== cleanNis) return false;
+      return true;
+    });
+
+    if (compatible.length === 1) {
+      if (!hasExplicitId && exactNameClass.length > 1) {
+        return {
+          kind: 'ambiguous',
+          candidates: exactNameClass,
+          reason: `Nama kembar "${input.fullName}" di kelas ${input.className} tanpa NISN/NIS`,
+        };
+      }
+      if (hasExplicitId && (compatible[0].nisn.trim() || (compatible[0].nis ?? '').trim())) {
+        return { kind: 'unmatched' };
+      }
+      return { kind: 'matched', student: compatible[0], matchedBy: 'name_class' };
+    }
+    if (compatible.length > 1) {
+      return {
+        kind: 'ambiguous',
+        candidates: compatible,
+        reason: `Terdapat ${compatible.length} siswa bernama "${input.fullName}" di kelas ${input.className} tanpa pembeda NISN/NIS`,
+      };
+    }
+    return { kind: 'unmatched' };
+  }
+
+  if (options?.allowNameOnlyFallback && normName && !normClass && !hasExplicitId) {
+    const byName = students.filter((s) => normalizeStudentNameToken(s.full_name) === normName);
+    if (byName.length === 1) {
+      return { kind: 'matched', student: byName[0], matchedBy: 'name_only' };
+    }
+    if (byName.length > 1) {
+      return {
+        kind: 'ambiguous',
+        candidates: byName,
+        reason: `Terdapat ${byName.length} siswa bernama "${input.fullName}" tanpa kelas atau NISN/NIS`,
+      };
+    }
+  }
+
+  return { kind: 'unmatched' };
 }

@@ -140,7 +140,7 @@ export async function imageFileToPngDataUrl(file: File): Promise<string> {
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Kanvas browser tidak tersedia.');
+    if (!ctx) throw new Error('Pengolah gambar tidak tersedia.');
     ctx.drawImage(img, 0, 0, width, height);
     return canvas.toDataURL('image/png');
   } finally {

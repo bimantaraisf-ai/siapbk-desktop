@@ -1,6 +1,20 @@
 import * as XLSX from 'xlsx';
-import type { ByoiInstrumentType } from '../data/bkInstruments';
-import { inferCohortYear } from './bkLogic';
+import {
+  DCM_DEFAULT_DOMAINS,
+  type AumScaleCode,
+  type ByoiInstrumentType,
+} from '../data/bkInstruments';
+import {
+  buildManualRecapDetail,
+  inferCohortYear,
+  normalizeClassToken,
+  normalizeStudentNameToken,
+  resolveStudentMatch,
+  scoreAumPtsdlAssessment,
+  scoreDcmAssessment,
+  scoreRiasecAssessment,
+  scoreVakAssessment,
+} from './bkLogic';
 import type {
   AkpdQuestionRow,
   CustomInstrumentItemRow,
@@ -170,9 +184,33 @@ function inferGradeLevel(className: string, explicitGrade: string): string {
   return match ? match[1].toUpperCase() : '';
 }
 
+function extractNisnAndNis(row: Record<string, unknown>): { nisn: string; nis: string } {
+  const nisn = pickCol(row, ['nisn']);
+  const nis = pickCol(row, ['nis', 'nipd', 'nomor induk'], { excludeTerms: ['nisn'] });
+  return { nisn, nis };
+}
+
+function collectDuplicateNameClassLabels(
+  entries: Array<{ fullName: string; className: string }>,
+): string[] {
+  const map = new Map<string, { label: string; count: number }>();
+  for (const item of entries) {
+    const fn = item.fullName.trim();
+    const cl = item.className.trim();
+    if (!fn || !cl) continue;
+    const key = `${normalizeStudentNameToken(fn)}|${normalizeClassToken(cl)}`;
+    const prev = map.get(key);
+    map.set(key, { label: prev?.label ?? `${fn} (${cl})`, count: (prev?.count ?? 0) + 1 });
+  }
+  return Array.from(map.values())
+    .filter((v) => v.count >= 2)
+    .map((v) => `${v.label} ×${v.count}`);
+}
+
 export function buildStudentTemplateXlsxBytes(): Uint8Array {
   const headers = [
     'NISN',
+    'NIS / NIPD',
     'Nama Lengkap',
     'L/P',
     'Kelas',
@@ -187,6 +225,7 @@ export function buildStudentTemplateXlsxBytes(): Uint8Array {
   ];
   const sample = [
     '0081234567',
+    '26001',
     'Aulia Rahma Putri',
     'P',
     'X-A',
@@ -219,7 +258,7 @@ export function parseStudentsSpreadsheet(bytes: Uint8Array): StudentImportRow[] 
     const className = pickCol(row, ['kelas', 'rombel saat ini', 'rombel', 'rombongan belajar']);
     if (!fullName || !className) continue;
 
-    const nisn = pickCol(row, ['nisn', 'nipd', 'nis']);
+    const { nisn, nis } = extractNisnAndNis(row);
     const genderRaw = pickCol(row, ['l p', 'jenis kelamin', 'jk', 'gender']);
     const gradeRaw = pickCol(row, ['tingkat', 'tingkat pendidikan', 'fase']);
     const gradeLevel = inferGradeLevel(className, gradeRaw);
@@ -270,6 +309,7 @@ export function parseStudentsSpreadsheet(bytes: Uint8Array): StudentImportRow[] 
 
     parsed.push({
       nisn,
+      nis,
       full_name: fullName,
       gender: parseGender(genderRaw),
       class_name: className,
@@ -362,9 +402,10 @@ export function buildAkpdTemplateXlsxBytes(
   questions: AkpdQuestionRow[],
   students: Student[],
 ): Uint8Array {
-  const headers = ['NISN', 'Nama Siswa', 'Kelas', ...questions.map((q) => q.id)];
+  const headers = ['NISN', 'NIS', 'Nama Siswa', 'Kelas', ...questions.map((q) => q.id)];
   const sampleRows = (students.length > 0 ? students.slice(0, 5) : []).map((s) => [
     s.nisn,
+    s.nis ?? '',
     s.full_name,
     s.class_name,
     ...questions.map(() => ''),
@@ -372,6 +413,7 @@ export function buildAkpdTemplateXlsxBytes(
   if (sampleRows.length === 0) {
     sampleRows.push([
       '0081234567',
+      '26001',
       'Contoh Nama Siswa',
       'X-A',
       ...questions.map((_, idx) => (idx % 5 === 0 ? '1' : '')),
@@ -457,41 +499,61 @@ export function parseAkpdSpreadsheet(
 ): {
   matched: ParsedAkpdImportRow[];
   unmatchedNames: string[];
+  ambiguousNames: string[];
+  duplicateNameClassNames: string[];
   recognizedColumnsCount: number;
   warning?: string;
 } {
   const wb = XLSX.read(bytes, { type: 'array' });
   const sheetName = wb.SheetNames[0];
-  if (!sheetName) return { matched: [], unmatchedNames: [], recognizedColumnsCount: 0 };
+  if (!sheetName) {
+    return {
+      matched: [],
+      unmatchedNames: [],
+      ambiguousNames: [],
+      duplicateNameClassNames: [],
+      recognizedColumnsCount: 0,
+    };
+  }
   const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[sheetName], { defval: '' });
 
-  const byNisn = new Map(students.filter((s) => s.nisn.trim()).map((s) => [s.nisn.trim(), s]));
-  const byNameClass = new Map(
-    students.map((s) => [`${s.full_name.trim().toLowerCase()}|${s.class_name.trim().toLowerCase()}`, s]),
-  );
-  const byNameOnly = new Map(students.map((s) => [s.full_name.trim().toLowerCase(), s]));
   const validQuestionIds = new Set(questions.map((q) => q.id.toUpperCase()));
   const byNumber = new Map(questions.map((q) => [String(q.item_number), q.id]));
+
+  const fileIdentities: Array<{ fullName: string; className: string }> = [];
+  for (const row of rawRows) {
+    const fn = pickCol(row, ['nama siswa', 'nama lengkap', 'nama']);
+    const cl = pickCol(row, ['kelas', 'rombel']);
+    if (fn && cl) fileIdentities.push({ fullName: fn, className: cl });
+  }
+  const duplicateNameClassNames = collectDuplicateNameClassLabels(fileIdentities);
 
   const recognizedCols = new Set<string>();
   const matched: ParsedAkpdImportRow[] = [];
   const unmatchedNames: string[] = [];
+  const ambiguousNames: string[] = [];
 
   for (const row of rawRows) {
-    const nisn = pickCol(row, ['nisn', 'nipd', 'nis']);
+    const { nisn, nis } = extractNisnAndNis(row);
     const name = pickCol(row, ['nama siswa', 'nama lengkap', 'nama']);
     const className = pickCol(row, ['kelas', 'rombel']);
 
-    if (!nisn && !name) continue;
-    const student =
-      (nisn ? byNisn.get(nisn) : undefined) ??
-      (name && className ? byNameClass.get(`${name.toLowerCase()}|${className.toLowerCase()}`) : undefined) ??
-      (name ? byNameOnly.get(name.toLowerCase()) : undefined);
+    if (!nisn && !nis && !name) continue;
+    const resolution = resolveStudentMatch(
+      { nisn, nis, fullName: name, className },
+      students,
+      { allowNameOnlyFallback: !className },
+    );
 
-    if (!student) {
-      unmatchedNames.push(name || nisn);
+    if (resolution.kind === 'ambiguous') {
+      ambiguousNames.push(`${name || nisn || nis}${className ? ` (${className})` : ''}`);
       continue;
     }
+    if (resolution.kind === 'unmatched') {
+      unmatchedNames.push(`${name || nisn || nis}${className ? ` (${className})` : ''}`);
+      continue;
+    }
+    const student = resolution.student;
 
     const chosen = new Set<string>();
     for (const [colKey, val] of Object.entries(row)) {
@@ -531,8 +593,653 @@ export function parseAkpdSpreadsheet(
   return {
     matched,
     unmatchedNames,
+    ambiguousNames,
+    duplicateNameClassNames,
     recognizedColumnsCount: recognizedCols.size,
     warning,
+  };
+}
+
+function formatSheetTextColumns(sheet: XLSX.WorkSheet, colIndices: number[], totalRows: number) {
+  const rangeEnd = Math.max(totalRows, 25);
+  for (let r = 0; r <= rangeEnd; r += 1) {
+    for (const c of colIndices) {
+      const ref = XLSX.utils.encode_cell({ r, c });
+      const existing = sheet[ref] as XLSX.CellObject | undefined;
+      if (existing) {
+        existing.t = 's';
+        existing.v = String(existing.v ?? '');
+        existing.z = '@';
+      } else {
+        sheet[ref] = { t: 's', v: '', z: '@' };
+      }
+    }
+  }
+  const maxRef = XLSX.utils.decode_range(sheet['!ref'] ?? 'A1');
+  sheet['!ref'] = XLSX.utils.encode_range({
+    s: { r: 0, c: 0 },
+    e: { r: Math.max(maxRef.e.r, totalRows - 1), c: maxRef.e.c },
+  });
+}
+
+function getDcmDomainsForExcel(activeItems: CustomInstrumentItemRow[] = []): string[] {
+  const seen = new Set<string>();
+  const custom: string[] = [];
+  for (const item of activeItems) {
+    const label = (item.domain_label || item.domain_code || '').trim();
+    if (label && !seen.has(label.toLowerCase())) {
+      seen.add(label.toLowerCase());
+      custom.push(label);
+    }
+  }
+  return custom.length > 0 ? custom : [...DCM_DEFAULT_DOMAINS];
+}
+
+export function buildOtherAssessmentResultTemplateXlsxBytes(
+  type: ByoiInstrumentType,
+  students: Student[] = [],
+  activeItems: CustomInstrumentItemRow[] = [],
+): Uint8Array {
+  const dcmDomains = type === 'DCM' ? getDcmDomainsForExcel(activeItems) : [];
+  const scoreHeaders =
+    type === 'VAK'
+      ? ['Visual', 'Auditori', 'Kinestetik']
+      : type === 'RIASEC'
+        ? ['R', 'I', 'A', 'S', 'E', 'C']
+        : type === 'AUM_PTSDL'
+          ? ['P', 'T', 'S', 'D', 'L']
+          : dcmDomains;
+
+  const headers = ['NISN', 'NIS', 'Nama Siswa', 'Kelas', 'Tanggal Asesmen', ...scoreHeaders];
+  const sampleSt = students.find((s) => s.status === 'Aktif') ?? students[0];
+  const sampleNisn = sampleSt?.nisn || '0081234567';
+  const sampleNis = sampleSt?.nis || '26001';
+  const sampleName = sampleSt?.full_name || 'Aulia Rahma Putri';
+  const sampleClass = sampleSt?.class_name || 'X-A';
+  const sampleDate = new Date().toISOString().slice(0, 10);
+
+  const sampleScores: Array<string | number> =
+    type === 'VAK'
+      ? [14, 9, 7]
+      : type === 'RIASEC'
+        ? [8, 12, 10, 14, 7, 5]
+        : type === 'AUM_PTSDL'
+          ? [75, 80, 70, 68, 82]
+          : dcmDomains.map((_, idx) => (idx === 0 || idx === 6 ? 2 : 0));
+
+  const dataSheet = XLSX.utils.aoa_to_sheet([
+    headers,
+    [sampleNisn, sampleNis, sampleName, sampleClass, sampleDate, ...sampleScores],
+  ]);
+  formatSheetTextColumns(dataSheet, [0, 1], 2);
+  dataSheet['!cols'] = headers.map((h, idx) => ({
+    wch: idx <= 1 ? 16 : idx === 2 ? 26 : Math.max(14, Math.min(28, h.length + 4)),
+  }));
+
+  const guideRows = [
+    ['Panduan Pengisian Impor Hasil Asesmen', `Instrumen: ${type}`],
+    ['1. Identitas Siswa', 'Isi NISN (utama), NIS, atau Nama Siswa + Kelas. Kolom NISN & NIS berformat teks agar angka 0 di awal tidak hilang.'],
+    ['2. Tanggal Asesmen', 'Gunakan format YYYY-MM-DD (misal 2026-11-28) atau DD/MM/YYYY. Jika dikosongkan, sistem memakai tanggal hari ini.'],
+    [
+      '3. Format Utama (Rekap Skor Bidang)',
+      type === 'VAK'
+        ? 'Isi angka skor masing-masing pada kolom Visual, Auditori, dan Kinestetik.'
+        : type === 'RIASEC'
+          ? 'Isi skor untuk ke-6 bidang minat R, I, A, S, E, dan C.'
+          : type === 'AUM_PTSDL'
+            ? 'Isi skor atau persentase (0–100) untuk 5 bidang: P, T, S, D, dan L.'
+            : 'Isi jumlah masalah per bidang DCM sesuai nama kolom (isi 0 bila tidak ada masalah di bidang tersebut).',
+    ],
+    [
+      '4. Format Alternatif (Jawaban per Nomor Butir)',
+      type === 'VAK'
+        ? 'Anda juga boleh mengganti kolom skor menjadi kolom nomor soal (1, 2, 3, ...) berisi huruf A/B/C atau angka skor (dengan paket soal aktif).'
+        : type === 'RIASEC'
+          ? 'Anda juga boleh memakai kolom nomor soal (1, 2, 3, ...) berisi 1/0/Ya atau skala 1–5 sesuai kunci nomor paket aktif.'
+          : type === 'DCM'
+            ? 'Anda juga boleh memakai kolom nomor soal (1, 2, 3, ...) berisi 1/Ya/V bila bermasalah atau 0 bila tidak.'
+            : 'Anda juga boleh memakai kolom nomor soal (1, 2, 3, ...) berisi J/K/S/U/SL atau angka 1–5 (arah skor +/- mengikuti paket aktif).',
+    ],
+    ['5. Catatan Impor Ulang', 'Unggahan impor hasil tidak memodifikasi Bank Soal maupun kunci jawaban sekolah.'],
+  ];
+  const guideSheet = XLSX.utils.aoa_to_sheet(guideRows);
+  guideSheet['!cols'] = [{ wch: 36 }, { wch: 78 }];
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, dataSheet, `Impor_Hasil_${type}`);
+  XLSX.utils.book_append_sheet(wb, guideSheet, 'Petunjuk');
+  return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+}
+
+export interface ParsedOtherAssessmentImportRow {
+  studentId: number;
+  studentName: string;
+  className: string;
+  takenAt: string;
+  mode: 'rekap' | 'butir';
+  resultSummary: string;
+  detail: Record<string, unknown>;
+}
+
+export interface OtherAssessmentImportParseResult {
+  matched: ParsedOtherAssessmentImportRow[];
+  skippedReasons: string[];
+  ambiguousCount: number;
+  duplicateNameClassNames: string[];
+  detectedFormat: 'rekap' | 'butir' | 'unknown';
+}
+
+function parseFlexibleScoreNumber(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  const text = String(raw ?? '').trim().replace(/%$/, '').replace(',', '.');
+  if (!text) return null;
+  const num = Number(text);
+  return Number.isFinite(num) ? num : null;
+}
+
+function stripLeadingDomainNumber(text: string): string {
+  return text.replace(/^\d+\s*[.\-_)]*\s*/, '').trim();
+}
+
+function resolveScoreColumnDomain(
+  type: ByoiInstrumentType,
+  header: string,
+  dcmDomains: string[],
+): string | undefined {
+  const norm = normHeader(header);
+  if (!norm) return undefined;
+  const identityTerms = [
+    'nisn',
+    'nis',
+    'nipd',
+    'nomor induk',
+    'nama',
+    'kelas',
+    'rombel',
+    'tanggal',
+    'timestamp',
+    'cap waktu',
+    'catatan',
+  ];
+  if (identityTerms.some((t) => norm === t || norm.startsWith(`${t} `))) return undefined;
+
+  if (type === 'VAK') {
+    if (norm === 'v' || norm === 'visual' || norm === 'skor visual' || norm === 'visual v') return 'Visual';
+    if (norm === 'a' || norm === 'auditori' || norm === 'auditory' || norm === 'skor auditori' || norm === 'auditori a') return 'Auditori';
+    if (norm === 'k' || norm === 'kinestetik' || norm === 'kinesthetic' || norm === 'skor kinestetik' || norm === 'kinestetik k') return 'Kinestetik';
+    return undefined;
+  }
+
+  if (type === 'RIASEC') {
+    const map: Array<{ code: 'R' | 'I' | 'A' | 'S' | 'E' | 'C'; words: string[] }> = [
+      { code: 'R', words: ['r', 'skor r', 'realistic', 'r realistic'] },
+      { code: 'I', words: ['i', 'skor i', 'investigative', 'i investigative'] },
+      { code: 'A', words: ['a', 'skor a', 'artistic', 'a artistic'] },
+      { code: 'S', words: ['s', 'skor s', 'social', 's social'] },
+      { code: 'E', words: ['e', 'skor e', 'enterprising', 'e enterprising'] },
+      { code: 'C', words: ['c', 'skor c', 'conventional', 'c conventional'] },
+    ];
+    for (const entry of map) {
+      if (entry.words.includes(norm) || norm.startsWith(`${entry.code.toLowerCase()} `)) {
+        return entry.code;
+      }
+    }
+    return undefined;
+  }
+
+  if (type === 'AUM_PTSDL') {
+    const map: Array<{ code: 'P' | 'T' | 'S' | 'D' | 'L'; words: string[]; hint: string }> = [
+      { code: 'P', words: ['p', 'skor p', 'persen p'], hint: 'prasyarat' },
+      { code: 'T', words: ['t', 'skor t', 'persen t'], hint: 'keterampilan' },
+      { code: 'S', words: ['s', 'skor s', 'persen s'], hint: 'sarana' },
+      { code: 'D', words: ['d', 'skor d', 'persen d'], hint: 'diri pribadi' },
+      { code: 'L', words: ['l', 'skor l', 'persen l'], hint: 'lingkungan' },
+    ];
+    for (const entry of map) {
+      if (entry.words.includes(norm) || norm.includes(entry.hint) || norm.startsWith(`${entry.code.toLowerCase()} `)) {
+        return entry.code;
+      }
+    }
+    return undefined;
+  }
+
+  for (const dom of dcmDomains) {
+    const domNorm = normHeader(dom);
+    const domNoNum = normHeader(stripLeadingDomainNumber(dom));
+    const headerNoNum = normHeader(stripLeadingDomainNumber(header));
+    if (norm === domNorm || (domNoNum && headerNoNum === domNoNum) || (domNoNum && norm.includes(domNoNum))) {
+      return dom;
+    }
+  }
+  if (/^\d{1,2}[.\s_-]+\S/.test(header.trim())) {
+    return header.trim();
+  }
+  return undefined;
+}
+
+function resolveByoiItemCol(
+  colKey: string,
+  itemsById: Map<string, CustomInstrumentItemRow>,
+  itemsByNum: Map<number, CustomInstrumentItemRow>,
+): { itemNumber: number; item?: CustomInstrumentItemRow } | undefined {
+  const raw = colKey.trim();
+  const byId = itemsById.get(raw.toUpperCase());
+  if (byId) return { itemNumber: byId.item_number, item: byId };
+
+  const match = raw.match(/^(?:#|Q(?=\d)|NO[._\s-]*|NOMOR[._\s-]*|BUTIR[._\s-]*|ITEM[._\s-]*)+(\d+)$/i) ??
+    raw.match(/^(\d+)$/);
+  if (!match) return undefined;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return { itemNumber: num, item: itemsByNum.get(num) };
+}
+
+export function parseOtherAssessmentResultsSpreadsheet(
+  bytes: Uint8Array,
+  type: ByoiInstrumentType,
+  students: Student[],
+  activeItems: CustomInstrumentItemRow[] = [],
+): OtherAssessmentImportParseResult {
+  let wb: XLSX.WorkBook;
+  try {
+    wb = XLSX.read(bytes, { type: 'array' });
+  } catch {
+    return {
+      matched: [],
+      skippedReasons: ['Berkas Excel/CSV tidak dapat dibuka. Pastikan format berkas valid dan tidak rusak.'],
+      ambiguousCount: 0,
+      duplicateNameClassNames: [],
+      detectedFormat: 'unknown',
+    };
+  }
+
+  const dataSheetName =
+    wb.SheetNames.find((n) => !normHeader(n).includes('petunjuk') && !normHeader(n).includes('panduan')) ??
+    wb.SheetNames[0];
+  if (!dataSheetName) {
+    return {
+      matched: [],
+      skippedReasons: ['Tidak ditemukan lembar kerja data pada berkas Excel tersebut.'],
+      ambiguousCount: 0,
+      duplicateNameClassNames: [],
+      detectedFormat: 'unknown',
+    };
+  }
+
+  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[dataSheetName], { defval: '' });
+  if (rawRows.length === 0) {
+    return {
+      matched: [],
+      skippedReasons: ['Lembar data Excel masih kosong (belum ada baris hasil siswa).'],
+      ambiguousCount: 0,
+      duplicateNameClassNames: [],
+      detectedFormat: 'unknown',
+    };
+  }
+
+  const dcmDomains = getDcmDomainsForExcel(activeItems);
+  const itemsById = new Map(activeItems.map((it) => [it.id.toUpperCase(), it]));
+  const itemsByNum = new Map(activeItems.map((it) => [it.item_number, it]));
+
+  const scoreCols = new Map<string, string>();
+  const itemCols = new Map<string, { itemNumber: number; item?: CustomInstrumentItemRow }>();
+  const headerKeys = new Set<string>();
+  for (const row of rawRows) {
+    for (const k of Object.keys(row)) headerKeys.add(k);
+  }
+  for (const k of headerKeys) {
+    const sc = resolveScoreColumnDomain(type, k, dcmDomains);
+    if (sc) {
+      scoreCols.set(k, sc);
+      continue;
+    }
+    const itCol = resolveByoiItemCol(k, itemsById, itemsByNum);
+    if (itCol) itemCols.set(k, itCol);
+  }
+
+  const detectedFormat: 'rekap' | 'butir' | 'unknown' =
+    itemCols.size >= 1 && scoreCols.size < 2
+      ? 'butir'
+      : scoreCols.size >= 2
+        ? 'rekap'
+        : itemCols.size >= 1
+          ? 'butir'
+          : 'unknown';
+
+  if (detectedFormat === 'unknown') {
+    return {
+      matched: [],
+      skippedReasons: [
+        `Kolom skor bidang maupun kolom jawaban per nomor butir untuk ${type} tidak dikenali. Gunakan "Unduh Template Impor Hasil" agar struktur kolom sesuai.`,
+      ],
+      ambiguousCount: 0,
+      duplicateNameClassNames: [],
+      detectedFormat: 'unknown',
+    };
+  }
+
+  const fileIdentities: Array<{ fullName: string; className: string }> = [];
+  for (const row of rawRows) {
+    const fn = pickCol(row, ['nama siswa', 'nama lengkap', 'nama']);
+    const cl = pickCol(row, ['kelas', 'rombel']);
+    if (fn && cl) fileIdentities.push({ fullName: fn, className: cl });
+  }
+  const duplicateNameClassNames = collectDuplicateNameClassLabels(fileIdentities);
+
+  // Untuk AUM PTSDL per butir: deteksi apakah skala numerik memakai 1–5 (ubah ke J/K/S/U/SL -> 0–4) atau 0–4.
+  let aumUsesOneToFive = true;
+  if (type === 'AUM_PTSDL' && detectedFormat === 'butir') {
+    let sawZero = false;
+    let sawFive = false;
+    for (const row of rawRows) {
+      for (const colKey of itemCols.keys()) {
+        const num = parseFlexibleScoreNumber(row[colKey]);
+        if (num === 0) sawZero = true;
+        if (num === 5) sawFive = true;
+      }
+    }
+    if (sawZero && !sawFive) aumUsesOneToFive = false;
+  }
+
+  const matched: ParsedOtherAssessmentImportRow[] = [];
+  const skippedReasons: string[] = [];
+  let ambiguousCount = 0;
+
+  rawRows.forEach((row, idx) => {
+    const excelRowNum = idx + 2;
+    const { nisn, nis } = extractNisnAndNis(row);
+    const name = pickCol(row, ['nama siswa', 'nama lengkap siswa', 'nama lengkap', 'nama']);
+    const className = pickCol(row, ['kelas', 'rombel']);
+    const allBlank = Object.values(row).every((v) => String(v ?? '').trim() === '');
+    if (allBlank) return;
+
+    if (!nisn && !nis && !name) {
+      skippedReasons.push(`Baris ${excelRowNum}: tidak memiliki NISN, NIS, maupun Nama Siswa.`);
+      return;
+    }
+
+    const resolution = resolveStudentMatch(
+      { nisn, nis, fullName: name, className },
+      students,
+      { allowNameOnlyFallback: !className },
+    );
+
+    const rowLabel = `${name || nisn || nis}${className ? ` (${className})` : ''}`;
+    if (resolution.kind === 'ambiguous') {
+      ambiguousCount += 1;
+      skippedReasons.push(
+        `Baris ${excelRowNum} (${rowLabel}): nama dan kelas sama dengan lebih dari satu siswa tanpa NISN/NIS yang membedakan.`,
+      );
+      return;
+    }
+    if (resolution.kind === 'unmatched') {
+      skippedReasons.push(
+        `Baris ${excelRowNum} (${rowLabel}): tidak ditemukan pada Data Siswa.`,
+      );
+      return;
+    }
+
+    const student = resolution.student;
+    const dateRaw = pickColRaw(row, [
+      'tanggal asesmen',
+      'tanggal',
+      'waktu',
+      'timestamp',
+      'date',
+    ]);
+    const parsedDate = formatInboxTimestamp(dateRaw);
+    const takenAt = parsedDate || new Date().toISOString().slice(0, 10);
+
+    if (detectedFormat === 'rekap') {
+      const scores: Record<string, number> = {};
+      let validCount = 0;
+      let hasInvalidToken = false;
+      for (const [colKey, domainKey] of scoreCols.entries()) {
+        const rawCell = String(row[colKey] ?? '').trim();
+        if (!rawCell) continue;
+        const val = parseFlexibleScoreNumber(row[colKey]);
+        if (val === null || val < 0) {
+          hasInvalidToken = true;
+          continue;
+        }
+        scores[domainKey] = val;
+        validCount += 1;
+      }
+      if (validCount === 0) {
+        skippedReasons.push(
+          `Baris ${excelRowNum} (${student.full_name}): ${
+            hasInvalidToken ? 'nilai skor tidak berupa angka valid.' : 'seluruh kolom skor bidang kosong.'
+          }`,
+        );
+        return;
+      }
+
+      const recap = buildManualRecapDetail(type, scores);
+      matched.push({
+        studentId: student.id,
+        studentName: student.full_name,
+        className: student.class_name,
+        takenAt,
+        mode: 'rekap',
+        resultSummary: recap.summary,
+        detail: { ...recap.detail, importedFromExcel: true, importMode: 'rekap' },
+      });
+      return;
+    }
+
+    // Mode jawaban per nomor butir
+    const sortedItemEntries = Array.from(itemCols.entries()).sort(
+      (a, b) => a[1].itemNumber - b[1].itemNumber,
+    );
+    const nonEmptyEntries = sortedItemEntries.filter(
+      ([colKey]) => String(row[colKey] ?? '').trim() !== '',
+    );
+    if (nonEmptyEntries.length === 0) {
+      skippedReasons.push(
+        `Baris ${excelRowNum} (${student.full_name}): tidak ada jawaban nomor butir yang terisi.`,
+      );
+      return;
+    }
+
+    if (type === 'VAK') {
+      const hasAbcLetters = nonEmptyEntries.some(([colKey]) => {
+        const up = String(row[colKey] ?? '').trim().toUpperCase();
+        return up === 'A' || up === 'B' || up === 'C' || up === 'V' || up === 'K';
+      });
+      const canUseBank = activeItems.length > 0 && nonEmptyEntries.some(([k]) => itemCols.get(k)?.item);
+      if (!hasAbcLetters && !canUseBank) {
+        skippedReasons.push(
+          `Baris ${excelRowNum} (${student.full_name}): jawaban angka VAK memerlukan paket soal/lembar jawab VAK yang aktif, atau isi huruf A/B/C.`,
+        );
+        return;
+      }
+
+      const syntheticItems: CustomInstrumentItemRow[] = [];
+      const answers: Record<string, string | number> = {};
+      for (const [colKey, info] of sortedItemEntries) {
+        const valStr = String(row[colKey] ?? '').trim();
+        if (!valStr) continue;
+        const item =
+          info.item ??
+          ({
+            id: `IMP-VAK-${info.itemNumber}`,
+            instrument_id: 'IMP-VAK',
+            item_number: info.itemNumber,
+            domain_code: 'ABC',
+            domain_label: 'Pilihan A/B/C',
+            statement: '',
+            scoring_direction: 'positif',
+            option_a_label: 'Visual',
+            option_b_label: 'Auditori',
+            option_c_label: 'Kinestetik',
+          } satisfies CustomInstrumentItemRow);
+        syntheticItems.push(item);
+        const upper = valStr.toUpperCase();
+        if (item.domain_code === 'ABC' || ['A', 'B', 'C', 'V', 'K'].includes(upper)) {
+          answers[item.id] = upper;
+        } else {
+          const num = parseFlexibleScoreNumber(valStr);
+          if (num !== null) answers[item.id] = num;
+        }
+      }
+      const scored = scoreVakAssessment(syntheticItems, answers);
+      matched.push({
+        studentId: student.id,
+        studentName: student.full_name,
+        className: student.class_name,
+        takenAt,
+        mode: 'butir',
+        resultSummary: scored.summary,
+        detail: { ...scored, importedFromExcel: true, importMode: 'butir' },
+      });
+      return;
+    }
+
+    if (type === 'RIASEC') {
+      const mappedItems = sortedItemEntries
+        .map(([, info]) => info.item)
+        .filter((it): it is CustomInstrumentItemRow => Boolean(it));
+      if (mappedItems.length === 0) {
+        skippedReasons.push(
+          `Baris ${excelRowNum} (${student.full_name}): impor jawaban per butir RIASEC membutuhkan kunci bidang/lembar jawab aktif (atau gunakan kolom rekap R, I, A, S, E, C).`,
+        );
+        return;
+      }
+      const answers: Record<string, number | string> = {};
+      for (const [colKey, info] of sortedItemEntries) {
+        if (!info.item) continue;
+        const rawStr = String(row[colKey] ?? '').trim();
+        if (!rawStr) continue;
+        const up = rawStr.toUpperCase();
+        if (['YA', 'Y', 'V', 'X', 'TRUE', 'IYA'].includes(up)) {
+          answers[info.item.id] = 1;
+        } else if (['TIDAK', 'TDK', 'T', 'N', 'FALSE', 'NO'].includes(up)) {
+          answers[info.item.id] = 0;
+        } else {
+          const num = parseFlexibleScoreNumber(rawStr);
+          if (num !== null) answers[info.item.id] = num;
+        }
+      }
+      const scored = scoreRiasecAssessment(mappedItems, answers);
+      matched.push({
+        studentId: student.id,
+        studentName: student.full_name,
+        className: student.class_name,
+        takenAt,
+        mode: 'butir',
+        resultSummary: scored.summary,
+        detail: { ...scored, importedFromExcel: true, importMode: 'butir' },
+      });
+      return;
+    }
+
+    if (type === 'DCM') {
+      const YES_TOKENS = new Set(['1', 'ya', 'y', 'v', 'x', 'true', 'iya', '✓', '✔']);
+      if (activeItems.length > 0 && nonEmptyEntries.some(([k]) => itemCols.get(k)?.item)) {
+        const usedItems: CustomInstrumentItemRow[] = [];
+        const checkedIds: string[] = [];
+        for (const [colKey, info] of sortedItemEntries) {
+          if (!info.item) continue;
+          usedItems.push(info.item);
+          const v = String(row[colKey] ?? '').trim().toLowerCase();
+          if (YES_TOKENS.has(v)) checkedIds.push(info.item.id);
+        }
+        const scored = scoreDcmAssessment(usedItems, checkedIds);
+        matched.push({
+          studentId: student.id,
+          studentName: student.full_name,
+          className: student.class_name,
+          takenAt,
+          mode: 'butir',
+          resultSummary: scored.summary,
+          detail: { ...scored, importedFromExcel: true, importMode: 'butir' },
+        });
+      } else {
+        const checkedNums: number[] = [];
+        for (const [colKey, info] of sortedItemEntries) {
+          const v = String(row[colKey] ?? '').trim().toLowerCase();
+          if (YES_TOKENS.has(v)) checkedNums.push(info.itemNumber);
+        }
+        const totalItems = sortedItemEntries.length;
+        matched.push({
+          studentId: student.id,
+          studentName: student.full_name,
+          className: student.class_name,
+          takenAt,
+          mode: 'butir',
+          resultSummary: `${checkedNums.length}/${totalItems} butir masalah ditandai (aktifkan paket DCM untuk rincian per bidang)`,
+          detail: {
+            totalChecked: checkedNums.length,
+            totalItems,
+            checkedItemNumbers: checkedNums,
+            importedFromExcel: true,
+            importMode: 'butir',
+          },
+        });
+      }
+      return;
+    }
+
+    // AUM_PTSDL jawaban per nomor butir
+    const mappedAumItems = sortedItemEntries
+      .map(([, info]) => info.item)
+      .filter((it): it is CustomInstrumentItemRow => Boolean(it));
+    if (mappedAumItems.length === 0) {
+      skippedReasons.push(
+        `Baris ${excelRowNum} (${student.full_name}): impor jawaban per butir AUM PTSDL membutuhkan paket kunci bidang & arah skor (+/-) aktif (atau gunakan kolom rekap P, T, S, D, L).`,
+      );
+      return;
+    }
+
+    const answers: Record<string, AumScaleCode | number> = {};
+    let answeredCount = 0;
+    for (const [colKey, info] of sortedItemEntries) {
+      if (!info.item) continue;
+      const rawStr = String(row[colKey] ?? '').trim();
+      if (!rawStr) continue;
+      const up = rawStr.toUpperCase();
+      if (up === 'J' || up === 'K' || up === 'S' || up === 'U' || up === 'SL') {
+        answers[info.item.id] = up;
+        answeredCount += 1;
+      } else {
+        const num = parseFlexibleScoreNumber(rawStr);
+        if (num !== null) {
+          const mappedRaw = aumUsesOneToFive
+            ? Math.max(0, Math.min(4, Math.round(num) - 1))
+            : Math.max(0, Math.min(4, Math.round(num)));
+          answers[info.item.id] = mappedRaw;
+          answeredCount += 1;
+        }
+      }
+    }
+
+    if (answeredCount === 0) {
+      skippedReasons.push(
+        `Baris ${excelRowNum} (${student.full_name}): jawaban AUM PTSDL tidak valid (gunakan J/K/S/U/SL atau angka 1–5).`,
+      );
+      return;
+    }
+
+    const scored = scoreAumPtsdlAssessment(mappedAumItems, answers, []);
+    matched.push({
+      studentId: student.id,
+      studentName: student.full_name,
+      className: student.class_name,
+      takenAt,
+      mode: 'butir',
+      resultSummary: scored.summary,
+      detail: { ...scored, importedFromExcel: true, importMode: 'butir' },
+    });
+  });
+
+  return {
+    matched,
+    skippedReasons,
+    ambiguousCount,
+    duplicateNameClassNames,
+    detectedFormat,
   };
 }
 
@@ -541,7 +1248,7 @@ export function buildCustomInstrumentTemplateXlsxBytes(type: ByoiInstrumentType)
     'Nomor',
     'Bidang / Kode',
     'Label Bidang',
-    'Pernyataan Soal (Kosongkan untuk LJD)',
+    'Pernyataan Soal (Kosongkan bila hanya nomor soal)',
     'Arah Skor (positif/negatif)',
     'Opsi A (Opsional VAK)',
     'Opsi B (Opsional VAK)',
@@ -626,6 +1333,7 @@ export function parseCustomInstrumentSpreadsheet(
 export interface InboxImportRow {
   reported_at: string;
   nisn: string;
+  nis: string;
   student_name: string;
   class_name: string;
   category: string;
@@ -634,6 +1342,7 @@ export interface InboxImportRow {
   contact: string;
   preferred_time: string;
   matched_student_id: number | null;
+  is_ambiguous?: boolean;
 }
 
 export interface InboxSpreadsheetParseResult {
@@ -641,6 +1350,9 @@ export interface InboxSpreadsheetParseResult {
   skippedEmpty: number;
   unmatchedCount: number;
   unmatchedSamples: string[];
+  ambiguousCount: number;
+  ambiguousSamples: string[];
+  duplicateNameClassNames: string[];
 }
 
 export function normalizeInboxUrgency(raw: string): InboxUrgency {
@@ -697,14 +1409,11 @@ function formatInboxTimestamp(raw: unknown): string {
   return formatExcelDateOrText(text);
 }
 
-function normMatchToken(val: string): string {
-  return val.toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
 export function buildInboxTemplateXlsxBytes(): Uint8Array {
   const headers = [
     'Tanggal / Timestamp',
     'NISN',
+    'NIS',
     'Nama Siswa',
     'Kelas',
     'Kategori Masalah',
@@ -716,6 +1425,7 @@ export function buildInboxTemplateXlsxBytes(): Uint8Array {
   const sample = [
     '2026-11-28 08:30',
     '0081234567',
+    '26001',
     'Aulia Rahma Putri',
     'X-A',
     'Masalah Belajar',
@@ -730,8 +1440,8 @@ export function buildInboxTemplateXlsxBytes(): Uint8Array {
   const guide = XLSX.utils.aoa_to_sheet([
     ['Panduan Impor Kotak Masalah (Google Form -> Excel/CSV)'],
     ['1. Unduh hasil respons Google Form dalam format .xlsx atau .csv dari Google Sheets / Responses.'],
-    ['2. Nama kolom seperti Timestamp, NISN, Nama Siswa, Kelas, Kategori/Topik, Deskripsi/Cerita Masalah, Tingkat Urgensi, dan Kontak otomatis dicocokkan.'],
-    ['3. Siswa dicocokkan lewat NISN atau Nama + Kelas. Baris yang belum cocok dengan Data Siswa tetap masuk agar tidak hilang dan ditandai untuk verifikasi Guru BK.'],
+    ['2. Nama kolom seperti Timestamp, NISN, NIS, Nama Siswa, Kelas, Kategori/Topik, Deskripsi/Cerita Masalah, Tingkat Urgensi, dan Kontak otomatis dicocokkan.'],
+    ['3. Prioritas pencocokan identitas: NISN -> NIS -> Nama + Kelas. Jika ada nama kembar di kelas tanpa NISN/NIS, baris tetap disimpan dan ditandai peringatan verifikasi.'],
     ['4. Pengimporan ulang file yang sama otomatis melewatkan entri duplikat.'],
   ]);
   guide['!cols'] = [{ wch: 96 }];
@@ -749,30 +1459,46 @@ export function parseInboxSpreadsheet(
   const wb = XLSX.read(bytes, { type: 'array' });
   const sheetName = wb.SheetNames[0];
   if (!sheetName) {
-    return { rows: [], skippedEmpty: 0, unmatchedCount: 0, unmatchedSamples: [] };
+    return {
+      rows: [],
+      skippedEmpty: 0,
+      unmatchedCount: 0,
+      unmatchedSamples: [],
+      ambiguousCount: 0,
+      ambiguousSamples: [],
+      duplicateNameClassNames: [],
+    };
   }
   const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[sheetName], { defval: '' });
 
-  const byNisn = new Map<string, Student>();
-  const byNameAndClass = new Map<string, Student>();
-  const byNameOnly = new Map<string, Student[]>();
-  for (const st of students) {
-    const cleanNisn = st.nisn.trim();
-    if (cleanNisn) byNisn.set(cleanNisn, st);
-    const nName = normMatchToken(st.full_name);
-    const nClass = normMatchToken(st.class_name);
-    if (nName && nClass) byNameAndClass.set(`${nName}|${nClass}`, st);
-    if (nName) {
-      const list = byNameOnly.get(nName) ?? [];
-      list.push(st);
-      byNameOnly.set(nName, list);
-    }
+  const fileIdentities: Array<{ fullName: string; className: string }> = [];
+  for (const row of rawRows) {
+    const fn = pickCol(
+      row,
+      [
+        'nama siswa',
+        'nama lengkap siswa',
+        'nama peserta didik',
+        'nama konseli',
+        'nama lengkap',
+        'nama kamu',
+        'full name',
+        'nama',
+        'name',
+      ],
+      { excludeTerms: ['ortu', 'orang', 'wali', 'guru'] },
+    );
+    const cl = pickCol(row, ['kelas saat ini', 'kelas', 'rombel', 'class']);
+    if (fn && cl) fileIdentities.push({ fullName: fn, className: cl });
   }
+  const duplicateNameClassNames = collectDuplicateNameClassLabels(fileIdentities);
 
   const parsed: InboxImportRow[] = [];
   let skippedEmpty = 0;
   let unmatchedCount = 0;
+  let ambiguousCount = 0;
   const unmatchedSamples: string[] = [];
+  const ambiguousSamples: string[] = [];
 
   for (const row of rawRows) {
     const rawMsg = pickCol(row, [
@@ -813,7 +1539,7 @@ export function parseInboxSpreadsheet(
       continue;
     }
 
-    const nisn = pickCol(row, ['nisn', 'nomor induk', 'nipd', 'nis']);
+    const { nisn, nis } = extractNisnAndNis(row);
     const className = pickCol(row, ['kelas saat ini', 'kelas', 'rombel', 'class']);
     const category =
       pickCol(row, [
@@ -866,22 +1592,24 @@ export function parseInboxSpreadsheet(
     ]);
     const reportedAt = formatInboxTimestamp(tsRaw);
 
-    let matched: Student | undefined;
-    if (nisn && byNisn.has(nisn)) {
-      matched = byNisn.get(nisn);
-    } else if (rawName) {
-      const nName = normMatchToken(rawName);
-      const nClass = normMatchToken(className);
-      if (nClass && byNameAndClass.has(`${nName}|${nClass}`)) {
-        matched = byNameAndClass.get(`${nName}|${nClass}`);
-      } else if (!nClass && (byNameOnly.get(nName)?.length ?? 0) === 1) {
-        matched = byNameOnly.get(nName)?.[0];
-      }
-    }
+    const resolution = resolveStudentMatch(
+      { nisn, nis, fullName: rawName, className },
+      students,
+      { allowNameOnlyFallback: !className },
+    );
+    const matched = resolution.kind === 'matched' ? resolution.student : undefined;
 
     const finalName = matched?.full_name || rawName || 'Anonim';
     const finalClass = matched?.class_name || className || 'Belum Terdata';
-    if (!matched) {
+    const finalNisn = matched?.nisn || nisn;
+    const finalNis = matched?.nis ?? nis;
+
+    if (resolution.kind === 'ambiguous') {
+      ambiguousCount += 1;
+      if (ambiguousSamples.length < 10) {
+        ambiguousSamples.push(`${finalName} (${finalClass})`);
+      }
+    } else if (resolution.kind === 'unmatched') {
       unmatchedCount += 1;
       if (unmatchedSamples.length < 10) {
         unmatchedSamples.push(`${finalName} (${finalClass})`);
@@ -890,7 +1618,8 @@ export function parseInboxSpreadsheet(
 
     parsed.push({
       reported_at: reportedAt,
-      nisn: matched?.nisn || nisn,
+      nisn: finalNisn,
+      nis: finalNis,
       student_name: finalName,
       class_name: finalClass,
       category,
@@ -899,8 +1628,17 @@ export function parseInboxSpreadsheet(
       contact,
       preferred_time: preferredTime,
       matched_student_id: matched?.id ?? null,
+      is_ambiguous: resolution.kind === 'ambiguous',
     });
   }
 
-  return { rows: parsed, skippedEmpty, unmatchedCount, unmatchedSamples };
+  return {
+    rows: parsed,
+    skippedEmpty,
+    unmatchedCount,
+    unmatchedSamples,
+    ambiguousCount,
+    ambiguousSamples,
+    duplicateNameClassNames,
+  };
 }

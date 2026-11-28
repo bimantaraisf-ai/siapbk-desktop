@@ -41,9 +41,12 @@ export interface SchoolSettings {
   updated_at?: string;
 }
 
+export type StudentInterventionStatus = 'none' | 'in_progress' | 'completed';
+
 export interface Student {
   id: number;
   nisn: string;
+  nis?: string;
   full_name: string;
   gender: 'L' | 'P';
   class_name: string;
@@ -57,6 +60,8 @@ export interface Student {
   is_kip: number;
   risk_flag: number;
   status: 'Aktif' | 'Lulus' | 'Pindah';
+  intervention_status?: StudentInterventionStatus;
+  intervention_updated_at?: string;
   created_at?: string;
   updated_at?: string;
 }
@@ -207,6 +212,7 @@ export interface StudentInboxItem {
   student_name: string;
   class_name: string;
   nisn?: string;
+  nis?: string;
   category: string;
   message: string;
   urgency?: InboxUrgency;

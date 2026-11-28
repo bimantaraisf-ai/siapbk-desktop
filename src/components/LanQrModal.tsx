@@ -74,10 +74,10 @@ export async function stopLanServer(): Promise<void> {
 const INSTRUMENT_OPTIONS: Array<{ value: LanAssessmentType; label: string; title: string }> = [
   { value: 'AKPD', label: 'AKPD — Angket Kebutuhan Peserta Didik (50 Butir)', title: 'Asesmen Kebutuhan Siswa (AKPD)' },
   { value: 'SOSIOMETRI', label: 'Sosiometri — Pilihan Teman Sekelas', title: 'Asesmen Sosiometri Kelas' },
-  { value: 'VAK', label: 'VAK — Gaya Belajar (BYOI / Mode LJD)', title: 'Asesmen Gaya Belajar (VAK)' },
-  { value: 'RIASEC', label: 'RIASEC — Minat Karier Holland (BYOI / Mode LJD)', title: 'Asesmen Minat Karier (RIASEC)' },
-  { value: 'DCM', label: 'DCM — Daftar Cek Masalah (BYOI / Mode LJD)', title: 'Daftar Cek Masalah (DCM)' },
-  { value: 'AUM_PTSDL', label: 'AUM PTSDL — Masalah Belajar (BYOI / Mode LJD)', title: 'AUM PTSDL — Evaluasi Belajar' },
+  { value: 'VAK', label: 'VAK — Gaya Belajar (Soal Sekolah / Lembar Jawab Cepat)', title: 'Asesmen Gaya Belajar (VAK)' },
+  { value: 'RIASEC', label: 'RIASEC — Minat Karier Holland (Soal Sekolah / Lembar Jawab Cepat)', title: 'Asesmen Minat Karier (RIASEC)' },
+  { value: 'DCM', label: 'DCM — Daftar Cek Masalah (Soal Sekolah / Lembar Jawab Cepat)', title: 'Daftar Cek Masalah (DCM)' },
+  { value: 'AUM_PTSDL', label: 'AUM PTSDL — Masalah Belajar (Soal Sekolah / Lembar Jawab Cepat)', title: 'AUM PTSDL — Evaluasi Belajar' },
 ];
 
 export function LanQrModal({
@@ -259,7 +259,7 @@ export function LanQrModal({
 
     if (!activeByoiConfig || activeByoiItems.length === 0) {
       throw new Error(
-        `Belum ada bank soal atau konfigurasi LJD aktif untuk ${instrument}. Atur atau buat di tab ${instrument} terlebih dahulu.`,
+        `Belum ada paket soal atau lembar jawab cepat aktif untuk ${instrument}. Atur atau buat di tab ${instrument} terlebih dahulu.`,
       );
     }
 
@@ -302,9 +302,9 @@ export function LanQrModal({
       const payload = buildSessionPayload();
       const next = await invoke<LanSessionStatus>('lan_start_server', { input: payload });
       onStatusChange(next);
-      notify('success', `Server asesmen lokal aktif pada port ${next.port} dengan enkripsi X25519.`);
+      notify('success', `Layanan asesmen Wi-Fi lokal aktif pada jalur ${next.port} dengan jalur pengamanan.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyalakan server asesmen lokal.');
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyalakan layanan asesmen lokal.');
     } finally {
       setBusy(false);
     }
@@ -318,9 +318,9 @@ export function LanQrModal({
       const fresh = await getLanServerStatus();
       onStatusChange(fresh);
       setLargeQr(false);
-      notify('info', 'Server asesmen lokal dihentikan dan kunci sesi X25519 dihapus dari memori.');
+      notify('info', 'Layanan asesmen lokal dihentikan dan kunci sesi dihapus dari memori.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal menghentikan server.');
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menghentikan layanan.');
     } finally {
       setBusy(false);
     }
@@ -333,7 +333,7 @@ export function LanQrModal({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      notify('error', 'Gagal menyalin tautan ke clipboard.');
+      notify('error', 'Gagal menyalin tautan ke papan klip.');
     }
   }
 
@@ -343,19 +343,19 @@ export function LanQrModal({
     <Modal
       open={open}
       onClose={onClose}
-      title="Bagikan Asesmen Kelas via Wi-Fi Lokal & QR Code Offline"
+      title="Bagikan Asesmen Kelas via Wi-Fi Lokal & QR Code Tanpa Internet"
       maxWidthClass={status.running ? 'max-w-5xl' : 'max-w-2xl'}
     >
       {!tauriReady ? (
         <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-4 text-sm text-[#92400E]">
-          Server asesmen LAN HTTP + X25519 hanya tersedia saat aplikasi dijalankan sebagai aplikasi desktop Windows (<code className="font-mono text-xs">SI Guru BK</code>).
+          Layanan asesmen Wi-Fi lokal hanya tersedia saat aplikasi dijalankan sebagai aplikasi desktop Windows (<code className="font-mono text-xs">SI Guru BK</code>).
         </div>
       ) : !status.running ? (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] px-4 py-3 text-xs text-[#065F46]">
             <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>
-              <strong>Enkripsi End-to-End Siap:</strong> Server menggunakan HTTP LAN tanpa layar peringatan SSL, sementara identitas dan jawaban siswa dienkripsi di HP siswa memakai <strong>X25519 + HKDF-SHA256 + ChaCha20-Poly1305</strong> sebelum melewati Wi-Fi.
+              <strong>Pengamanan Jawaban Aktif:</strong> Identitas dan jawaban siswa otomatis dikunci aman di HP siswa sebelum dikirim melalui jaringan Wi-Fi lokal agar terjaga kerahasiaannya.
             </span>
           </div>
 
@@ -421,12 +421,12 @@ export function LanQrModal({
               activeByoiConfig && activeByoiItems.length > 0 ? (
                 <span>
                   Konfigurasi aktif: <strong>{activeByoiConfig.title}</strong> • Mode{' '}
-                  <strong>{activeByoiConfig.mode === 'LJD' ? 'Lembar Jawaban Digital (Tanpa Teks)' : 'Soal Lengkap'}</strong> •{' '}
+                  <strong>{activeByoiConfig.mode === 'LJD' ? 'Lembar Jawab Cepat (Nomor Saja)' : 'Soal Lengkap'}</strong> •{' '}
                   <strong className="tabular-nums">{activeByoiItems.length} butir</strong>.
                 </span>
               ) : (
                 <span className="font-semibold text-[#B45309]">
-                  Belum ada konfigurasi bank soal / LJD aktif untuk {instrument}. Silakan buat di tab {instrument}.
+                  Belum ada paket soal atau lembar jawab cepat aktif untuk {instrument}. Silakan buat di tab {instrument}.
                 </span>
               )
             )}
@@ -442,13 +442,13 @@ export function LanQrModal({
             </div>
             {ips.length === 0 ? (
               <p className="mt-1.5 text-[#B45309]">
-                Belum terdeteksi alamat IPv4 LAN/Wi-Fi. Hubungkan laptop ke Wi-Fi sekolah atau hotspot HP terlebih dahulu.
+                Belum terdeteksi alamat IP Wi-Fi lokal. Hubungkan laptop ke Wi-Fi sekolah atau hotspot HP terlebih dahulu.
               </p>
             ) : (
               <p className="mt-1.5 text-[#475569]">
-                IP utama yang diprioritaskan:{' '}
+                Alamat utama yang diprioritaskan:{' '}
                 <strong className="font-mono text-[#0F172A]">{selectedIp || ips[0].ip}</strong>
-                {!hasPhysicalLan && ' (hanya adapter virtual yang terdeteksi — pastikan Wi-Fi aktif)'}
+                {!hasPhysicalLan && ' (hanya jalur jaringan virtual yang terdeteksi — pastikan Wi-Fi aktif)'}
               </p>
             )}
           </div>
@@ -465,7 +465,7 @@ export function LanQrModal({
             </button>
             <button type="button" disabled={busy} onClick={handleStartServer} className={btnPrimary}>
               <QrCode className="h-4 w-4" aria-hidden="true" />
-              <span>{busy ? 'Menyalakan Server...' : 'Nyalakan Server & Buat QR Code'}</span>
+              <span>{busy ? 'Menyiapkan QR Code...' : 'Aktifkan & Buat QR Code'}</span>
             </button>
           </div>
         </div>
@@ -474,10 +474,10 @@ export function LanQrModal({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge tone="success" icon={<ShieldCheck className="h-3.5 w-3.5" />}>
-                Enkripsi Jawaban Aktif
+                Pengamanan Jawaban Aktif
               </StatusBadge>
               <StatusBadge tone="teal" icon={<Wifi className="h-3.5 w-3.5" />}>
-                Port {status.port} • {status.assessmentType}
+                Jalur {status.port} • {status.assessmentType}
               </StatusBadge>
               <StatusBadge tone="neutral" icon={<Users className="h-3.5 w-3.5" />}>
                 <strong className="tabular-nums">{status.submissionCount}</strong>&nbsp;respon masuk sesi ini

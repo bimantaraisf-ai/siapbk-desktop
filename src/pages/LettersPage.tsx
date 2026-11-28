@@ -23,7 +23,9 @@ import type { SqlExecutor } from '../db/client';
 import { createGeneratedLetter, deleteGeneratedLetter } from '../db/queries';
 import {
   LETTER_TYPE_OPTIONS,
+  buildDuplicateNameClassSet,
   formatOfficialLetterNumber,
+  formatStudentOptionLabel,
   generateLetterDefaults,
 } from '../lib/bkLogic';
 import { buildLetterDocxBytes, buildLetterPdfBytes } from '../lib/exporters';
@@ -68,6 +70,7 @@ export function LettersPage({
   const [saving, setSaving] = useState(false);
 
   const activeStudents = useMemo(() => students.filter((s) => s.status === 'Aktif'), [students]);
+  const duplicateNameClassSet = useMemo(() => buildDuplicateNameClassSet(students), [students]);
   const studentById = useMemo(() => new Map(students.map((s) => [s.id, s])), [students]);
   const selectedStudent = useMemo(
     () => (studentId ? studentById.get(studentId) ?? null : null),
@@ -108,7 +111,7 @@ export function LettersPage({
         nextCounter,
       });
       await onReload();
-      notify('success', `Surat resmi nomor ${letterNumber} diterbitkan & tersimpan ke arsip SQLite.`);
+      notify('success', `Surat resmi nomor ${letterNumber} diterbitkan & tersimpan ke arsip surat.`);
     } finally {
       setSaving(false);
     }
@@ -204,7 +207,7 @@ export function LettersPage({
                   <option value={0}>-- Pilih siswa (atau isi manual) --</option>
                   {activeStudents.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.full_name} ({s.class_name})
+                      {formatStudentOptionLabel(s, duplicateNameClassSet)}
                     </option>
                   ))}
                 </select>
@@ -481,7 +484,7 @@ export function LettersPage({
                           <StatusBadge tone="neutral">{typeLabel}</StatusBadge>
                         </div>
                         <p className="mt-0.5 text-[#334155]">
-                          {item.issue_date} {st ? `• Siswa: ${st.full_name} (${st.class_name})` : ''}
+                          {item.issue_date} {st ? `• Siswa: ${formatStudentOptionLabel(st, duplicateNameClassSet)}` : ''}
                         </p>
                       </div>
                       <div className="flex items-center gap-1.5">

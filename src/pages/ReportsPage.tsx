@@ -202,7 +202,7 @@ export function ReportsPage({
               <p className="mt-1 text-2xl font-bold text-[#0F172A] tabular-nums">
                 {workload.activeStudentsCount}
               </p>
-              <p className="mt-1 text-[11px] text-[#64748B]">Database SQLite: {activeStudentsCount} siswa</p>
+              <p className="mt-1 text-[11px] text-[#64748B]">Data Siswa Tercatat: {activeStudentsCount} siswa</p>
             </div>
 
             <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
@@ -235,7 +235,7 @@ export function ReportsPage({
                   onClick={() => setCustomStudentCount('')}
                   className="mt-1 text-[11px] font-semibold text-[#0F766E] hover:underline"
                 >
-                  Pakai jumlah database ({activeStudentsCount})
+                  Pakai jumlah siswa tercatat ({activeStudentsCount})
                 </button>
               )}
             </div>

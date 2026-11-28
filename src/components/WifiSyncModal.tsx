@@ -103,7 +103,7 @@ export function WifiSyncModal({
       onLanStatusChange(next);
       const rec = next.ips.find((x) => x.recommended) ?? next.ips[0];
       if (rec) setSelectedIp(rec.ip);
-      notify('success', 'Server Host Sinkronisasi Wi-Fi aktif (E2EE X25519).');
+      notify('success', 'Layanan Utama Sinkronisasi Wi-Fi aktif dengan jalur pengamanan.');
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -134,7 +134,7 @@ export function WifiSyncModal({
       await onReload();
       notify(
         'success',
-        `Sinkronisasi selesai: ${summary.pushedCount} delta dikirim, +${summary.pulledInserted} baru & ${summary.pulledUpdated} diperbarui (tembolok dibersihkan).`,
+        `Sinkronisasi selesai: ${summary.pushedCount} data dikirim, +${summary.pulledInserted} baru & ${summary.pulledUpdated} diperbarui (data sementara dibersihkan).`,
       );
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -158,7 +158,7 @@ export function WifiSyncModal({
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-4 w-4 text-[#0F766E]" />
             <span>
-              Mode <strong>Delta Inkremental Terenkripsi</strong> (X25519 + ChaCha20-Poly1305) — hanya data baru/diubah yang dikirim dan tembolok sementara otomatis dibersihkan.
+              Mode <strong>Pertukaran Data Bertahap & Aman</strong> — hanya data baru atau yang berubah yang dikirim, lalu salinan sementara otomatis dibersihkan.
             </span>
           </div>
           <StatusBadge tone="teal">Log: {syncState.logs.length}/{SYNC_LOG_MAX_ENTRIES}</StatusBadge>
@@ -181,7 +181,7 @@ export function WifiSyncModal({
               tab === 'peer' ? 'bg-[#0F766E] text-white' : 'bg-slate-100 text-[#475569] hover:bg-slate-200'
             }`}
           >
-            2. Hubungkan ke Host (Peer)
+            2. Hubungkan ke Laptop Utama (Host)
           </button>
           <button
             type="button"
@@ -190,7 +190,7 @@ export function WifiSyncModal({
               tab === 'logs' ? 'bg-[#0F766E] text-white' : 'bg-slate-100 text-[#475569] hover:bg-slate-200'
             }`}
           >
-            3. Riwayat & Pembersihan Tembolok ({syncState.logs.length})
+            3. Riwayat & Pembersihan Memori ({syncState.logs.length})
           </button>
         </div>
 
@@ -287,7 +287,7 @@ export function WifiSyncModal({
 
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-[#475569]">
               <span>
-                Kursor Delta Terakhir: <strong>{syncState.lastSyncAt || 'Belum pernah (sinkron penuh pertama)'}</strong>
+                Waktu Sinkronisasi Terakhir: <strong>{syncState.lastSyncAt || 'Belum pernah (sinkron penuh pertama)'}</strong>
               </span>
               <span>ID Perangkat: <code className="font-mono">{syncState.deviceId}</code></span>
             </div>
@@ -300,14 +300,14 @@ export function WifiSyncModal({
                 className={btnPrimary}
               >
                 <RefreshCw className={`h-4 w-4 ${syncingPeer ? 'animate-spin' : ''}`} />
-                <span>{syncingPeer ? 'Menyinkronkan Delta...' : 'Sinkronkan Delta Sekarang'}</span>
+                <span>{syncingPeer ? 'Menyinkronkan...' : 'Sinkronkan Data Sekarang'}</span>
               </button>
             </div>
 
             {lastSummary && (
               <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
-                Sinkronisasi berhasil pada <strong>{lastSummary.syncedAt}</strong>: {lastSummary.pushedCount} delta dikirim,{' '}
-                +{lastSummary.pulledInserted} entri baru, {lastSummary.pulledUpdated} diperbarui, {lastSummary.pulledSkipped} duplikat dilewati. Tembolok sementara dibersihkan.
+                Sinkronisasi berhasil pada <strong>{lastSummary.syncedAt}</strong>: {lastSummary.pushedCount} data dikirim,{' '}
+                +{lastSummary.pulledInserted} entri baru, {lastSummary.pulledUpdated} diperbarui, {lastSummary.pulledSkipped} duplikat dilewati. Data sementara telah dibersihkan.
               </div>
             )}
           </div>
@@ -317,29 +317,29 @@ export function WifiSyncModal({
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs text-[#475569]">
-                Riwayat dibatasi maksimal <strong>{SYNC_LOG_MAX_ENTRIES} entri terbaru</strong> dan buffer payload selalu dihapus setelah pertukaran.
+                Riwayat dibatasi maksimal <strong>{SYNC_LOG_MAX_ENTRIES} entri terbaru</strong> dan data sementara di memori selalu dihapus setelah pertukaran.
               </p>
               <div className="flex gap-2">
                 <button
                   type="button"
                   onClick={() => {
                     setSyncState(clearWifiSyncLogs(syncState, false));
-                    notify('info', 'Log sinkronisasi dan tembolok lokal dibersihkan.');
+                    notify('info', 'Riwayat sinkronisasi dan data sementara lokal dibersihkan.');
                   }}
                   className={btnSecondary}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  <span>Bersihkan Log</span>
+                  <span>Bersihkan Riwayat</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     setSyncState(clearWifiSyncLogs(syncState, true));
-                    notify('info', 'Kursor delta direset untuk sinkronisasi penuh berikutnya.');
+                    notify('info', 'Riwayat waktu sinkron diatur ulang untuk sinkronisasi penuh berikutnya.');
                   }}
                   className={btnSecondary}
                 >
-                  <span>Reset Kursor Delta</span>
+                  <span>Atur Ulang Riwayat Sinkron</span>
                 </button>
               </div>
             </div>

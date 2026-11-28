@@ -175,6 +175,8 @@ struct PortalStudentDto {
     id: i64,
     name: String,
     class_name: String,
+    nisn: String,
+    nis: String,
 }
 
 #[derive(Serialize)]
@@ -498,6 +500,8 @@ pub fn decrypt_assessment_packet(
 #[derive(Clone, Deserialize, Serialize)]
 struct SyncStudentDto {
     nisn: String,
+    #[serde(default)]
+    nis: String,
     full_name: String,
     gender: String,
     class_name: String,
@@ -521,6 +525,10 @@ struct SyncStudentDto {
     risk_flag: i64,
     #[serde(default)]
     status: String,
+    #[serde(default)]
+    intervention_status: String,
+    #[serde(default)]
+    intervention_updated_at: String,
     #[serde(default)]
     created_at: String,
     #[serde(default)]
@@ -642,10 +650,14 @@ pub struct SyncResponseEnvelope {
     pub ciphertext: String,
 }
 
-fn sync_student_key(nisn: &str, full_name: &str, class_name: &str) -> String {
+fn sync_student_key(nisn: &str, nis: &str, full_name: &str, class_name: &str) -> String {
     let clean_nisn = nisn.trim();
     if !clean_nisn.is_empty() {
-        format!("nisn:{clean_nisn}")
+        return format!("nisn:{clean_nisn}");
+    }
+    let clean_nis = nis.trim();
+    if !clean_nis.is_empty() {
+        format!("nis:{clean_nis}")
     } else {
         format!(
             "bio:{}|{}",
@@ -683,9 +695,10 @@ fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDe
     {
         let mut stmt = conn
             .prepare(
-                "SELECT id, nisn, full_name, gender, class_name, grade_level, cohort_year,
+                "SELECT id, nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
                         birth_place_date, address, parent_name, parent_phone, family_condition,
-                        is_kip, risk_flag, status, created_at, updated_at
+                        is_kip, risk_flag, status, intervention_status, intervention_updated_at,
+                        created_at, updated_at
                  FROM students;",
             )
             .map_err(|_| "Gagal membaca daftar siswa untuk sinkronisasi.".to_string())?;
@@ -695,21 +708,24 @@ fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDe
                     r.get::<_, i64>(0)?,
                     SyncStudentDto {
                         nisn: r.get(1)?,
-                        full_name: r.get(2)?,
-                        gender: r.get(3)?,
-                        class_name: r.get(4)?,
-                        grade_level: r.get(5)?,
-                        cohort_year: r.get(6)?,
-                        birth_place_date: r.get(7)?,
-                        address: r.get(8)?,
-                        parent_name: r.get(9)?,
-                        parent_phone: r.get(10)?,
-                        family_condition: r.get(11)?,
-                        is_kip: r.get(12)?,
-                        risk_flag: r.get(13)?,
-                        status: r.get(14)?,
-                        created_at: r.get(15)?,
-                        updated_at: r.get(16)?,
+                        nis: r.get(2)?,
+                        full_name: r.get(3)?,
+                        gender: r.get(4)?,
+                        class_name: r.get(5)?,
+                        grade_level: r.get(6)?,
+                        cohort_year: r.get(7)?,
+                        birth_place_date: r.get(8)?,
+                        address: r.get(9)?,
+                        parent_name: r.get(10)?,
+                        parent_phone: r.get(11)?,
+                        family_condition: r.get(12)?,
+                        is_kip: r.get(13)?,
+                        risk_flag: r.get(14)?,
+                        status: r.get(15)?,
+                        intervention_status: r.get(16)?,
+                        intervention_updated_at: r.get(17)?,
+                        created_at: r.get(18)?,
+                        updated_at: r.get(19)?,
                     },
                 ))
             })
@@ -717,7 +733,7 @@ fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDe
 
         for row in rows {
             let (id, dto) = row.map_err(|_| "Gagal membaca data siswa.".to_string())?;
-            let skey = sync_student_key(&dto.nisn, &dto.full_name, &dto.class_name);
+            let skey = sync_student_key(&dto.nisn, &dto.nis, &dto.full_name, &dto.class_name);
             let stamp = if dto.updated_at.trim().is_empty() {
                 &dto.created_at
             } else {
@@ -990,9 +1006,10 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
         {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, nisn, full_name, gender, class_name, grade_level, cohort_year,
+                    "SELECT id, nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
                             birth_place_date, address, parent_name, parent_phone, family_condition,
-                            is_kip, risk_flag, status, created_at, updated_at
+                            is_kip, risk_flag, status, intervention_status, intervention_updated_at,
+                            created_at, updated_at
                      FROM students;",
                 )
                 .map_err(|_| "Gagal membaca siswa tujuan.".to_string())?;
@@ -1002,28 +1019,31 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
                         r.get::<_, i64>(0)?,
                         SyncStudentDto {
                             nisn: r.get(1)?,
-                            full_name: r.get(2)?,
-                            gender: r.get(3)?,
-                            class_name: r.get(4)?,
-                            grade_level: r.get(5)?,
-                            cohort_year: r.get(6)?,
-                            birth_place_date: r.get(7)?,
-                            address: r.get(8)?,
-                            parent_name: r.get(9)?,
-                            parent_phone: r.get(10)?,
-                            family_condition: r.get(11)?,
-                            is_kip: r.get(12)?,
-                            risk_flag: r.get(13)?,
-                            status: r.get(14)?,
-                            created_at: r.get(15)?,
-                            updated_at: r.get(16)?,
+                            nis: r.get(2)?,
+                            full_name: r.get(3)?,
+                            gender: r.get(4)?,
+                            class_name: r.get(5)?,
+                            grade_level: r.get(6)?,
+                            cohort_year: r.get(7)?,
+                            birth_place_date: r.get(8)?,
+                            address: r.get(9)?,
+                            parent_name: r.get(10)?,
+                            parent_phone: r.get(11)?,
+                            family_condition: r.get(12)?,
+                            is_kip: r.get(13)?,
+                            risk_flag: r.get(14)?,
+                            status: r.get(15)?,
+                            intervention_status: r.get(16)?,
+                            intervention_updated_at: r.get(17)?,
+                            created_at: r.get(18)?,
+                            updated_at: r.get(19)?,
                         },
                     ))
                 })
                 .map_err(|_| "Gagal memuat indeks siswa.".to_string())?;
             for row in rows {
                 let (id, dto) = row.map_err(|_| "Gagal membaca siswa tujuan.".to_string())?;
-                let k = sync_student_key(&dto.nisn, &dto.full_name, &dto.class_name);
+                let k = sync_student_key(&dto.nisn, &dto.nis, &dto.full_name, &dto.class_name);
                 let ts = norm_sync_ts(if dto.updated_at.trim().is_empty() {
                     &dto.created_at
                 } else {
@@ -1035,27 +1055,51 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
         }
 
         for inc in &payload.students {
-            let k = sync_student_key(&inc.nisn, &inc.full_name, &inc.class_name);
+            let k = sync_student_key(&inc.nisn, &inc.nis, &inc.full_name, &inc.class_name);
             let inc_ts = norm_sync_ts(if inc.updated_at.trim().is_empty() {
                 &inc.created_at
             } else {
                 &inc.updated_at
             });
+            let norm_intv = |raw: &str| -> &'static str {
+                match raw.trim() {
+                    "in_progress" => "in_progress",
+                    "completed" => "completed",
+                    _ => "none",
+                }
+            };
             if let Some((eid, cur_ts, prev)) = cur_ts_by_key.get(&k).cloned() {
                 if inc_ts >= cur_ts {
                     let pick_nonempty = |a: &str, b: &str| {
                         let t = a.trim();
                         if t.is_empty() { b.trim().to_string() } else { t.to_string() }
                     };
+                    let inc_intv_ts = norm_sync_ts(&inc.intervention_updated_at);
+                    let cur_intv_ts = norm_sync_ts(&prev.intervention_updated_at);
+                    let (next_intv, next_intv_ts) = if !inc.intervention_status.trim().is_empty()
+                        && (cur_intv_ts.is_empty() || inc_intv_ts >= cur_intv_ts)
+                    {
+                        (
+                            norm_intv(&inc.intervention_status).to_string(),
+                            pick_nonempty(&inc_intv_ts, &prev.intervention_updated_at),
+                        )
+                    } else {
+                        (
+                            norm_intv(&prev.intervention_status).to_string(),
+                            prev.intervention_updated_at.trim().to_string(),
+                        )
+                    };
                     conn.execute(
                         "UPDATE students SET
-                           nisn = ?1, full_name = ?2, gender = ?3, class_name = ?4, grade_level = ?5,
-                           cohort_year = ?6, birth_place_date = ?7, address = ?8, parent_name = ?9,
-                           parent_phone = ?10, family_condition = ?11, is_kip = ?12, risk_flag = ?13,
-                           status = ?14, updated_at = CASE WHEN trim(?15) <> '' THEN ?15 ELSE datetime('now') END
-                         WHERE id = ?16;",
+                           nisn = ?1, nis = ?2, full_name = ?3, gender = ?4, class_name = ?5, grade_level = ?6,
+                           cohort_year = ?7, birth_place_date = ?8, address = ?9, parent_name = ?10,
+                           parent_phone = ?11, family_condition = ?12, is_kip = ?13, risk_flag = ?14,
+                           status = ?15, intervention_status = ?16, intervention_updated_at = ?17,
+                           updated_at = CASE WHEN trim(?18) <> '' THEN ?18 ELSE datetime('now') END
+                         WHERE id = ?19;",
                         params![
                             inc.nisn.trim(),
+                            pick_nonempty(&inc.nis, &prev.nis),
                             inc.full_name.trim(),
                             inc.gender,
                             inc.class_name.trim(),
@@ -1069,6 +1113,8 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
                             inc.is_kip,
                             inc.risk_flag,
                             if inc.status.trim().is_empty() { "Aktif" } else { inc.status.trim() },
+                            next_intv,
+                            next_intv_ts,
                             inc_ts,
                             eid,
                         ],
@@ -1079,13 +1125,14 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
             } else {
                 conn.execute(
                     "INSERT INTO students (
-                       nisn, full_name, gender, class_name, grade_level, cohort_year,
+                       nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
                        birth_place_date, address, parent_name, parent_phone, family_condition,
-                       is_kip, risk_flag, status, updated_at
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
-                       CASE WHEN trim(?15) <> '' THEN ?15 ELSE datetime('now') END);",
+                       is_kip, risk_flag, status, intervention_status, intervention_updated_at, updated_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
+                       CASE WHEN trim(?18) <> '' THEN ?18 ELSE datetime('now') END);",
                     params![
                         inc.nisn.trim(),
+                        inc.nis.trim(),
                         inc.full_name.trim(),
                         inc.gender,
                         inc.class_name.trim(),
@@ -1099,6 +1146,8 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
                         inc.is_kip,
                         inc.risk_flag,
                         if inc.status.trim().is_empty() { "Aktif" } else { inc.status.trim() },
+                        norm_intv(&inc.intervention_status),
+                        norm_sync_ts(&inc.intervention_updated_at),
                         inc_ts,
                     ],
                 )
@@ -1467,7 +1516,7 @@ fn query_active_students(
 ) -> Result<(Vec<String>, Vec<PortalStudentDto>), String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, full_name, class_name FROM students WHERE status = 'Aktif' ORDER BY class_name ASC, full_name ASC;",
+            "SELECT id, nisn, nis, full_name, class_name FROM students WHERE status = 'Aktif' ORDER BY class_name ASC, full_name ASC;",
         )
         .map_err(|_| "Gagal membaca daftar siswa aktif.".to_string())?;
 
@@ -1475,8 +1524,10 @@ fn query_active_students(
         .query_map([], |row| {
             Ok(PortalStudentDto {
                 id: row.get(0)?,
-                name: row.get(1)?,
-                class_name: row.get(2)?,
+                nisn: row.get(1)?,
+                nis: row.get(2)?,
+                name: row.get(3)?,
+                class_name: row.get(4)?,
             })
         })
         .map_err(|_| "Gagal memuat data siswa.".to_string())?;

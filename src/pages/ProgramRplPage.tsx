@@ -422,7 +422,7 @@ export function ProgramRplPage({
       });
       setEditingId(savedId);
       await onReload();
-      notify('success', 'RPL, LKPD, status & catatan perbaikan tersimpan ke SQLite.');
+      notify('success', 'RPL, LKPD, status & catatan perbaikan berhasil disimpan.');
     } finally {
       setSavingRpl(false);
     }
@@ -1222,7 +1222,7 @@ export function ProgramRplPage({
                   )}
                   <button type="submit" disabled={savingRpl} className={btnPrimary}>
                     <Save className="h-4 w-4" aria-hidden="true" />
-                    <span>{savingRpl ? 'Menyimpan...' : 'Simpan RPL ke SQLite'}</span>
+                    <span>{savingRpl ? 'Menyimpan...' : 'Simpan RPL'}</span>
                   </button>
                 </div>
               </Card>

@@ -15,6 +15,7 @@ import type {
   GeneratedLetter,
   OtherAssessment,
   Student,
+  StudentInterventionStatus,
 } from '../types/models';
 
 export const SYNC_LOG_MAX_ENTRIES = 50;
@@ -22,6 +23,7 @@ const SYNC_STORE_KEY = 'sigurubk_wifi_sync_state_v1';
 
 export interface SyncStudentDto {
   nisn: string;
+  nis?: string;
   full_name: string;
   gender: 'L' | 'P';
   class_name: string;
@@ -35,6 +37,8 @@ export interface SyncStudentDto {
   is_kip: number;
   risk_flag: number;
   status: 'Aktif' | 'Lulus' | 'Pindah';
+  intervention_status?: StudentInterventionStatus;
+  intervention_updated_at?: string;
   created_at: string;
   updated_at: string;
 }
@@ -152,9 +156,11 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-export function buildStudentSyncKey(st: Pick<Student, 'nisn' | 'full_name' | 'class_name'>): string {
+export function buildStudentSyncKey(st: Pick<Student, 'nisn' | 'nis' | 'full_name' | 'class_name'>): string {
   const nisn = st.nisn.trim();
   if (nisn) return `nisn:${nisn}`;
+  const nis = (st.nis ?? '').trim();
+  if (nis) return `nis:${nis}`;
   return `bio:${st.full_name.trim().toLowerCase()}|${st.class_name.trim().toLowerCase()}`;
 }
 
@@ -324,6 +330,7 @@ export async function buildSyncDelta(
 function toSyncStudentDto(st: Student): SyncStudentDto {
   return {
     nisn: st.nisn,
+    nis: (st.nis ?? '').trim(),
     full_name: st.full_name,
     gender: st.gender,
     class_name: st.class_name,
@@ -337,6 +344,8 @@ function toSyncStudentDto(st: Student): SyncStudentDto {
     is_kip: st.is_kip,
     risk_flag: st.risk_flag,
     status: st.status,
+    intervention_status: st.intervention_status ?? 'none',
+    intervention_updated_at: st.intervention_updated_at ?? '',
     created_at: st.created_at ?? '',
     updated_at: st.updated_at || st.created_at || '',
   };
@@ -363,15 +372,28 @@ export async function mergeSyncDelta(db: SqlExecutor, payload: SyncDeltaPayload)
       const incTs = normTimestamp(inc.updated_at || inc.created_at);
       const curTs = normTimestamp(existing.updated_at || existing.created_at);
       if (incTs >= curTs) {
+        const normIntv = (v?: string): StudentInterventionStatus =>
+          v === 'in_progress' || v === 'completed' ? v : 'none';
+        const incIntvTs = normTimestamp(inc.intervention_updated_at);
+        const curIntvTs = normTimestamp(existing.intervention_updated_at);
+        const takeIncomingIntv =
+          Boolean(inc.intervention_status) && (!curIntvTs || incIntvTs >= curIntvTs);
+        const nextIntvStatus = takeIncomingIntv
+          ? normIntv(inc.intervention_status)
+          : normIntv(existing.intervention_status);
+        const nextIntvTs = takeIncomingIntv
+          ? incIntvTs || existing.intervention_updated_at || ''
+          : existing.intervention_updated_at || '';
         await db.execute(
           `UPDATE students SET
-            nisn = $1, full_name = $2, gender = $3, class_name = $4, grade_level = $5,
-            cohort_year = $6, birth_place_date = $7, address = $8, parent_name = $9,
-            parent_phone = $10, family_condition = $11, is_kip = $12, risk_flag = $13,
-            status = $14, updated_at = $15
-          WHERE id = $16;`,
+            nisn = $1, nis = $2, full_name = $3, gender = $4, class_name = $5, grade_level = $6,
+            cohort_year = $7, birth_place_date = $8, address = $9, parent_name = $10,
+            parent_phone = $11, family_condition = $12, is_kip = $13, risk_flag = $14,
+            status = $15, intervention_status = $16, intervention_updated_at = $17, updated_at = $18
+          WHERE id = $19;`,
           [
             inc.nisn.trim(),
+            (inc.nis ?? '').trim() || (existing.nis ?? ''),
             inc.full_name.trim(),
             inc.gender,
             inc.class_name.trim(),
@@ -385,6 +407,8 @@ export async function mergeSyncDelta(db: SqlExecutor, payload: SyncDeltaPayload)
             inc.is_kip ? 1 : 0,
             inc.risk_flag ? 1 : 0,
             inc.status,
+            nextIntvStatus,
+            nextIntvTs,
             incTs || normTimestamp(nowIso()),
             existing.id,
           ],
@@ -394,14 +418,19 @@ export async function mergeSyncDelta(db: SqlExecutor, payload: SyncDeltaPayload)
         skipped += 1;
       }
     } else {
+      const incIntvStatus: StudentInterventionStatus =
+        inc.intervention_status === 'in_progress' || inc.intervention_status === 'completed'
+          ? inc.intervention_status
+          : 'none';
       const res = await db.execute(
         `INSERT INTO students (
-          nisn, full_name, gender, class_name, grade_level, cohort_year,
+          nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
           birth_place_date, address, parent_name, parent_phone,
-          family_condition, is_kip, risk_flag, status, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15);`,
+          family_condition, is_kip, risk_flag, status, intervention_status, intervention_updated_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18);`,
         [
           inc.nisn.trim(),
+          (inc.nis ?? '').trim(),
           inc.full_name.trim(),
           inc.gender,
           inc.class_name.trim(),
@@ -415,6 +444,8 @@ export async function mergeSyncDelta(db: SqlExecutor, payload: SyncDeltaPayload)
           inc.is_kip ? 1 : 0,
           inc.risk_flag ? 1 : 0,
           inc.status,
+          incIntvStatus,
+          normTimestamp(inc.intervention_updated_at),
           normTimestamp(inc.updated_at || inc.created_at) || normTimestamp(nowIso()),
         ],
       );
@@ -676,7 +707,7 @@ export async function runWifiSyncExchange(
       transientPayload.generatedLetters.length;
 
     if (!isTauriRuntime()) {
-      throw new Error('Pertukaran sinkronisasi Wi-Fi antar laptop memerlukan runtime desktop SI Guru BK.');
+      throw new Error('Pertukaran sinkronisasi Wi-Fi antar laptop hanya tersedia pada aplikasi desktop SI Guru BK.');
     }
 
     const encodedSize = JSON.stringify(transientPayload).length;
@@ -711,7 +742,7 @@ export async function runWifiSyncExchange(
         pulledUpdated: merged.updated,
         skipped: merged.skipped,
         status: 'Sukses',
-        note: `Delta terenkripsi (${Math.ceil(summary.payloadBytes / 1024)} KB), tembolok dibersihkan.`,
+        note: `Pertukaran data aman (${Math.ceil(summary.payloadBytes / 1024)} KB) selesai.`,
       },
       syncedAt,
     );

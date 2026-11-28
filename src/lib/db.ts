@@ -182,7 +182,17 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       ...row,
     };
   }
-  if (table === 'students') return { cohort_year: '', created_at: ts, updated_at: ts, ...row };
+  if (table === 'students') {
+    return {
+      nis: '',
+      cohort_year: '',
+      intervention_status: 'none',
+      intervention_updated_at: '',
+      created_at: ts,
+      updated_at: ts,
+      ...row,
+    };
+  }
   if (table === 'akpd_responses') return { submitted_at: ts, package_key: '', ...row };
   if (table === 'akpd_questions') return { package_key: '', grade_level: '', ...row };
   if (table === 'sociometry_sessions') {
@@ -201,6 +211,7 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
   if (table === 'student_inbox') {
     return {
       nisn: '',
+      nis: '',
       urgency: 'Sedang',
       contact: '',
       reported_at: ts,
@@ -342,7 +353,7 @@ export function createBrowserLocalDb(storageKey = STORAGE_KEY): SqlExecutor {
           if (table === 'students') {
             const nisn = String(newRow.nisn ?? '').trim();
             if (nisn && rows.some((r) => String(r.nisn ?? '').trim() === nisn)) {
-              throw new Error(`UNIQUE constraint failed: students.nisn (${nisn})`);
+              throw new Error(`NISN ${nisn} sudah terdaftar pada siswa lain.`);
             }
           }
 
@@ -407,7 +418,7 @@ export function createBrowserLocalDb(storageKey = STORAGE_KEY): SqlExecutor {
         return { rowsAffected: removed, lastInsertId: 0 };
       }
 
-      throw new Error(`Query tidak didukung di mode browser: ${q}`);
+      throw new Error(`Operasi penyimpanan data tidak didukung di mode peramban web: ${q}`);
     },
 
     async select<T>(rawQuery: string, bindValues: unknown[] = []): Promise<T> {
@@ -416,7 +427,7 @@ export function createBrowserLocalDb(storageKey = STORAGE_KEY): SqlExecutor {
         /^SELECT\s+([\s\S]+?)\s+FROM\s+(\w+)(?:\s+WHERE\s+([\s\S]+?))?(?:\s+ORDER\s+BY\s+([\s\S]+?))?(?:\s+LIMIT\s+(\d+))?$/i,
       );
       if (!match) {
-        throw new Error(`SELECT tidak didukung di mode browser: ${q}`);
+        throw new Error(`Pembacaan data tidak didukung di mode peramban web: ${q}`);
       }
 
       const [, colsRaw, table, whereRaw, orderRaw, limitRaw] = match;
@@ -475,9 +486,9 @@ export async function getDbStatus(): Promise<DbStatus> {
     needsMigration: false,
     hasLegacyPin: false,
     schoolName: '',
-    dbDir: 'localStorage',
+    dbDir: 'Penyimpanan Peramban Web',
     appVersion: '0.1.0',
-    schemaVersion: 3,
+    schemaVersion: 5,
   };
 }
 

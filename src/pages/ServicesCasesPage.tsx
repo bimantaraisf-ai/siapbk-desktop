@@ -46,6 +46,11 @@ import {
   saveHomeVisit,
   updateStudentInboxStatus,
 } from '../db/queries';
+import {
+  buildDuplicateNameClassSet,
+  formatStudentOptionLabel,
+  resolveStudentMatch,
+} from '../lib/bkLogic';
 import { buildInboxTemplateXlsxBytes, parseInboxSpreadsheet } from '../lib/excel';
 import { imageFileToPngDataUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import { verifyPin } from '../lib/security';
@@ -127,6 +132,9 @@ export function ServicesCasesPage({
     skippedEmpty: number;
     unmatchedCount: number;
     unmatchedSamples: string[];
+    ambiguousCount: number;
+    ambiguousSamples: string[];
+    duplicateNameClassNames: string[];
   } | null>(null);
 
   // State 5.3 Buku Perilaku
@@ -156,6 +164,7 @@ export function ServicesCasesPage({
 
   const activeStudents = useMemo(() => students.filter((s) => s.status === 'Aktif'), [students]);
   const studentById = useMemo(() => new Map(students.map((s) => [s.id, s])), [students]);
+  const duplicateNameClassSet = useMemo(() => buildDuplicateNameClassSet(students), [students]);
   const classes = useMemo(
     () => Array.from(new Set(activeStudents.map((s) => s.class_name))).sort((a, b) => a.localeCompare(b)),
     [activeStudents],
@@ -248,39 +257,46 @@ export function ServicesCasesPage({
       });
       await onReload();
       resetCounselingForm();
-      notify('success', 'Rekam sesi konseling berhasil disimpan secara rahasia ke SQLite.');
+      notify('success', 'Rekam sesi konseling berhasil disimpan secara rahasia.');
     } finally {
       setSavingCounseling(false);
     }
   }
 
-  function findStudentForInboxItem(item: StudentInboxItem): Student | undefined {
-    const cleanNisn = (item.nisn ?? '').trim();
-    if (cleanNisn) {
-      const byNisn = students.find((s) => s.nisn.trim() === cleanNisn);
-      if (byNisn) return byNisn;
-    }
-    const norm = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const nName = norm(item.student_name);
-    const nClass = norm(item.class_name);
-    return students.find(
-      (s) => norm(s.full_name) === nName && (!nClass || norm(s.class_name) === nClass),
+  function resolveInboxStudent(item: StudentInboxItem): {
+    student?: Student;
+    ambiguous: boolean;
+  } {
+    const res = resolveStudentMatch(
+      {
+        nisn: item.nisn,
+        nis: item.nis,
+        fullName: item.student_name,
+        className: item.class_name,
+      },
+      students,
+      { allowNameOnlyFallback: !item.class_name.trim() },
     );
+    if (res.kind === 'matched') return { student: res.student, ambiguous: false };
+    return { student: undefined, ambiguous: res.kind === 'ambiguous' };
   }
 
   function startCounselingFromInbox(item: StudentInboxItem) {
-    const matched =
-      findStudentForInboxItem(item) ??
-      activeStudents.find(
-        (s) =>
-          s.full_name.toLowerCase().includes(item.student_name.toLowerCase()) &&
-          s.class_name.toLowerCase() === item.class_name.toLowerCase(),
-      );
+    const resolved = resolveInboxStudent(item);
     resetCounselingForm();
-    if (matched) handlePickCounselingStudent(matched.id);
+    if (resolved.student) {
+      handlePickCounselingStudent(resolved.student.id);
+    }
     setCReferral(`Kotak Masalah (${item.student_name} / ${item.class_name})`);
     setCSymptoms(`[${item.category}] ${item.message}`);
     setTab('konseling');
+    if (resolved.ambiguous) {
+      notify(
+        'info',
+        `Terdapat beberapa siswa bernama "${item.student_name}" di kelas ${item.class_name}. Pilih konseli secara manual berdasarkan NISN/NIS.`,
+      );
+      return;
+    }
     notify('info', 'Draf sesi konseling diisi dari Kotak Masalah. Lengkapi dan simpan.');
   }
 
@@ -309,10 +325,17 @@ export function ServicesCasesPage({
       const res = await importStudentInboxBatch(db, parsed);
       setInboxImportSummary(res);
       await onReload();
-      notify(
-        'success',
-        `Impor Kotak Masalah selesai: ${res.inserted} masuk, ${res.duplicates} duplikat dilewati, ${res.unmatchedCount} belum cocok siswa.`,
-      );
+      if (res.ambiguousCount > 0 || res.duplicateNameClassNames.length > 0) {
+        notify(
+          'info',
+          `Impor Kotak Masalah: ${res.inserted} masuk, ${res.duplicates} duplikat dilewati, ${res.ambiguousCount} ambigu nama kembar tanpa NISN/NIS.`,
+        );
+      } else {
+        notify(
+          'success',
+          `Impor Kotak Masalah selesai: ${res.inserted} masuk, ${res.duplicates} duplikat dilewati, ${res.unmatchedCount} belum cocok siswa.`,
+        );
+      }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal mengimpor respons Kotak Masalah.');
     } finally {
@@ -378,7 +401,7 @@ export function ServicesCasesPage({
     setHvFindings('');
     setHvAgreement('');
     setHvPhoto('');
-    notify('success', 'Log kunjungan rumah (Home Visit) tersimpan ke SQLite.');
+    notify('success', 'Catatan kunjungan rumah (Home Visit) berhasil disimpan.');
   }
 
   async function handleSaveGuestBook(e: React.FormEvent) {
@@ -594,7 +617,7 @@ export function ServicesCasesPage({
                   <option value={0}>-- Pilih siswa --</option>
                   {activeStudents.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.full_name} ({s.class_name})
+                      {formatStudentOptionLabel(s, duplicateNameClassSet)}
                     </option>
                   ))}
                 </select>
@@ -778,7 +801,7 @@ export function ServicesCasesPage({
                         <div>
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-semibold text-[#0F172A]">
-                              {st?.full_name ?? 'Siswa'} ({st?.class_name ?? '-'})
+                              {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
                             </span>
                             <StatusBadge tone="teal">
                               {rec.service_type} • Pertemuan #{rec.session_number}
@@ -894,6 +917,18 @@ export function ServicesCasesPage({
                 Ringkasan Impor Kotak Masalah: {inboxImportSummary.inserted} pesan baru masuk •{' '}
                 {inboxImportSummary.duplicates} duplikat dilewati • {inboxImportSummary.skippedEmpty} baris kosong dilewati.
               </p>
+              {inboxImportSummary.duplicateNameClassNames.length > 0 && (
+                <p className="mt-1 text-[#B45309]">
+                  Ditemukan siswa bernama + kelas sama di data siswa/berkas ({inboxImportSummary.duplicateNameClassNames.slice(0, 5).join(', ')}
+                  {inboxImportSummary.duplicateNameClassNames.length > 5 ? ', ...' : ''}) — pencocokan mengutamakan NISN/NIS.
+                </p>
+              )}
+              {inboxImportSummary.ambiguousCount > 0 && (
+                <p className="mt-1 text-[#B45309]">
+                  {inboxImportSummary.ambiguousCount} pesan memiliki nama+kelas kembar tanpa NISN/NIS sehingga tidak otomatis ditautkan (verifikasi manual):{' '}
+                  {inboxImportSummary.ambiguousSamples.join(', ')}.
+                </p>
+              )}
               {inboxImportSummary.unmatchedCount > 0 && (
                 <p className="mt-1 text-[#B45309]">
                   {inboxImportSummary.unmatchedCount} baris belum cocok persis dengan Data Siswa tetap disimpan agar tidak hilang:{' '}
@@ -922,7 +957,7 @@ export function ServicesCasesPage({
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {filteredInbox.map((item) => {
-                const matchedStudent = findStudentForInboxItem(item);
+                const { student: matchedStudent, ambiguous: isAmbiguous } = resolveInboxStudent(item);
                 const urgency = item.urgency ?? 'Sedang';
                 return (
                   <Card key={item.id} className="p-4">
@@ -933,19 +968,25 @@ export function ServicesCasesPage({
                             {item.student_name}{' '}
                             <span className="text-xs font-normal text-[#475569]">({item.class_name})</span>
                           </p>
-                          {!matchedStudent && (
-                            <StatusBadge tone="warning">Belum cocok di DB Siswa</StatusBadge>
-                          )}
+                          {isAmbiguous ? (
+                            <StatusBadge tone="warning">Nama kembar — verifikasi NISN/NIS</StatusBadge>
+                          ) : !matchedStudent ? (
+                            <StatusBadge tone="warning">Belum cocok di Data Siswa</StatusBadge>
+                          ) : null}
                         </div>
                         <p className="mt-0.5 text-xs text-[#0F766E]">
                           {item.category} • {item.preferred_time || 'Kapan saja'}
                           {item.reported_at ? ` • Lapor: ${item.reported_at}` : ''}
                         </p>
-                        {(item.nisn || item.contact) && (
+                        {(item.nisn || item.nis || item.contact) && (
                           <p className="mt-0.5 text-[11px] text-[#64748B] tabular-nums">
-                            {item.nisn ? `NISN: ${item.nisn}` : ''}
-                            {item.nisn && item.contact ? ' • ' : ''}
-                            {item.contact ? `Kontak: ${item.contact}` : ''}
+                            {[
+                              item.nisn ? `NISN: ${item.nisn}` : '',
+                              item.nis ? `NIS: ${item.nis}` : '',
+                              item.contact ? `Kontak: ${item.contact}` : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' • ')}
                           </p>
                         )}
                       </div>
@@ -1041,7 +1082,7 @@ export function ServicesCasesPage({
                   <option value={0}>-- Pilih siswa --</option>
                   {activeStudents.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.full_name} ({s.class_name})
+                      {formatStudentOptionLabel(s, duplicateNameClassSet)}
                     </option>
                   ))}
                 </select>
@@ -1141,7 +1182,7 @@ export function ServicesCasesPage({
                         <tr key={log.id} className="hover:bg-slate-50">
                           <td className="px-3 py-2.5">
                             <p className="font-semibold text-[#0F172A]">
-                              {st?.full_name ?? 'Siswa'} ({st?.class_name ?? '-'})
+                              {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
                             </p>
                             <p className="text-[11px] text-[#64748B] tabular-nums">{log.log_date}</p>
                             {isEwsTriggered && (
@@ -1211,7 +1252,7 @@ export function ServicesCasesPage({
                     <option value={0}>-- Pilih siswa --</option>
                     {activeStudents.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.full_name} ({s.class_name})
+                        {formatStudentOptionLabel(s, duplicateNameClassSet)}
                       </option>
                     ))}
                   </select>
@@ -1320,7 +1361,7 @@ export function ServicesCasesPage({
                       <div className="flex items-start justify-between gap-2">
                         <div>
                           <p className="font-semibold text-[#0F172A]">
-                            {st?.full_name ?? 'Siswa'} ({st?.class_name ?? '-'})
+                            {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
                           </p>
                           <p className="text-xs text-[#64748B] tabular-nums">
                             {hv.visit_date} • Ditemui: {hv.attendees || '-'}
@@ -1415,7 +1456,7 @@ export function ServicesCasesPage({
                   <option value={0}>-- Tidak terkait siswa spesifik --</option>
                   {activeStudents.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.full_name} ({s.class_name})
+                      {formatStudentOptionLabel(s, duplicateNameClassSet)}
                     </option>
                   ))}
                 </select>
@@ -1471,7 +1512,7 @@ export function ServicesCasesPage({
                         </div>
                         {st && (
                           <p className="mt-1 text-[#475569]">
-                            Siswa terkait: <strong>{st.full_name}</strong> ({st.class_name})
+                            Siswa terkait: <strong>{formatStudentOptionLabel(st, duplicateNameClassSet)}</strong>
                           </p>
                         )}
                         <p className="mt-1 text-[#0F172A]">{g.purpose}</p>
@@ -1525,7 +1566,7 @@ export function ServicesCasesPage({
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="font-semibold text-[#0F172A]">
-                            {st?.full_name ?? 'Siswa'} ({st?.class_name ?? '-'})
+                            {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
                           </span>
                           <StatusBadge tone={isDueOrOverdue ? 'danger' : 'teal'}>
                             {rec.next_session_date}
@@ -1578,6 +1619,9 @@ export function ServicesCasesPage({
                       <div className="flex items-center gap-2">
                         <span className="font-semibold text-[#0F172A]">
                           {item.student_name} ({item.class_name})
+                          {(item.nisn || item.nis)
+                            ? ` • ${item.nisn ? `NISN ${item.nisn}` : `NIS ${item.nis}`}`
+                            : ''}
                         </span>
                         <StatusBadge tone={item.status === 'Baru' ? 'danger' : 'warning'}>
                           {item.status}

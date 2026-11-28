@@ -15,6 +15,19 @@ interface SessionStudent {
   id: number;
   name: string;
   className: string;
+  nisn?: string;
+  nis?: string;
+}
+
+function formatPortalStudentLabel(st: SessionStudent, duplicateNameSet: Set<string>): string {
+  const key = st.name.trim().toLowerCase();
+  if (!duplicateNameSet.has(key)) return st.name;
+  const tag = st.nisn?.trim()
+    ? `NISN ${st.nisn.trim()}`
+    : st.nis?.trim()
+      ? `NIS ${st.nis.trim()}`
+      : `ID #${st.id}`;
+  return `${st.name} (${tag})`;
 }
 
 interface SociometryConfig {
@@ -205,6 +218,15 @@ async function bootPortal() {
 
   let renderSociometryCard: () => void = () => {};
 
+  function buildDupNameSet(items: SessionStudent[]): Set<string> {
+    const counts = new Map<string, number>();
+    for (const s of items) {
+      const k = s.name.trim().toLowerCase();
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    return new Set(Array.from(counts.entries()).filter(([, c]) => c >= 2).map(([k]) => k));
+  }
+
   function refreshStudentOptions() {
     studentSelect.replaceChildren();
     const ph = el('option', undefined, '-- Pilih nama kamu --');
@@ -212,13 +234,13 @@ async function bootPortal() {
     studentSelect.appendChild(ph);
 
     const kw = nameFilter.trim().toLowerCase();
-    const list = session.students.filter(
-      (s) =>
-        (!selectedClass || s.className === selectedClass) &&
-        (!kw || s.name.toLowerCase().includes(kw)),
+    const classList = session.students.filter(
+      (s) => !selectedClass || s.className === selectedClass,
     );
+    const dupSet = buildDupNameSet(classList);
+    const list = classList.filter((s) => !kw || s.name.toLowerCase().includes(kw));
     for (const st of list) {
-      const opt = el('option', undefined, st.name);
+      const opt = el('option', undefined, formatPortalStudentLabel(st, dupSet));
       opt.value = String(st.id);
       if (st.id === selectedStudentId) opt.selected = true;
       studentSelect.appendChild(opt);
@@ -260,10 +282,10 @@ async function bootPortal() {
       countPill.textContent = `Sosiometri Kelas ${selectedClass} • Pilih ${chosenIds.length}/${session.sociometry.maxChoices} teman sekelas (jawaban bersifat rahasia).`;
     } else if (isScale) {
       const answered = Object.keys(scaleMap).length;
-      const modeText = isLjd ? 'Mode LJD' : 'Mode Soal Lengkap';
+      const modeText = isLjd ? 'Lembar Jawab Cepat' : 'Mode Soal Lengkap';
       countPill.textContent = `${modeText}: ${answered} dari ${session.questions.length} nomor telah diisi.`;
     } else {
-      const modeText = isLjd ? 'Mode LJD' : 'Pilihan Pernyataan';
+      const modeText = isLjd ? 'Lembar Jawab Cepat' : 'Pilihan Pernyataan';
       countPill.textContent = `${modeText}: ketuk nomor/pernyataan yang sesuai kondisimu. (${checkedSet.size} butir dipilih)`;
     }
   }
@@ -277,6 +299,7 @@ async function bootPortal() {
       socCard.replaceChildren();
       socCard.appendChild(el('h2', 'card-title', '2. Pilihan Teman Sekelas'));
       const peers = session.students.filter((s) => !selectedClass || s.className === selectedClass);
+      const dupPeerSet = buildDupNameSet(peers);
 
       socCard.appendChild(el('p', 'domain-title', socCfg.criteriaQuestion));
       socCard.appendChild(
@@ -295,7 +318,7 @@ async function bootPortal() {
         const otherPicked = new Set(chosenIds.filter((_, idx) => idx !== slot));
         for (const peer of peers) {
           if (peer.id === selectedStudentId) continue;
-          const opt = el('option', undefined, peer.name);
+          const opt = el('option', undefined, formatPortalStudentLabel(peer, dupPeerSet));
           opt.value = String(peer.id);
           if (otherPicked.has(peer.id) || rejectedIds.includes(peer.id)) {
             opt.disabled = true;
@@ -363,7 +386,7 @@ async function bootPortal() {
           const otherNeg = new Set(rejectedIds.filter((_, idx) => idx !== slot));
           for (const peer of peers) {
             if (peer.id === selectedStudentId) continue;
-            const opt = el('option', undefined, peer.name);
+            const opt = el('option', undefined, formatPortalStudentLabel(peer, dupPeerSet));
             opt.value = String(peer.id);
             if (chosenIds.includes(peer.id) || otherNeg.has(peer.id)) {
               opt.disabled = true;
@@ -408,7 +431,7 @@ async function bootPortal() {
         el(
           'div',
           'warn-pill',
-          'Mode Lembar Jawaban Digital (LJD): Cocokkan nomor di layar ini dengan lembar soal cetak atau tampilan proyektor Guru BK.',
+          'Mode Lembar Jawab Cepat: Cocokkan nomor di layar ini dengan lembar soal cetak atau tampilan proyektor Guru BK.',
         ),
       );
     }

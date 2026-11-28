@@ -268,7 +268,7 @@ export function App() {
         }
       } catch (err) {
         if (active) {
-          setBootError(err instanceof Error ? err.message : 'Gagal membuka database lokal.');
+          setBootError(err instanceof Error ? err.message : 'Gagal membuka penyimpanan data aplikasi.');
         }
       } finally {
         if (active) setLoading(false);
@@ -348,7 +348,7 @@ export function App() {
   if (loading) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-[#F8FAFC] text-sm text-[#475569]">
-        Memuat database lokal SI Guru BK...
+        Memuat data SI Guru BK...
       </main>
     );
   }
@@ -406,7 +406,7 @@ export function App() {
         <Card className="max-w-lg p-6">
           <h1 className="text-lg font-bold text-[#0F172A]">Gagal Memuat Aplikasi</h1>
           <p className="mt-2 text-sm leading-relaxed text-[#475569]">
-            Database tidak dapat diakses.
+            Penyimpanan data aplikasi tidak dapat diakses.
           </p>
         </Card>
       </main>
@@ -438,7 +438,7 @@ export function App() {
             <p className="truncate text-[10px] font-medium text-[#475569]">Sistem Informasi Guru BK</p>
             <p className="truncate text-[11px] text-[#475569]">{settings.school_name}</p>
             <p className="truncate text-[10px] font-medium text-[#0F766E]">
-              {isTauriRuntime() ? 'SQLite Lokal' : 'Mode Browser (localStorage)'}
+              {isTauriRuntime() ? 'Penyimpanan Lokal Aman' : 'Mode Peramban Web'}
             </p>
           </div>
         </div>

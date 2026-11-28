@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS school_settings (
 CREATE TABLE IF NOT EXISTS students (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   nisn TEXT NOT NULL DEFAULT '',
+  nis TEXT NOT NULL DEFAULT '',
   full_name TEXT NOT NULL,
   gender TEXT NOT NULL DEFAULT 'L',
   class_name TEXT NOT NULL,
@@ -39,6 +40,8 @@ CREATE TABLE IF NOT EXISTS students (
   is_kip INTEGER NOT NULL DEFAULT 0,
   risk_flag INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'Aktif',
+  intervention_status TEXT NOT NULL DEFAULT 'none',
+  intervention_updated_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -176,6 +179,7 @@ CREATE TABLE IF NOT EXISTS student_inbox (
   student_name TEXT NOT NULL,
   class_name TEXT NOT NULL,
   nisn TEXT NOT NULL DEFAULT '',
+  nis TEXT NOT NULL DEFAULT '',
   category TEXT NOT NULL,
   message TEXT NOT NULL,
   urgency TEXT NOT NULL DEFAULT 'Sedang',

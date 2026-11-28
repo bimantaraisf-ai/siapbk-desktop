@@ -1,6 +1,13 @@
 import { useState } from 'react';
 import { ShieldAlert, Users } from 'lucide-react';
-import type { SociometryAnalysis, SociometryCategory } from '../lib/bkLogic';
+import {
+  buildDuplicateNameClassSet,
+  formatStudentOptionLabel,
+  normalizeClassToken,
+  normalizeStudentNameToken,
+  type SociometryAnalysis,
+  type SociometryCategory,
+} from '../lib/bkLogic';
 import { StatusBadge } from './ui';
 
 const CATEGORY_STYLE: Record<
@@ -23,6 +30,22 @@ export function SociogramGraph({ analysis }: { analysis: SociometryAnalysis }) {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [showMatrix, setShowMatrix] = useState(true);
   const nodeMap = new Map(analysis.nodes.map((n) => [n.student.id, n]));
+  const dupNameClassSet = buildDuplicateNameClassSet(analysis.nodes.map((n) => n.student));
+  const formatNodeName = (st: SociometryAnalysis['nodes'][number]['student']) =>
+    formatStudentOptionLabel(st, dupNameClassSet, { includeClass: false });
+  const getSvgShortLabel = (st: SociometryAnalysis['nodes'][number]['student']) => {
+    const base = shortName(st.full_name);
+    const isDup = dupNameClassSet.has(
+      `${normalizeStudentNameToken(st.full_name)}|${normalizeClassToken(st.class_name)}`,
+    );
+    if (!isDup) return base;
+    const tag = st.nisn?.trim()
+      ? st.nisn.trim().slice(-4)
+      : st.nis?.trim()
+        ? st.nis.trim().slice(-4)
+        : `#${st.id}`;
+    return `${base} (${tag})`;
+  };
   const selectedNode = selectedId ? nodeMap.get(selectedId) ?? null : null;
 
   const selectedIncoming = selectedNode
@@ -192,7 +215,7 @@ export function SociogramGraph({ analysis }: { analysis: SociometryAnalysis }) {
                     fontSize="10.5"
                     fontWeight="600"
                   >
-                    {shortName(node.student.full_name)}
+                    {getSvgShortLabel(node.student)}
                   </text>
                 </g>
               );
@@ -205,7 +228,7 @@ export function SociogramGraph({ analysis }: { analysis: SociometryAnalysis }) {
             <div className="mt-2 rounded-lg border border-[#CCFBF1] bg-[#F0FDFA] p-3 text-xs text-[#0F172A]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="font-semibold text-[#0F766E]">
-                  Sorotan Siswa: {selectedNode.student.full_name} ({selectedNode.category})
+                  Sorotan Siswa: {formatNodeName(selectedNode.student)} ({selectedNode.category})
                 </p>
                 <span className="font-mono text-[11px] text-[#334155]">
                   Ip={selectedNode.ip.toFixed(3)}
@@ -217,14 +240,20 @@ export function SociogramGraph({ analysis }: { analysis: SociometryAnalysis }) {
                 <strong>Dipilih oleh ({selectedIncoming.filter((e) => e.kind === 'positive').length}):</strong>{' '}
                 {selectedIncoming
                   .filter((e) => e.kind === 'positive')
-                  .map((e) => `${nodeMap.get(e.fromId)?.student.full_name ?? ''} (#${e.rank})`)
+                  .map((e) => {
+                    const st = nodeMap.get(e.fromId)?.student;
+                    return `${st ? formatNodeName(st) : ''} (#${e.rank})`;
+                  })
                   .join(', ') || 'Belum ada pemilih'}
               </p>
               <p className="mt-0.5 text-[#334155]">
                 <strong>Memilih ({selectedOutgoing.filter((e) => e.kind === 'positive').length}):</strong>{' '}
                 {selectedOutgoing
                   .filter((e) => e.kind === 'positive')
-                  .map((e) => `${nodeMap.get(e.toId)?.student.full_name ?? ''} (#${e.rank})`)
+                  .map((e) => {
+                    const st = nodeMap.get(e.toId)?.student;
+                    return `${st ? formatNodeName(st) : ''} (#${e.rank})`;
+                  })
                   .join(', ') || 'Belum mengisi'}
               </p>
               {selectedOutgoing.some((e) => e.reason) && (
@@ -264,7 +293,7 @@ export function SociogramGraph({ analysis }: { analysis: SociometryAnalysis }) {
                     }`}
                   >
                     <td className="px-3 py-2 font-medium text-[#0F172A]">
-                      <div>{n.student.full_name}</div>
+                      <div>{formatNodeName(n.student)}</div>
                       {!n.hasSubmitted && (
                         <span className="text-[10px] font-normal text-[#D97706]">Belum mengisi</span>
                       )}
@@ -304,14 +333,19 @@ export function SociogramGraph({ analysis }: { analysis: SociometryAnalysis }) {
               {analysis.mutualPairs.length === 0 ? (
                 <span className="text-[#64748B]">Belum ada pasangan saling memilih.</span>
               ) : (
-                analysis.mutualPairs.map((pair) => (
-                  <span
-                    key={`${pair.aId}-${pair.bId}`}
-                    className="rounded-full border border-[#99F6E4] bg-[#F0FDFA] px-2.5 py-1 text-[11px] font-medium text-[#0F766E]"
-                  >
-                    {shortName(pair.aName)} ↔ {shortName(pair.bName)}
-                  </span>
-                ))
+                analysis.mutualPairs.map((pair) => {
+                  const aSt = nodeMap.get(pair.aId)?.student;
+                  const bSt = nodeMap.get(pair.bId)?.student;
+                  return (
+                    <span
+                      key={`${pair.aId}-${pair.bId}`}
+                      className="rounded-full border border-[#99F6E4] bg-[#F0FDFA] px-2.5 py-1 text-[11px] font-medium text-[#0F766E]"
+                    >
+                      {aSt ? getSvgShortLabel(aSt) : shortName(pair.aName)} ↔{' '}
+                      {bSt ? getSvgShortLabel(bSt) : shortName(pair.bName)}
+                    </span>
+                  );
+                })
               )}
             </div>
           </div>
@@ -326,7 +360,13 @@ export function SociogramGraph({ analysis }: { analysis: SociometryAnalysis }) {
                     key={c.memberIds.join('-')}
                     className="rounded-full border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#334155]"
                   >
-                    Klik #{idx + 1}: {c.memberNames.map(shortName).join(', ')}
+                    Klik #{idx + 1}:{' '}
+                    {c.memberIds
+                      .map((id, i) => {
+                        const st = nodeMap.get(id)?.student;
+                        return st ? getSvgShortLabel(st) : shortName(c.memberNames[i] ?? '');
+                      })
+                      .join(', ')}
                   </span>
                 ))
               )}
@@ -358,8 +398,8 @@ export function SociogramGraph({ analysis }: { analysis: SociometryAnalysis }) {
                     Pemilih \ Dipilih
                   </th>
                   {analysis.nodes.map((col, idx) => (
-                    <th key={col.student.id} className="border-b border-[#E2E8F0] px-2 py-2" title={col.student.full_name}>
-                      {idx + 1}. {shortName(col.student.full_name)}
+                    <th key={col.student.id} className="border-b border-[#E2E8F0] px-2 py-2" title={formatNodeName(col.student)}>
+                      {idx + 1}. {getSvgShortLabel(col.student)}
                     </th>
                   ))}
                   <th className="border-b border-l border-[#E2E8F0] px-2 py-2">Status</th>
@@ -368,8 +408,8 @@ export function SociogramGraph({ analysis }: { analysis: SociometryAnalysis }) {
               <tbody className="divide-y divide-[#E2E8F0]">
                 {analysis.nodes.map((row, rIdx) => (
                   <tr key={row.student.id} className="hover:bg-slate-50">
-                    <td className="sticky left-0 z-10 border-r border-[#E2E8F0] bg-white px-3 py-1.5 text-left font-medium text-[#0F172A]">
-                      {rIdx + 1}. {shortName(row.student.full_name)}
+                    <td className="sticky left-0 z-10 border-r border-[#E2E8F0] bg-white px-3 py-1.5 text-left font-medium text-[#0F172A]" title={formatNodeName(row.student)}>
+                      {rIdx + 1}. {getSvgShortLabel(row.student)}
                     </td>
                     {analysis.nodes.map((col) => {
                       if (row.student.id === col.student.id) {

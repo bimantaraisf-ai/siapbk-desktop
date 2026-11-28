@@ -26,13 +26,20 @@ import {
   saveOtherAssessment,
 } from '../db/queries';
 import {
+  buildDuplicateNameClassSet,
   buildManualRecapDetail,
+  formatStudentOptionLabel,
   scoreAumPtsdlAssessment,
   scoreDcmAssessment,
   scoreRiasecAssessment,
   scoreVakAssessment,
 } from '../lib/bkLogic';
-import { buildCustomInstrumentTemplateXlsxBytes, parseCustomInstrumentSpreadsheet } from '../lib/excel';
+import {
+  buildCustomInstrumentTemplateXlsxBytes,
+  buildOtherAssessmentResultTemplateXlsxBytes,
+  parseCustomInstrumentSpreadsheet,
+  parseOtherAssessmentResultsSpreadsheet,
+} from '../lib/excel';
 import { pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import type {
   CustomInstrumentItemRow,
@@ -56,7 +63,7 @@ const TYPE_META: Record<
 > = {
   VAK: {
     title: 'Gaya Belajar (VAK)',
-    subtitle: 'Visual, Auditori, Kinestetik — Bank Soal Sekolah, LJD A/B/C atau 0-2, QR E2EE, dan Rekap Manual.',
+    subtitle: 'Visual, Auditori, Kinestetik — Paket Soal Sekolah, Lembar Jawab Cepat A/B/C atau 0–2, QR Wi-Fi, Impor Excel, dan Rekap Manual.',
     defaultScale: 'ABC',
     scaleOptions: [
       { value: 'ABC', label: 'Pilihan Tunggal A / B / C (Visual / Auditori / Kinestetik)' },
@@ -88,14 +95,14 @@ const TYPE_META: Record<
   },
   DCM: {
     title: 'Daftar Cek Masalah (DCM)',
-    subtitle: 'Pemetaan masalah per bidang (11 Bidang / kustom) via Bank Soal atau LJD nomor cepat.',
+    subtitle: 'Pemetaan masalah per bidang via Paket Soal, Lembar Jawab Cepat, atau Impor Hasil Excel.',
     defaultScale: 'CHECK',
     scaleOptions: [{ value: 'CHECK', label: 'Centang Masalah (Ya / Tidak)' }],
     domainChoices: DCM_DEFAULT_DOMAINS.map((d) => ({ code: d, label: d })),
   },
   AUM_PTSDL: {
     title: 'AUM PTSDL (Alat Ungkap Masalah Belajar)',
-    subtitle: 'Domain P, T, S, D, L dengan skala J / K / S / U / SL, arah skor (+/-), & 3 pertanyaan terbuka opsional.',
+    subtitle: 'Bidang P, T, S, D, L dengan skala J / K / S / U / SL, arah skor (+/-), 3 pertanyaan terbuka opsional, & Impor Hasil Excel.',
     defaultScale: 'AUM_5',
     scaleOptions: [{ value: 'AUM_5', label: 'Skala 5 Pilihan (J / K / S / U / SL)' }],
     domainChoices: AUM_PTSDL_DOMAINS.map((d) => ({ code: d.code, label: d.label })),
@@ -150,8 +157,8 @@ export function ByoiInstrumentPanel({
   const [draftItems, setDraftItems] = useState<Omit<CustomInstrumentItemRow, 'instrument_id'>[]>([]);
   const [openQuestions, setOpenQuestions] = useState<string[]>([...AUM_PTSDL_DEFAULT_OPEN_QUESTIONS]);
 
-  // LJD Quick Generator state
-  const [ljdTitle, setLjdTitle] = useState(`LJD ${meta.title}`);
+  // Generator Lembar Jawab Cepat state
+  const [ljdTitle, setLjdTitle] = useState(`Lembar Jawab ${meta.title}`);
   const [ljdScale, setLjdScale] = useState(meta.defaultScale);
   const [ljdVakCount, setLjdVakCount] = useState(30);
   const [ljdRiasecPerCode, setLjdRiasecPerCode] = useState(6);
@@ -174,10 +181,18 @@ export function ByoiInstrumentPanel({
   const [localOpenAnswers, setLocalOpenAnswers] = useState<string[]>(['', '', '']);
   const [manualNote, setManualNote] = useState('');
   const [saving, setSaving] = useState(false);
+  const [importingResults, setImportingResults] = useState(false);
+  const [resultImportNotice, setResultImportNotice] = useState<{
+    savedCount: number;
+    skippedReasons: string[];
+    duplicateNameClassNames: string[];
+    detectedFormat: 'rekap' | 'butir' | 'unknown';
+  } | null>(null);
 
   // Sync bank editor when switching instrument type or active config
   useEffect(() => {
-    setLjdTitle(`LJD ${meta.title}`);
+    setLjdTitle(`Lembar Jawab ${meta.title}`);
+    setResultImportNotice(null);
     setLjdScale(meta.defaultScale);
     if (instrumentType === 'AUM_PTSDL') {
       setLjdDomainCounts({ P: 10, T: 15, S: 10, D: 15, L: 15 });
@@ -218,6 +233,7 @@ export function ByoiInstrumentPanel({
   }, [activeConfig, customItems]);
 
   const studentNameMap = useMemo(() => new Map(students.map((s) => [s.id, s])), [students]);
+  const duplicateNameClassSet = useMemo(() => buildDuplicateNameClassSet(students), [students]);
   const historyRows = useMemo(
     () => otherAssessments.filter((a) => a.assessment_type === instrumentType),
     [otherAssessments, instrumentType],
@@ -305,7 +321,7 @@ export function ByoiInstrumentPanel({
     }
 
     if (generated.length === 0) {
-      notify('error', 'Jumlah butir LJD minimal 1 nomor.');
+      notify('error', 'Jumlah nomor soal minimal 1 nomor.');
       return;
     }
 
@@ -316,7 +332,7 @@ export function ByoiInstrumentPanel({
         {
           id,
           instrument_type: instrumentType,
-          title: ljdTitle.trim() || `LJD ${meta.title}`,
+          title: ljdTitle.trim() || `Lembar Jawab ${meta.title}`,
           mode: 'LJD',
           scale_mode: ljdScale,
           open_questions: instrumentType === 'AUM_PTSDL' && includeAumOpen ? openQuestions : [],
@@ -324,7 +340,7 @@ export function ByoiInstrumentPanel({
         generated,
       );
       await onReload();
-      notify('success', `LJD ${instrumentType} (${generated.length} nomor) disimpan dan siap disebar via QR Wi-Fi.`);
+      notify('success', `Lembar Jawab Cepat ${instrumentType} (${generated.length} nomor) disimpan dan siap disebar via QR Wi-Fi.`);
     } finally {
       setSaving(false);
     }
@@ -385,23 +401,23 @@ export function ByoiInstrumentPanel({
 
   async function handleDownloadTemplate() {
     const bytes = buildCustomInstrumentTemplateXlsxBytes(instrumentType);
-    const ok = await saveBinaryFile(`Template_${instrumentType}_SI_Guru_BK.xlsx`, bytes, {
+    const ok = await saveBinaryFile(`Template_Bank_Soal_${instrumentType}_SI_Guru_BK.xlsx`, bytes, {
       name: 'Excel Workbook',
       extensions: ['xlsx'],
     });
-    if (ok) notify('success', `Template Excel ${instrumentType} berhasil diunduh.`);
+    if (ok) notify('success', `Template Bank Soal ${instrumentType} berhasil diunduh.`);
   }
 
   async function handleImportExcel() {
     const picked = await pickAndReadBinaryFile({
-      name: `Excel Bank ${instrumentType}`,
+      name: `Excel Bank Soal ${instrumentType}`,
       extensions: ['xlsx', 'xls', 'csv'],
     });
     if (!picked) return;
     const id = `BANK-${instrumentType}-${Date.now()}`;
     const items = parseCustomInstrumentSpreadsheet(picked.data, instrumentType, id);
     if (items.length === 0) {
-      notify('error', 'Tidak ada baris valid yang terbaca dari file Excel.');
+      notify('error', 'Tidak ada baris valid yang terbaca dari berkas bank soal.');
       return;
     }
     const hasStatements = items.some((it) => it.statement.trim().length > 0);
@@ -410,7 +426,7 @@ export function ByoiInstrumentPanel({
       {
         id,
         instrument_type: instrumentType,
-        title: `${meta.title} (Impor Excel)`,
+        title: `${meta.title} (Impor Bank Soal)`,
         mode: hasStatements ? 'FULL' : 'LJD',
         scale_mode: bankScale,
         open_questions: instrumentType === 'AUM_PTSDL' ? openQuestions : [],
@@ -418,7 +434,84 @@ export function ByoiInstrumentPanel({
       items,
     );
     await onReload();
-    notify('success', `Berhasil mengimpor ${items.length} butir ${instrumentType}.`);
+    notify('success', `Berhasil mengunggah ${items.length} butir Bank Soal ${instrumentType}.`);
+  }
+
+  async function handleDownloadResultTemplate() {
+    const activeStudents = students.filter((s) => s.status === 'Aktif');
+    const bytes = buildOtherAssessmentResultTemplateXlsxBytes(
+      instrumentType,
+      activeStudents,
+      activeItemsList,
+    );
+    const ok = await saveBinaryFile(`Template_Impor_Hasil_${instrumentType}_SI_Guru_BK.xlsx`, bytes, {
+      name: 'Berkas Excel',
+      extensions: ['xlsx'],
+    });
+    if (ok) notify('success', `Template Impor Hasil ${instrumentType} berhasil diunduh.`);
+  }
+
+  async function handleImportResultExcel() {
+    setImportingResults(true);
+    try {
+      const picked = await pickAndReadBinaryFile({
+        name: `Excel Hasil ${instrumentType}`,
+        extensions: ['xlsx', 'xls', 'csv'],
+      });
+      if (!picked) return;
+
+      const parsed = parseOtherAssessmentResultsSpreadsheet(
+        picked.data,
+        instrumentType,
+        students,
+        activeItemsList,
+      );
+
+      for (const row of parsed.matched) {
+        await saveOtherAssessment(db, {
+          student_id: row.studentId,
+          assessment_type: instrumentType,
+          result_summary: row.resultSummary,
+          detail: row.detail,
+          taken_at: row.takenAt,
+        });
+      }
+
+      if (parsed.matched.length > 0) {
+        await onReload();
+      }
+
+      setResultImportNotice({
+        savedCount: parsed.matched.length,
+        skippedReasons: parsed.skippedReasons,
+        duplicateNameClassNames: parsed.duplicateNameClassNames,
+        detectedFormat: parsed.detectedFormat,
+      });
+
+      if (parsed.matched.length === 0) {
+        notify(
+          'error',
+          parsed.skippedReasons[0] ?? `Belum ada hasil siswa ${instrumentType} yang berhasil diimpor.`,
+        );
+      } else if (parsed.skippedReasons.length > 0 || parsed.duplicateNameClassNames.length > 0) {
+        notify(
+          'info',
+          `Impor hasil ${instrumentType}: ${parsed.matched.length} siswa tersimpan, ${parsed.skippedReasons.length} baris dilewati. Periksa rincian di layar.`,
+        );
+      } else {
+        notify(
+          'success',
+          `Impor hasil ${instrumentType} selesai: ${parsed.matched.length} hasil siswa berhasil disimpan.`,
+        );
+      }
+    } catch (err) {
+      notify(
+        'error',
+        err instanceof Error ? err.message : `Gagal memproses berkas hasil ${instrumentType}.`,
+      );
+    } finally {
+      setImportingResults(false);
+    }
   }
 
   async function handleSaveManualRecap(e: React.FormEvent) {
@@ -489,16 +582,16 @@ export function ByoiInstrumentPanel({
     setLocalScaleAnswers({});
     setLocalCheckedIds([]);
     setLocalOpenAnswers(['', '', '']);
-    notify('success', `Hasil ${instrumentType} berhasil dihitung dan disimpan ke SQLCipher.`);
+    notify('success', `Hasil ${instrumentType} berhasil dihitung dan disimpan ke Profil 360° Siswa.`);
   }
 
   return (
     <div className="space-y-5">
-      {/* Catatan Hak Cipta / BYOI */}
+      {/* Catatan Hak Cipta Instrumen Mandiri */}
       <div className="flex items-start gap-2.5 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-4 text-xs text-[#334155]">
         <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#0F766E]" aria-hidden="true" />
         <div>
-          <p className="font-semibold text-[#0F172A]">Kebijakan Instrumen Mandiri (BYOI & Mode LJD)</p>
+          <p className="font-semibold text-[#0F172A]">Kebijakan Instrumen Mandiri Sekolah & Lembar Jawab Cepat</p>
           <p className="mt-0.5 leading-relaxed">{BYOI_COPYRIGHT_NOTICE}</p>
         </div>
       </div>
@@ -511,10 +604,10 @@ export function ByoiInstrumentPanel({
               <h2 className="text-base font-semibold text-[#0F172A]">{meta.title}</h2>
               {activeConfig ? (
                 <StatusBadge tone="teal" icon={<CheckCircle2 className="h-3.5 w-3.5" />}>
-                  Aktif: {activeConfig.title} ({activeConfig.mode === 'LJD' ? 'LJD' : 'Soal Lengkap'} • {activeItemsList.length} butir)
+                  Aktif: {activeConfig.title} ({activeConfig.mode === 'LJD' ? 'Lembar Jawab Cepat' : 'Soal Lengkap'} • {activeItemsList.length} butir)
                 </StatusBadge>
               ) : (
-                <StatusBadge tone="warning">Belum ada bank / LJD aktif</StatusBadge>
+                <StatusBadge tone="warning">Belum ada paket soal aktif</StatusBadge>
               )}
             </div>
             <p className="text-xs text-[#475569]">{meta.subtitle}</p>
@@ -545,15 +638,15 @@ export function ByoiInstrumentPanel({
               className={btnPrimary}
             >
               <QrCode className="h-4 w-4" aria-hidden="true" />
-              <span>Sebar via QR Wi-Fi E2EE</span>
+              <span>Sebar via QR Wi-Fi</span>
             </button>
           </div>
         </div>
 
         <div className="mt-4 flex flex-wrap gap-2 border-t border-[#E2E8F0] pt-3">
           {[
-            { key: 'ljd' as SubMode, label: '1. Generator LJD Cepat (Tanpa Teks Soal)' },
-            { key: 'bank' as SubMode, label: '2. Bank Soal & Kunci Sekolah (Manual / Excel)' },
+            { key: 'ljd' as SubMode, label: '1. Generator Lembar Jawab Cepat (Tanpa Teks Soal)' },
+            { key: 'bank' as SubMode, label: '2. Bank Soal & Kunci Sekolah (Unggah Soal)' },
             { key: 'recap' as SubMode, label: '3. Input Rekap Skor Manual & Riwayat Siswa' },
           ].map((m) => (
             <button
@@ -572,13 +665,102 @@ export function ByoiInstrumentPanel({
         </div>
       </Card>
 
-      {/* SUBMODE 1: GENERATOR LJD CEPAT */}
+      {/* Kartu Impor Hasil Siswa via Excel (Terpisah dari Unggah Bank Soal) */}
+      <Card className="border-[#CCFBF1] bg-[#F0FDFA]/60 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-[#0F172A]">
+              <FileSpreadsheet className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+              <span>Impor Hasil Siswa ({instrumentType}) dari Excel</span>
+            </h3>
+            <p className="mt-0.5 text-xs text-[#475569]">
+              Khusus mengunggah nilai rekap per bidang atau jawaban per nomor butir siswa (terpisah dari unggah bank soal). Cocok otomatis lewat NISN, NIS, atau Nama + Kelas.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => void handleDownloadResultTemplate()}
+              className={btnSecondary}
+            >
+              <Download className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+              <span>Unduh Template Impor Hasil</span>
+            </button>
+            <button
+              type="button"
+              disabled={importingResults}
+              onClick={() => void handleImportResultExcel()}
+              className={btnPrimary}
+            >
+              <Upload className="h-4 w-4" aria-hidden="true" />
+              <span>{importingResults ? 'Memproses Hasil...' : 'Impor Hasil Excel'}</span>
+            </button>
+          </div>
+        </div>
+
+        {resultImportNotice && (
+          <div
+            className={`mt-3 rounded-lg border px-3.5 py-2.5 text-xs ${
+              resultImportNotice.skippedReasons.length > 0 || resultImportNotice.savedCount === 0
+                ? 'border-amber-200 bg-amber-50 text-amber-950'
+                : 'border-emerald-200 bg-white text-[#065F46]'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <p className="font-semibold">
+                  Ringkasan Impor Hasil {instrumentType}: {resultImportNotice.savedCount} siswa tersimpan
+                  {resultImportNotice.detectedFormat !== 'unknown'
+                    ? ` (Format terdeteksi: ${
+                        resultImportNotice.detectedFormat === 'rekap'
+                          ? 'Rekap Skor per Bidang'
+                          : 'Jawaban per Nomor Butir'
+                      })`
+                    : ''}
+                  .
+                </p>
+                {resultImportNotice.duplicateNameClassNames.length > 0 && (
+                  <p className="text-amber-900">
+                    Catatan: ditemukan siswa bernama dan kelas sama dalam berkas (
+                    {resultImportNotice.duplicateNameClassNames.slice(0, 4).join(', ')}
+                    {resultImportNotice.duplicateNameClassNames.length > 4 ? ', ...' : ''}) — pencocokan memprioritaskan NISN lalu NIS.
+                  </p>
+                )}
+                {resultImportNotice.skippedReasons.length > 0 && (
+                  <div className="space-y-0.5 text-amber-900">
+                    <p className="font-semibold">
+                      {resultImportNotice.skippedReasons.length} baris dilewati:
+                    </p>
+                    <ul className="list-disc space-y-0.5 pl-4">
+                      {resultImportNotice.skippedReasons.slice(0, 6).map((reason, rIdx) => (
+                        <li key={rIdx}>{reason}</li>
+                      ))}
+                      {resultImportNotice.skippedReasons.length > 6 && (
+                        <li>...dan {resultImportNotice.skippedReasons.length - 6} baris lainnya.</li>
+                      )}
+                    </ul>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setResultImportNotice(null)}
+                className="shrink-0 font-semibold hover:underline"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        )}
+      </Card>
+
+      {/* SUBMODE 1: GENERATOR LEMBAR JAWAB CEPAT */}
       {subMode === 'ljd' && (
         <Card className="p-5">
           <form onSubmit={handleGenerateLjd} className="space-y-4">
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div>
-                <label className={labelCls}>Nama Konfigurasi LJD</label>
+                <label className={labelCls}>Nama Paket Lembar Jawab Cepat</label>
                 <input
                   className={inputCls}
                   value={ljdTitle}
@@ -604,7 +786,7 @@ export function ByoiInstrumentPanel({
 
             {instrumentType === 'VAK' && (
               <div className="max-w-xs">
-                <label className={labelCls}>Jumlah Nomor Butir LJD (VAK)</label>
+                <label className={labelCls}>Jumlah Nomor Soal (VAK)</label>
                 <input
                   type="number"
                   min={3}
@@ -633,7 +815,7 @@ export function ByoiInstrumentPanel({
                   onChange={(e) => setLjdRiasecPerCode(Number(e.target.value) || 6)}
                 />
                 <p className="mt-1 text-[11px] text-[#64748B]">
-                  Total butir LJD: <strong>{ljdRiasecPerCode * 6} nomor</strong> (distribusi rotasi R, I, A, S, E, C; kunci tiap nomor tetap dapat diubah di tab Bank Soal).
+                  Total butir: <strong>{ljdRiasecPerCode * 6} nomor</strong> (distribusi rotasi R, I, A, S, E, C; kunci tiap nomor tetap dapat diubah di tab Bank Soal).
                 </p>
               </div>
             )}
@@ -701,7 +883,7 @@ export function ByoiInstrumentPanel({
             <div className="flex justify-end">
               <button type="submit" disabled={saving} className={btnPrimary}>
                 <Sparkles className="h-4 w-4" aria-hidden="true" />
-                <span>{saving ? 'Menyimpan...' : 'Buat LJD Digital & Aktifkan untuk QR'}</span>
+                <span>{saving ? 'Menyimpan...' : 'Buat Lembar Jawab Cepat & Aktifkan untuk QR'}</span>
               </button>
             </div>
           </form>
@@ -739,17 +921,17 @@ export function ByoiInstrumentPanel({
             <div className="flex flex-wrap gap-2">
               <button type="button" onClick={handleDownloadTemplate} className={btnSecondary}>
                 <Download className="h-4 w-4" aria-hidden="true" />
-                <span>Template Excel</span>
+                <span>Unduh Template Bank Soal</span>
               </button>
               <button type="button" onClick={handleImportExcel} className={btnSecondary}>
                 <Upload className="h-4 w-4" aria-hidden="true" />
-                <span>Impor Excel</span>
+                <span>Unggah Excel Bank Soal</span>
               </button>
               {activeConfig && (
                 <button
                   type="button"
                   onClick={async () => {
-                    if (!window.confirm('Hapus konfigurasi bank soal/LJD aktif ini?')) return;
+                    if (!window.confirm('Hapus paket bank soal / lembar jawab cepat aktif ini?')) return;
                     await deleteCustomInstrument(db, activeConfig.id);
                     await onReload();
                   }}
@@ -768,7 +950,7 @@ export function ByoiInstrumentPanel({
                 <tr>
                   <th className="px-2.5 py-2 w-12">No</th>
                   <th className="px-2.5 py-2 w-44">Bidang / Kunci</th>
-                  <th className="px-2.5 py-2">Teks Pernyataan (opsional untuk LJD)</th>
+                  <th className="px-2.5 py-2">Teks Pernyataan (opsional bila hanya nomor)</th>
                   {instrumentType === 'AUM_PTSDL' && <th className="px-2.5 py-2 w-32">Arah Skor</th>}
                   <th className="px-2.5 py-2 w-12 text-right">Hapus</th>
                 </tr>
@@ -777,7 +959,7 @@ export function ByoiInstrumentPanel({
                 {draftItems.length === 0 ? (
                   <tr>
                     <td colSpan={instrumentType === 'AUM_PTSDL' ? 5 : 4} className="px-4 py-6 text-center text-[#64748B]">
-                      Belum ada butir. Klik &ldquo;Tambah Butir&rdquo; di bawah, Impor Excel, atau pakai Generator LJD Cepat.
+                      Belum ada butir. Klik &ldquo;Tambah Butir&rdquo; di bawah, Unggah Bank Soal Excel, atau pakai Generator Lembar Jawab Cepat.
                     </td>
                   </tr>
                 ) : (
@@ -810,7 +992,7 @@ export function ByoiInstrumentPanel({
                         <input
                           className={`${inputCls} py-1 text-xs`}
                           value={item.statement}
-                          placeholder="Kosongkan jika memakai Mode LJD..."
+                          placeholder="Kosongkan bila memakai Lembar Jawab Cepat..."
                           onChange={(e) =>
                             setDraftItems((prev) =>
                               prev.map((r, rIdx) => (rIdx === idx ? { ...r, statement: e.target.value } : r)),
@@ -907,7 +1089,7 @@ export function ByoiInstrumentPanel({
                     <option value={0}>-- Pilih siswa --</option>
                     {students.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.full_name} ({s.class_name})
+                        {formatStudentOptionLabel(s, duplicateNameClassSet)}
                       </option>
                     ))}
                   </select>
@@ -958,7 +1140,7 @@ export function ByoiInstrumentPanel({
                     <option value={0}>-- Pilih siswa --</option>
                     {students.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.full_name} ({s.class_name})
+                        {formatStudentOptionLabel(s, duplicateNameClassSet)}
                       </option>
                     ))}
                   </select>
@@ -1043,7 +1225,7 @@ export function ByoiInstrumentPanel({
                     <div key={a.id} className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <strong className="text-[#0F172A]">
-                          {st ? `${st.full_name} (${st.class_name})` : `Siswa #${a.student_id}`}
+                          {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : `Siswa #${a.student_id}`}
                         </strong>
                         <span className="font-mono text-[10px] text-[#64748B]">{a.taken_at.slice(0, 10)}</span>
                       </div>

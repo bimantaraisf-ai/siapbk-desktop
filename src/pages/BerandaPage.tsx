@@ -9,6 +9,13 @@ import {
   Users,
 } from 'lucide-react';
 import { Card, EmptyState, SectionHeader, StatusBadge, btnPrimary, btnSecondary } from '../components/ui';
+import {
+  buildDuplicateNameClassSet,
+  formatStudentOptionLabel,
+  getStudentIdentityBadge,
+  normalizeClassToken,
+  normalizeStudentNameToken,
+} from '../lib/bkLogic';
 import type {
   CounselingRecord,
   EarlyWarningItem,
@@ -46,6 +53,7 @@ export function BerandaPage({
   const highCount = warnings.filter((w) => w.severity === 'high').length;
   const today = new Date().toISOString().slice(0, 10);
   const studentById = new Map(students.map((s) => [s.id, s]));
+  const duplicateNameClassSet = buildDuplicateNameClassSet(students);
 
   const followUpSchedule = counselingRecords
     .filter((r) => Boolean(r.next_session_date))
@@ -155,11 +163,18 @@ export function BerandaPage({
               {warnings.slice(0, 6).map((item) => (
                 <li key={item.student.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-[#0F172A]">{item.student.full_name}</span>
                       <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-[#334155]">
                         {item.student.class_name}
                       </span>
+                      {duplicateNameClassSet.has(
+                        `${normalizeStudentNameToken(item.student.full_name)}|${normalizeClassToken(item.student.class_name)}`,
+                      ) && (
+                        <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 tabular-nums">
+                          {getStudentIdentityBadge(item.student, true)}
+                        </span>
+                      )}
                       <StatusBadge
                         tone={item.severity === 'high' ? 'danger' : 'warning'}
                         icon={<AlertTriangle className="h-3 w-3" />}
@@ -206,7 +221,7 @@ export function BerandaPage({
                     <li key={rec.id} className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-[#0F172A]">
-                          {st?.full_name ?? 'Siswa'} ({st?.class_name ?? '-'})
+                          {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
                         </span>
                         <StatusBadge tone={isDue ? 'danger' : 'teal'}>{rec.next_session_date}</StatusBadge>
                       </div>
@@ -240,6 +255,9 @@ export function BerandaPage({
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-[#0F172A]">
                         {item.student_name} ({item.class_name})
+                        {(item.nisn || item.nis)
+                          ? ` • ${item.nisn ? `NISN ${item.nisn}` : `NIS ${item.nis}`}`
+                          : ''}
                       </span>
                       <StatusBadge tone="danger">Baru</StatusBadge>
                     </div>

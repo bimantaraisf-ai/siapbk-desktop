@@ -48,8 +48,8 @@ export function AboutPage({
 }) {
   const tauriMode = isTauriRuntime();
   const appVersion = dbStatus?.appVersion || '0.1.0';
-  const schemaVersion = dbStatus?.schemaVersion || 3;
-  const dbDir = dbStatus?.dbDir || 'Folder Data Aplikasi Pengguna (AppData)';
+  const schemaVersion = dbStatus?.schemaVersion || 5;
+  const dbDir = dbStatus?.dbDir || 'Folder Data Aplikasi Pengguna';
   const hideSidebarDonation = (settings.hide_sidebar_donation ?? 0) === 1;
 
   const [backingUp, setBackingUp] = useState(false);
@@ -59,7 +59,7 @@ export function AboutPage({
   async function handleQuickBackupBeforeUpdate() {
     if (!tauriMode) {
       onNavigate('pengaturan');
-      notify('info', 'Di mode browser, silakan ekspor cadangan JSON terenkripsi pada menu Pengaturan.');
+      notify('info', 'Pada mode peramban web, silakan ekspor berkas cadangan aman melalui menu Pengaturan.');
       return;
     }
     const dateTag = new Date().toISOString().slice(0, 10);
@@ -145,16 +145,16 @@ export function AboutPage({
               <dd className="font-semibold text-[#0F172A] tabular-nums">v{appVersion}</dd>
             </div>
             <div className="flex flex-wrap justify-between gap-2">
-              <dt className="text-[#64748B]">Versi Skema Database:</dt>
-              <dd className="font-semibold text-[#0F172A] tabular-nums">Skema v{schemaVersion} (SQLCipher)</dd>
+              <dt className="text-[#64748B]">Versi Struktur Data:</dt>
+              <dd className="font-semibold text-[#0F172A] tabular-nums">Struktur v{schemaVersion} (Terkunci Aman)</dd>
             </div>
             <div className="flex flex-wrap justify-between gap-2">
               <dt className="text-[#64748B]">Pengembang:</dt>
               <dd className="font-semibold text-[#0F172A]">Tim Pengembang SI Guru BK</dd>
             </div>
             <div className="flex flex-wrap justify-between gap-2">
-              <dt className="text-[#64748B]">Arsitektur Privasi:</dt>
-              <dd className="font-semibold text-[#0F766E]">Offline-First • Enkripsi Argon2id + SQLCipher</dd>
+              <dt className="text-[#64748B]">Sistem Keamanan:</dt>
+              <dd className="font-semibold text-[#0F766E]">Bekerja Tanpa Internet • Kunci Keamanan Ganda</dd>
             </div>
             <div className="pt-1">
               <dt className="text-[#64748B]">Lokasi Data Pengguna (Terpisah dari Installer):</dt>
@@ -176,15 +176,15 @@ export function AboutPage({
           </div>
 
           <p className="mt-2.5 text-xs leading-relaxed text-[#475569]">
-            Berkas database terenkripsi (<code className="font-mono">sigurubk.db</code> &{' '}
+            Berkas data terlindungi (<code className="font-mono">sigurubk.db</code> &{' '}
             <code className="font-mono">sigurubk.salt</code>) disimpan di folder data pengguna terpisah dari folder instalasi program. Memasang versi baru tidak menghapus data siswa, asesmen, konseling, kotak masalah, atau pengaturan.
           </p>
 
           <ol className="mt-3 space-y-1.5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 text-xs text-[#334155]">
-            <li>1. Klik <strong>Cadangkan Sebelum Update</strong> di bawah untuk menyimpan salinan aman <code className="font-mono">.sigurubk</code>.</li>
-            <li>2. Tutup jendela aplikasi SI Guru BK sepenuhnya sebelum menjalankan installer versi terbaru.</li>
-            <li>3. Jalankan installer update seperti biasa — folder data pengguna tetap utuh.</li>
-            <li>4. Buka aplikasi baru dan masukkan PIN 6 digit; migrasi skema tabel baru berjalan otomatis dan aman.</li>
+            <li>1. Klik <strong>Cadangkan Sebelum Pembaruan</strong> di bawah untuk menyimpan salinan aman <code className="font-mono">.sigurubk</code>.</li>
+            <li>2. Tutup jendela aplikasi SI Guru BK sepenuhnya sebelum menjalankan pemasang versi terbaru.</li>
+            <li>3. Jalankan pemasang pembaruan seperti biasa — folder data pengguna tetap utuh.</li>
+            <li>4. Buka aplikasi baru dan masukkan PIN 6 digit; penyesuaian struktur tabel terbaru berjalan otomatis dan aman.</li>
           </ol>
 
           <div className="mt-4 flex flex-wrap gap-2">
@@ -195,7 +195,7 @@ export function AboutPage({
               className={btnPrimary}
             >
               <Download className="h-4 w-4" aria-hidden="true" />
-              <span>{backingUp ? 'Membuat Cadangan...' : 'Cadangkan Sebelum Update'}</span>
+              <span>{backingUp ? 'Membuat Cadangan...' : 'Cadangkan Sebelum Pembaruan'}</span>
             </button>
             <button
               type="button"
@@ -203,7 +203,7 @@ export function AboutPage({
               className={btnSecondary}
             >
               <RefreshCw className="h-4 w-4" aria-hidden="true" />
-              <span>Buka Backup & Google Drive</span>
+              <span>Buka Cadangan & Google Drive</span>
             </button>
           </div>
         </Card>

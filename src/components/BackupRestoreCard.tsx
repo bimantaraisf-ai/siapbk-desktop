@@ -225,13 +225,13 @@ export function BackupRestoreCard({
         pendingArchive.kind === 'drive',
       );
       await onRestored();
-      notify('success', `Database berhasil dipulihkan dari ${pendingArchive.fileName}.`);
+      notify('success', `Data aplikasi berhasil dipulihkan dari ${pendingArchive.fileName}.`);
       setPendingArchive(null);
       setRestorePin('');
       void refreshDriveState(true);
     } catch (err) {
       setRestorePinErr(
-        err instanceof Error ? err.message : 'PIN salah atau pemulihan database gagal.',
+        err instanceof Error ? err.message : 'PIN salah atau pemulihan data gagal.',
       );
     } finally {
       setLocalBusy(false);
@@ -320,7 +320,7 @@ export function BackupRestoreCard({
         );
         await restoreAllTables(db, snapshot);
         await onRestored();
-        notify('success', 'Database berhasil dipulihkan dari file .sigurubk.');
+        notify('success', 'Data aplikasi berhasil dipulihkan dari berkas cadangan (.sigurubk).');
         setBrowserBackupMode(null);
         setBrowserPassword('');
         setBrowserRestoreText('');
@@ -343,34 +343,34 @@ export function BackupRestoreCard({
                 1.3 Cadangan & Pemulihan (Lokal & Google Drive)
               </h2>
               <p className="text-xs text-[#475569]">
-                Paket <code className="font-mono">.sigurubk</code> mengemas database SQLCipher,{' '}
-                <code className="font-mono">sigurubk.salt</code>, dan checksum SHA-256 secara utuh.
+                Paket <code className="font-mono">.sigurubk</code> mengemas berkas data utama,{' '}
+                <code className="font-mono">sigurubk.salt</code>, dan segel pemeriksa keaslian berkas secara utuh.
               </p>
             </div>
           </div>
           {tauriMode ? (
             <StatusBadge tone={driveStatus.connected ? 'success' : 'neutral'}>
-              {driveStatus.connected ? 'Google Drive Terhubung' : 'Mode Offline Siap'}
+              {driveStatus.connected ? 'Google Drive Terhubung' : 'Siap Tanpa Internet'}
             </StatusBadge>
           ) : (
-            <StatusBadge tone="neutral">Mode Browser</StatusBadge>
+            <StatusBadge tone="neutral">Mode Peramban Web</StatusBadge>
           )}
         </div>
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-          {/* Kolom Kiri: Cadangan Lokal Offline */}
+          {/* Kolom Kiri: Cadangan Lokal */}
           <div className="flex flex-col justify-between rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
             <div>
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
                 <h3 className="text-sm font-semibold text-[#0F172A]">
-                  Cadangan Lokal Offline (.sigurubk)
+                  Cadangan Lokal Tanpa Internet (.sigurubk)
                 </h3>
               </div>
               <p className="mt-1.5 text-xs leading-relaxed text-[#475569]">
                 {tauriMode
-                  ? 'Ekspor langsung snapshot terenkripsi SQLCipher + salt ke flashdisk/folder lokal tanpa internet. Saat pemulihan, integritas SHA-256 dan PIN brankas diverifikasi lebih dulu sebelum menimpa data aktif.'
-                  : 'Mode browser memakai cadangan JSON terenkripsi AES-256-GCM. Jalankan aplikasi desktop Windows untuk paket SQLCipher penuh & Google Drive.'}
+                  ? 'Ekspor langsung salinan data aman beserta berkas kunci pengamannya ke flashdisk/folder lokal tanpa internet. Saat pemulihan, keaslian berkas dan PIN brankas diperiksa terlebih dahulu sebelum mengganti data aktif.'
+                  : 'Mode peramban web memakai cadangan berkunci kata sandi pengaman. Jalankan aplikasi desktop Windows untuk paket cadangan penuh & Google Drive.'}
               </p>
             </div>
 
@@ -572,7 +572,7 @@ export function BackupRestoreCard({
         {pendingArchive && (
           <form onSubmit={handleConfirmArchiveRestore} className="space-y-4">
             <div className="rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] px-3 py-2.5 text-xs text-[#065F46]">
-              <p className="font-semibold">Checksum SHA-256 Terverifikasi</p>
+              <p className="font-semibold">Keaslian Berkas Terverifikasi</p>
               <p className="mt-0.5">
                 Sekolah: {pendingArchive.manifest.schoolName || 'SI Guru BK'} • Dibuat:{' '}
                 {formatDateTimeId(pendingArchive.manifest.createdAt)} • Ukuran:{' '}
@@ -580,8 +580,7 @@ export function BackupRestoreCard({
               </p>
             </div>
             <p className="text-xs leading-relaxed text-[#475569]">
-              Masukkan PIN brankas yang aktif saat cadangan ini dibuat. Jika PIN benar, database
-              saat ini akan dicadangkan sementara untuk rollback lalu diganti dengan aman.
+              Masukkan PIN brankas yang aktif saat cadangan ini dibuat. Jika PIN benar, data saat ini akan diamankan sementara untuk pencegahan kegagalan lalu diganti dengan aman.
             </p>
             <div>
               <label htmlFor="archive-restore-pin" className={labelCls}>
@@ -638,12 +637,12 @@ export function BackupRestoreCard({
         <form onSubmit={handleBrowserBackupSubmit} className="space-y-4">
           <p className="text-xs leading-relaxed text-[#475569]">
             {browserBackupMode === 'export'
-              ? 'Berkas cadangan akan dienkripsi menggunakan AES-256-GCM. Simpan kata sandi ini dengan aman.'
-              : 'Memulihkan cadangan akan mengganti seluruh data mode browser saat ini.'}
+              ? 'Berkas cadangan akan dikunci dengan kata sandi pengaman. Simpan kata sandi ini dengan baik.'
+              : 'Memulihkan cadangan akan mengganti seluruh data mode peramban web saat ini.'}
           </p>
           <div>
             <label htmlFor="backup-pass" className={labelCls}>
-              Kata Sandi Enkripsi (min. 4 karakter)
+              Kata Sandi Pengaman (min. 4 karakter)
             </label>
             <input
               id="backup-pass"
@@ -668,8 +667,8 @@ export function BackupRestoreCard({
               {localBusy
                 ? 'Memproses...'
                 : browserBackupMode === 'export'
-                  ? 'Enkripsi & Simpan'
-                  : 'Dekripsi & Pulihkan'}
+                  ? 'Kunci & Simpan'
+                  : 'Buka & Pulihkan'}
             </button>
           </div>
         </form>

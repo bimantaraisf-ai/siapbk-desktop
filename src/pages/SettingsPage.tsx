@@ -136,7 +136,7 @@ export function SettingsPage({
         counselors_json: JSON.stringify(counselors.filter((c) => c.name.trim())),
       });
       await onSettingsChanged();
-      notify('success', 'Identitas sekolah & pengaturan kop berhasil disimpan ke SQLite.');
+      notify('success', 'Identitas sekolah & pengaturan kop berhasil disimpan.');
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal menyimpan pengaturan.');
     } finally {
@@ -183,7 +183,7 @@ export function SettingsPage({
       notify(
         'success',
         tauriEncrypted
-          ? 'PIN & kunci enkripsi SQLCipher berhasil diperbarui.'
+          ? 'PIN & kunci brankas data berhasil diperbarui.'
           : 'PIN keamanan 6 digit berhasil diperbarui.',
       );
     } catch (err) {
@@ -250,7 +250,7 @@ export function SettingsPage({
               <div className="flex-1">
                 <p className="text-sm font-semibold text-[#0F172A]">Logo Sekolah / Instansi</p>
                 <p className="text-xs text-[#475569]">
-                  Format PNG/JPG/SVG (otomatis dikonversi ke PNG ukuran ringkas untuk SQLite & dokumen).
+                  Format PNG/JPG/SVG (otomatis disesuaikan ukurannya untuk aplikasi & dokumen cetak).
                 </p>
                 <div className="mt-2 flex flex-wrap gap-2">
                   <label className={`${btnSecondary} cursor-pointer text-xs`}>
@@ -526,8 +526,8 @@ export function SettingsPage({
             </div>
             <p className="text-xs leading-relaxed text-[#475569]">
               {tauriEncrypted
-                ? 'Melindungi enkripsi penuh database SQLCipher (Argon2id) & kerahasiaan konseli, auto-lock saat idle, dan pintasan '
-                : 'Melindungi asas kerahasiaan konseli dengan hash SHA-256 lokal, auto-lock saat idle, dan pintasan '}
+                ? 'Melindungi brankas data & kerahasiaan konseli, kunci otomatis saat tidak digunakan, dan pintasan '
+                : 'Melindungi asas kerahasiaan konseli dengan PIN keamanan, kunci otomatis saat tidak digunakan, dan pintasan '}
               <kbd className="rounded border border-slate-300 bg-slate-100 px-1 font-mono">Ctrl+L</kbd>.
             </p>
 
@@ -657,11 +657,11 @@ export function SettingsPage({
                 <h2 className="text-base font-semibold text-[#0F172A]">Pembaruan Aman & Penyimpanan Data</h2>
               </div>
               <StatusBadge tone="success">
-                v{dbStatus?.appVersion ?? '0.1.0'} • Skema v{dbStatus?.schemaVersion ?? 3}
+                v{dbStatus?.appVersion ?? '0.1.0'} • Struktur v{dbStatus?.schemaVersion ?? 5}
               </StatusBadge>
             </div>
             <p className="text-xs leading-relaxed text-[#475569]">
-              Data SQLCipher dan preferensi disimpan terpisah di folder data pengguna ({dbStatus?.dbDir || 'AppData'}), sehingga pembaruan aplikasi tidak menghapus data. Buat cadangan sebelum update pada kartu di bawah.
+              Data dan preferensi aplikasi tersimpan terpisah di folder data pengguna ({dbStatus?.dbDir || 'AppData'}), sehingga pembaruan aplikasi tidak menghapus data. Buat cadangan sebelum memperbarui aplikasi pada kartu di bawah.
             </p>
             {onNavigate && (
               <div className="mt-3 flex flex-wrap gap-2">

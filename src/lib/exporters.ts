@@ -13,9 +13,17 @@ import {
 } from 'docx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import type { LapelprogReport, ProtaPromesEntry, Workload24JpResult } from './bkLogic';
+import {
+  formatAkpdSummaryLines,
+  summarizeStudentAkpdResponse,
+  type LapelprogReport,
+  type ProtaPromesEntry,
+  type StudentAkpdSummary,
+  type Workload24JpResult,
+} from './bkLogic';
 import type {
   AkpdQuestionRow,
+  AkpdResponse,
   LetterContentPayload,
   RplDocument,
   RplEvaluation,
@@ -708,6 +716,110 @@ export function buildLapelprogPdfBytes(
   return new Uint8Array(doc.output('arraybuffer'));
 }
 
+const PDF_DOMAIN_BAR_COLOR: Record<string, [number, number, number]> = {
+  Pribadi: [15, 118, 110],
+  Sosial: [29, 78, 216],
+  Belajar: [180, 83, 9],
+  Karier: [109, 40, 217],
+};
+
+function drawAkpdDomainBarChartPdf(
+  doc: jsPDF,
+  startY: number,
+  akpd: AkpdResponse,
+  summary: StudentAkpdSummary,
+): number {
+  const margin = 14;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const contentWidth = pageWidth - margin * 2;
+  const boxHeight = 47;
+
+  let y = startY;
+  if (y + boxHeight > pageHeight - 18) {
+    doc.addPage();
+    y = 20;
+  }
+
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(margin, y, contentWidth, boxHeight, 2, 2, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(15, 23, 42);
+  doc.text(
+    `Komposisi Kebutuhan 4 Bidang AKPD (${akpd.academic_year}${akpd.package_key ? ` • ${akpd.package_key}` : ''})`,
+    margin + 4,
+    y + 5.8,
+  );
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(71, 85, 105);
+  const topHint =
+    summary.topDomains.length > 0 ? ` • Prioritas: ${summary.topDomains.join(', ')}` : '';
+  doc.text(`Total: ${summary.totalScore} butir${topHint}`, margin + contentWidth - 4, y + 5.8, {
+    align: 'right',
+  });
+
+  doc.setDrawColor(226, 232, 240);
+  doc.setLineWidth(0.25);
+  doc.line(margin + 3, y + 8.5, margin + contentWidth - 3, y + 8.5);
+
+  const trackX = margin + 28;
+  const trackW = 94;
+  const trackH = 4.2;
+
+  summary.domains.forEach((d, idx) => {
+    const rowY = y + 14 + idx * 7.2;
+    const barY = rowY - 3.2;
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(d.domain, margin + 4, rowY);
+
+    doc.setFillColor(226, 232, 240);
+    doc.roundedRect(trackX, barY, trackW, trackH, 1, 1, 'F');
+
+    if (d.sharePercent > 0 || d.score > 0) {
+      const fillW = Math.max(2, (trackW * d.sharePercent) / 100);
+      const rgb = PDF_DOMAIN_BAR_COLOR[d.domain] ?? [15, 118, 110];
+      doc.setFillColor(rgb[0], rgb[1], rgb[2]);
+      doc.roundedRect(trackX, barY, Math.min(trackW, fillW), trackH, 1, 1, 'F');
+    }
+
+    doc.setFont('helvetica', d.isTop ? 'bold' : 'normal');
+    doc.setFontSize(8);
+    if (d.isTop) {
+      doc.setTextColor(15, 23, 42);
+    } else {
+      doc.setTextColor(51, 65, 85);
+    }
+    doc.text(
+      `${d.score} butir (${d.sharePercent}%)${d.isTop ? ' [Prioritas]' : ''}`,
+      margin + contentWidth - 4,
+      rowY,
+      { align: 'right' },
+    );
+  });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  doc.setTextColor(100, 116, 139);
+  doc.text(
+    'Persentase menunjukkan komposisi kebutuhan siswa di antara 4 bidang layanan BK.',
+    margin + 4,
+    y + 43,
+  );
+
+  doc.setTextColor(15, 23, 42);
+  doc.setDrawColor(15, 23, 42);
+  return y + boxHeight;
+}
+
 export function buildStudentReportPdfBytes(
   detail: Student360Detail,
   settings: SchoolSettings,
@@ -715,6 +827,7 @@ export function buildStudentReportPdfBytes(
 ): Uint8Array {
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
   const st = detail.student;
   let y = drawKopPdf(doc, settings);
 
@@ -725,14 +838,21 @@ export function buildStudentReportPdfBytes(
   });
   y += 6;
 
+  const idLabel = [st?.nisn ? `NISN ${st.nisn}` : '', st?.nis ? `NIS ${st.nis}` : '']
+    .filter(Boolean)
+    .join(' • ');
+
   autoTable(doc, {
     startY: y,
+    margin: { left: 14, right: 14 },
     theme: 'grid',
     headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 9 },
-    styles: { fontSize: 9, cellPadding: 2.2 },
+    styles: { fontSize: 9, cellPadding: 2.2, textColor: [15, 23, 42], overflow: 'linebreak' },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
+    columnStyles: { 0: { cellWidth: 52, fontStyle: 'bold' }, 1: { cellWidth: 130 } },
     head: [['Identitas & Keluarga Siswa', 'Keterangan']],
     body: [
-      ['Nama Lengkap / NISN', `${st?.full_name ?? '-'} (${st?.nisn || '-'})`],
+      ['Nama Lengkap / Identitas', `${st?.full_name ?? '-'}${idLabel ? ` (${idLabel})` : ''}`],
       ['Kelas / Tingkat / Angkatan', `${st?.class_name ?? '-'} / ${st?.grade_level || '-'} / Angkatan ${st?.cohort_year || '-'}`],
       ['Tempat, Tanggal Lahir & L/P', `${st?.birth_place_date || '-'} (${st?.gender ?? '-'})`],
       ['Alamat', st?.address || '-'],
@@ -741,27 +861,24 @@ export function buildStudentReportPdfBytes(
     ],
   });
 
-  const qMap = new Map(akpdQuestions.map((q) => [q.id, q]));
   const latestAkpd = detail.akpdResponses[0];
   let nextY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 30) + 5;
 
   const assessmentRows: string[][] = [];
   if (latestAkpd) {
-    let checkedIds: string[] = [];
-    try {
-      const parsed = JSON.parse(latestAkpd.answers_json);
-      if (Array.isArray(parsed)) checkedIds = parsed.map(String);
-    } catch {
-      checkedIds = [];
-    }
-    const itemsText = checkedIds
-      .slice(0, 6)
-      .map((id) => qMap.get(id)?.statement ?? id)
-      .join('; ');
+    const akpdSummary = summarizeStudentAkpdResponse(latestAkpd, akpdQuestions);
+    nextY = drawAkpdDomainBarChartPdf(doc, nextY, latestAkpd, akpdSummary) + 5;
+    const summaryLines = formatAkpdSummaryLines(akpdSummary, {
+      maxItemsPerDomain: 2,
+      maxStatementChars: 64,
+    });
+    const compactScores = akpdSummary.domains
+      .map((d) => `${d.domain}: ${d.score}`)
+      .join('\n');
     assessmentRows.push([
-      `AKPD (${latestAkpd.academic_year})`,
-      `Pribadi: ${latestAkpd.score_pribadi}, Sosial: ${latestAkpd.score_sosial}, Belajar: ${latestAkpd.score_belajar}, Karier: ${latestAkpd.score_karier}`,
-      itemsText || `${checkedIds.length} butir dipilih`,
+      `AKPD (${latestAkpd.academic_year}${latestAkpd.package_key ? ` • ${latestAkpd.package_key}` : ''})`,
+      `Tgl: ${latestAkpd.submitted_at.slice(0, 10)}\nTotal: ${akpdSummary.totalScore} butir\n${compactScores}`,
+      summaryLines.join('\n'),
     ]);
   }
   for (const item of detail.otherAssessments) {
@@ -771,26 +888,43 @@ export function buildStudentReportPdfBytes(
     assessmentRows.push(['Asesmen BK', '-', 'Belum ada data asesmen tersimpan']);
   }
 
+  if (nextY > pageHeight - 36) {
+    doc.addPage();
+    nextY = 20;
+  }
+
   autoTable(doc, {
     startY: nextY,
+    margin: { left: 14, right: 14 },
     theme: 'grid',
     headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 9 },
-    styles: { fontSize: 8.5, cellPadding: 2 },
-    head: [['Instrumen Asesmen', 'Tanggal / Skor', 'Ringkasan / Butir Utama']],
+    styles: { fontSize: 8.5, cellPadding: 2.3, textColor: [15, 23, 42], overflow: 'linebreak', valign: 'top' },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
+    columnStyles: {
+      0: { cellWidth: 38, fontStyle: 'bold' },
+      1: { cellWidth: 38 },
+      2: { cellWidth: 106 },
+    },
+    head: [['Instrumen Asesmen', 'Tanggal / Skor', 'Ringkasan per Bidang & Butir Prioritas']],
     body: assessmentRows,
   });
 
   nextY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? nextY + 24) + 5;
+  if (nextY > pageHeight - 36) {
+    doc.addPage();
+    nextY = 20;
+  }
+
   const serviceRows: string[][] = [
     ...detail.counselingRecords.map((c) => [
       `Konseling ${c.service_type}`,
       c.session_date,
-      `${c.summary || c.symptoms || '-'}${c.follow_up_plan ? ` | Tindak Lanjut: ${c.follow_up_plan}` : ''}`,
+      `${c.summary || c.symptoms || '-'}${c.follow_up_plan ? `\nTindak Lanjut: ${c.follow_up_plan}` : ''}`,
     ]),
     ...detail.homeVisits.map((h) => [
       'Home Visit',
       h.visit_date,
-      `Temuan: ${h.findings || '-'} | Kesepakatan: ${h.agreement || '-'}`,
+      `Temuan: ${h.findings || '-'}\nKesepakatan: ${h.agreement || '-'}`,
     ]),
     ...detail.generatedLetters.map((l) => [
       `Surat (${l.letter_type.replace(/_/g, ' ')})`,
@@ -809,9 +943,16 @@ export function buildStudentReportPdfBytes(
 
   autoTable(doc, {
     startY: nextY,
+    margin: { left: 14, right: 14 },
     theme: 'grid',
     headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 9 },
-    styles: { fontSize: 8.5, cellPadding: 2 },
+    styles: { fontSize: 8.5, cellPadding: 2.3, textColor: [15, 23, 42], overflow: 'linebreak', valign: 'top' },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
+    columnStyles: {
+      0: { cellWidth: 38, fontStyle: 'bold' },
+      1: { cellWidth: 26 },
+      2: { cellWidth: 118 },
+    },
     head: [['Jenis Catatan / Layanan', 'Tanggal', 'Uraian & Tindak Lanjut']],
     body: serviceRows,
   });
