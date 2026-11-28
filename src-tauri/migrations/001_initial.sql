@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS school_settings (
   auto_lock_minutes INTEGER NOT NULL DEFAULT 5,
   letter_counter INTEGER NOT NULL DEFAULT 0,
   confirm_student_delete INTEGER NOT NULL DEFAULT 1,
+  hide_sidebar_donation INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -174,8 +175,12 @@ CREATE TABLE IF NOT EXISTS student_inbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   student_name TEXT NOT NULL,
   class_name TEXT NOT NULL,
+  nisn TEXT NOT NULL DEFAULT '',
   category TEXT NOT NULL,
   message TEXT NOT NULL,
+  urgency TEXT NOT NULL DEFAULT 'Sedang',
+  contact TEXT NOT NULL DEFAULT '',
+  reported_at TEXT NOT NULL DEFAULT '',
   preferred_time TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'Baru',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))

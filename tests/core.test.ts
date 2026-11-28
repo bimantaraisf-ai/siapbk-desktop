@@ -20,6 +20,7 @@ import {
   exportAllTables,
   getSchoolSettings,
   getStudent360Detail,
+  importStudentInboxBatch,
   importStudentsBatch,
   listAkpdQuestions,
   listAkpdResponses,
@@ -45,6 +46,7 @@ import {
   saveRplDocument,
   saveStudent,
   updateConfirmStudentDeletePref,
+  updateHideDonationPref,
   updateSchoolSettings,
   updateStudentInboxStatus,
   type BackupSnapshot,
@@ -74,12 +76,15 @@ import {
 import {
   buildAkpdTemplateXlsxBytes,
   buildCustomInstrumentTemplateXlsxBytes,
+  buildInboxTemplateXlsxBytes,
   buildStudentTemplateXlsxBytes,
   formatExcelDateOrText,
   parseAkpdSpreadsheet,
   parseCustomInstrumentSpreadsheet,
+  parseInboxSpreadsheet,
   parseStudentsSpreadsheet,
 } from '../src/lib/excel.ts';
+import { applyAppTheme, getStoredTheme } from '../src/lib/theme.ts';
 import {
   buildLapelprogDocxBytes,
   buildLapelprogPdfBytes,
@@ -1173,5 +1178,185 @@ test('Sinkronisasi Delta Wi-Fi menghindari duplikasi antar perangkat dan membata
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
     rawA.close();
     rawB.close();
+  }
+});
+
+test('Kotak Masalah Template, Parser Google Form (Excel/CSV), Deduplikasi Impor, Preferensi Donasi & Tema Gelap/Terang', async () => {
+  const tplBytes = buildInboxTemplateXlsxBytes();
+  const tplWb = XLSX.read(tplBytes, { type: 'array' });
+  assert.deepEqual(tplWb.SheetNames, ['Templat_Kotak_Masalah', 'Panduan_Google_Form']);
+
+  const students = [
+    {
+      id: 101,
+      nisn: '0081234567',
+      full_name: 'Aulia Rahma Putri',
+      gender: 'P' as const,
+      class_name: 'X-A',
+      grade_level: 'X',
+      cohort_year: '2026',
+      birth_place_date: '',
+      address: '',
+      parent_name: '',
+      parent_phone: '',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif' as const,
+    },
+    {
+      id: 102,
+      nisn: '0087654321',
+      full_name: 'Rafi Pratama',
+      gender: 'L' as const,
+      class_name: 'XI-B',
+      grade_level: 'XI',
+      cohort_year: '2025',
+      birth_place_date: '',
+      address: '',
+      parent_name: '',
+      parent_phone: '',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif' as const,
+    },
+  ];
+
+  // Uji format respons khas Google Form + baris belum cocok + baris kosong
+  const gfWb = XLSX.utils.book_new();
+  const gfRows = [
+    [
+      'Cap Waktu',
+      'NISN',
+      'Nama Kamu',
+      'Kelas Saat Ini',
+      'Topik Masalah',
+      'Ceritakan masalahmu',
+      'Seberapa mendesak?',
+      'No. WhatsApp',
+      'Waktu Luang',
+    ],
+    [
+      46354.354166666664,
+      '0081234567',
+      'Aulia Putri',
+      'X A',
+      'Belajar',
+      'Sulit mengatur jadwal belajar menjelang PAS.',
+      'Mendesak / Tinggi',
+      '081234567890',
+      'Jam Istirahat',
+    ],
+    [
+      '28/11/2026 09:15:00',
+      '',
+      'Rafi Pratama',
+      'XI B',
+      'Sosial',
+      'Merasa canggung beradaptasi di kelompok tugas.',
+      '1',
+      '',
+      'Sepulang Sekolah',
+    ],
+    [
+      '28/11/2026 10:00:00',
+      '',
+      'Siswa Baru Belum Terdata',
+      'XII-Z',
+      'Pribadi',
+      'Ingin berkonsultasi mengenai pilihan studi lanjut.',
+      '',
+      '0899887766',
+      'Kapan saja',
+    ],
+    ['', '', '', '', '', '', '', '', ''],
+  ];
+  XLSX.utils.book_append_sheet(gfWb, XLSX.utils.aoa_to_sheet(gfRows), 'Form Responses 1');
+  const gfBytes = new Uint8Array(XLSX.write(gfWb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+
+  const parsed = parseInboxSpreadsheet(gfBytes, students);
+  assert.equal(parsed.rows.length, 3);
+  assert.equal(parsed.skippedEmpty, 1);
+  assert.equal(parsed.unmatchedCount, 1);
+  assert.equal(parsed.rows[0].student_name, 'Aulia Rahma Putri');
+  assert.equal(parsed.rows[0].class_name, 'X-A');
+  assert.equal(parsed.rows[0].urgency, 'Tinggi');
+  assert.ok(parsed.rows[0].reported_at.startsWith('2026-11-28'));
+  assert.equal(parsed.rows[1].matched_student_id, 102);
+  assert.equal(parsed.rows[1].urgency, 'Rendah');
+  assert.equal(parsed.rows[2].matched_student_id, null);
+  assert.equal(parsed.rows[2].urgency, 'Sedang');
+
+  const { db, raw } = createSqliteTestExecutor();
+  const store = new Map<string, string>();
+  const prevStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+      clear: () => store.clear(),
+    },
+  });
+  try {
+    await seedDatabase(db);
+
+    const imp1 = await importStudentInboxBatch(db, parsed);
+    assert.equal(imp1.inserted, 3);
+    assert.equal(imp1.duplicates, 0);
+    assert.equal(imp1.unmatchedCount, 1);
+
+    // Re-impor ulang berkas yang sama wajib bebas duplikat
+    const imp2 = await importStudentInboxBatch(db, parsed);
+    assert.equal(imp2.inserted, 0);
+    assert.equal(imp2.duplicates, 3);
+    assert.equal((await listStudentInbox(db)).length, 3);
+
+    // Uji status & catatan perbaikan RPL
+    await saveRplDocument(db, {
+      academic_year: '2026/2027',
+      semester: 'Ganjil',
+      target_class: 'X-A',
+      service_component: 'Layanan Dasar',
+      service_domain: 'Belajar',
+      topic: 'Manajemen Waktu PAS',
+      skkpd_goal: 'Kematangan Intelektual',
+      purpose: 'Mengatur jadwal belajar',
+      method: 'Diskusi',
+      media: 'LKPD',
+      steps: { durasi: '45 Menit', apersepsi: 'A', inti: 'B', penutup: 'C' },
+      lkpd_text: 'Refleksi',
+      evaluation: {
+        proses: 'Aktif',
+        hasil: 'Baik',
+        status: 'Perlu Perbaikan',
+        revisionNote: 'Tambah contoh jadwal harian',
+      },
+    });
+    const rpls = await listRplDocuments(db);
+    assert.equal(rpls.length, 1);
+    const ev = JSON.parse(rpls[0].evaluation_json) as { status?: string; revisionNote?: string };
+    assert.equal(ev.status, 'Perlu Perbaikan');
+    assert.equal(ev.revisionNote, 'Tambah contoh jadwal harian');
+
+    // Uji preferensi sembunyikan tombol donasi kiri
+    const initCfg = await getSchoolSettings(db);
+    assert.equal(initCfg.hide_sidebar_donation ?? 0, 0);
+    await updateHideDonationPref(db, true);
+    assert.equal((await getSchoolSettings(db)).hide_sidebar_donation, 1);
+    await updateHideDonationPref(db, false);
+    assert.equal((await getSchoolSettings(db)).hide_sidebar_donation, 0);
+
+    // Uji preferensi tema gelap/terang
+    assert.equal(getStoredTheme(), 'light');
+    applyAppTheme('dark');
+    assert.equal(getStoredTheme(), 'dark');
+    applyAppTheme('light');
+    assert.equal(getStoredTheme(), 'light');
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+    raw.close();
   }
 });

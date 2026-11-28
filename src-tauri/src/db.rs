@@ -15,6 +15,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
+const CURRENT_DB_SCHEMA_VERSION: u32 = 3;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 
 #[derive(Clone)]
@@ -63,6 +64,8 @@ pub struct DbStatusResponse {
     pub has_legacy_pin: bool,
     pub school_name: String,
     pub db_dir: String,
+    pub app_version: String,
+    pub schema_version: u32,
 }
 
 #[derive(Serialize)]
@@ -333,11 +336,23 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("sociometry_sessions", "negative_criteria", "ALTER TABLE sociometry_sessions ADD COLUMN negative_criteria TEXT NOT NULL DEFAULT '';"),
         ("sociometry_sessions", "max_negative", "ALTER TABLE sociometry_sessions ADD COLUMN max_negative INTEGER NOT NULL DEFAULT 1;"),
         ("school_settings", "confirm_student_delete", "ALTER TABLE school_settings ADD COLUMN confirm_student_delete INTEGER NOT NULL DEFAULT 1;"),
+        ("school_settings", "hide_sidebar_donation", "ALTER TABLE school_settings ADD COLUMN hide_sidebar_donation INTEGER NOT NULL DEFAULT 0;"),
         ("students", "cohort_year", "ALTER TABLE students ADD COLUMN cohort_year TEXT NOT NULL DEFAULT '';"),
         ("students", "updated_at", "ALTER TABLE students ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"),
+        ("student_inbox", "nisn", "ALTER TABLE student_inbox ADD COLUMN nisn TEXT NOT NULL DEFAULT '';"),
+        ("student_inbox", "urgency", "ALTER TABLE student_inbox ADD COLUMN urgency TEXT NOT NULL DEFAULT 'Sedang';"),
+        ("student_inbox", "contact", "ALTER TABLE student_inbox ADD COLUMN contact TEXT NOT NULL DEFAULT '';"),
+        ("student_inbox", "reported_at", "ALTER TABLE student_inbox ADD COLUMN reported_at TEXT NOT NULL DEFAULT '';"),
     ];
     for (table, col, sql) in migrations {
         ensure_column(conn, table, col, sql)?;
+    }
+    let current_ver: u32 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap_or(0);
+    if current_ver < CURRENT_DB_SCHEMA_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"))
+            .map_err(|_| "Gagal memperbarui versi skema database.".to_string())?;
     }
     Ok(())
 }
@@ -471,6 +486,8 @@ pub fn inspect_status_with_paths(conn_unlocked: bool, paths: &DbPaths) -> Result
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
+    let app_version = env!("CARGO_PKG_VERSION").to_string();
+
     if !initialized {
         return Ok(DbStatusResponse {
             initialized: false,
@@ -480,6 +497,8 @@ pub fn inspect_status_with_paths(conn_unlocked: bool, paths: &DbPaths) -> Result
             has_legacy_pin: false,
             school_name: String::new(),
             db_dir,
+            app_version,
+            schema_version: CURRENT_DB_SCHEMA_VERSION,
         });
     }
 
@@ -493,6 +512,8 @@ pub fn inspect_status_with_paths(conn_unlocked: bool, paths: &DbPaths) -> Result
             has_legacy_pin: inspection.has_pin,
             school_name: inspection.school_name,
             db_dir,
+            app_version,
+            schema_version: CURRENT_DB_SCHEMA_VERSION,
         });
     }
 
@@ -504,6 +525,8 @@ pub fn inspect_status_with_paths(conn_unlocked: bool, paths: &DbPaths) -> Result
         has_legacy_pin: false,
         school_name: String::new(),
         db_dir,
+        app_version,
+        schema_version: CURRENT_DB_SCHEMA_VERSION,
     })
 }
 
@@ -1122,5 +1145,43 @@ mod tests {
             rows[0]["full_name"],
             JsonValue::String("Siswa Tanpa PIN Awal".into())
         );
+    }
+
+    #[test]
+    fn schema_migration_is_idempotent_and_preserves_existing_data() {
+        let dir = TempDirGuard::new("schema_upgrade");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "246810".to_string()).unwrap();
+
+        {
+            let conn = slot.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, class_name, status) VALUES ('990011', 'Ani Lestari', 'X-A', 'Aktif');",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO student_inbox (student_name, class_name, category, message) VALUES ('Ani Lestari', 'X-A', 'Belajar', 'Butuh konseling');",
+                [],
+            )
+            .unwrap();
+            // Simulasikan skema lebih lama (user_version = 1) untuk memastikan migrasi idempoten berjalan aman.
+            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        }
+        lock_slot(&mut slot);
+
+        unlock_with_paths(&mut slot, &paths, "246810".to_string()).unwrap();
+        let conn = slot.as_ref().unwrap();
+        let ver: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, CURRENT_DB_SCHEMA_VERSION);
+        let st_count: i64 = conn.query_row("SELECT count(*) FROM students;", [], |r| r.get(0)).unwrap();
+        let inbox_count: i64 = conn.query_row("SELECT count(*) FROM student_inbox;", [], |r| r.get(0)).unwrap();
+        assert_eq!(st_count, 1);
+        assert_eq!(inbox_count, 1);
+        let hide_don: i64 = conn
+            .query_row("SELECT hide_sidebar_donation FROM school_settings WHERE id = 1;", [], |r| r.get(0))
+            .unwrap_or(0);
+        assert_eq!(hide_don, 0);
     }
 }

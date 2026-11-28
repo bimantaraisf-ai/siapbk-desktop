@@ -1,11 +1,16 @@
 import { useEffect, useState } from 'react';
 import {
   Building2,
+  FolderLock,
+  Heart,
+  Info,
   KeyRound,
   Lock,
+  Moon,
   Plus,
   Save,
   ShieldCheck,
+  Sun,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -20,21 +25,30 @@ import {
   inputCls,
   labelCls,
 } from '../components/ui';
-import { changeDbPin, isTauriRuntime, type SqlExecutor } from '../db/client';
-import { updatePinHash, updateSchoolSettings } from '../db/queries';
+import { changeDbPin, isTauriRuntime, type DbStatus, type SqlExecutor } from '../db/client';
+import { updateHideDonationPref, updatePinHash, updateSchoolSettings } from '../db/queries';
 import { imageFileToPngDataUrl } from '../lib/files';
 import { hashPin, isValidPinFormat, verifyPin } from '../lib/security';
-import type { CounselorEntry, SchoolSettings } from '../types/models';
+import type { AppTheme } from '../lib/theme';
+import type { CounselorEntry, NavKey, SchoolSettings } from '../types/models';
 
 export function SettingsPage({
   db,
+  dbStatus,
   settings,
+  theme = 'light',
+  onChangeTheme,
+  onNavigate,
   onSettingsChanged,
   onLockNow,
   notify,
 }: {
   db: SqlExecutor;
+  dbStatus?: DbStatus | null;
   settings: SchoolSettings;
+  theme?: AppTheme;
+  onChangeTheme?: (next: AppTheme) => void;
+  onNavigate?: (tab: NavKey) => void;
   onSettingsChanged: () => Promise<void>;
   onLockNow: () => void;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
@@ -54,6 +68,7 @@ export function SettingsPage({
     counselor_nip: settings.counselor_nip,
     auto_lock_minutes: settings.auto_lock_minutes,
     confirm_student_delete: settings.confirm_student_delete ?? 1,
+    hide_sidebar_donation: settings.hide_sidebar_donation ?? 0,
   });
 
   const [counselors, setCounselors] = useState<CounselorEntry[]>(() => {
@@ -87,6 +102,7 @@ export function SettingsPage({
       counselor_nip: settings.counselor_nip,
       auto_lock_minutes: settings.auto_lock_minutes,
       confirm_student_delete: settings.confirm_student_delete ?? 1,
+      hide_sidebar_donation: settings.hide_sidebar_donation ?? 0,
     });
     try {
       setCounselors(JSON.parse(settings.counselors_json || '[]') as CounselorEntry[]);
@@ -574,6 +590,91 @@ export function SettingsPage({
                 )}
               </div>
             </form>
+          </Card>
+
+          <Card className="p-5">
+            <div className="mb-3 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                {theme === 'dark' ? (
+                  <Moon className="h-5 w-5 text-[#0F766E]" aria-hidden="true" />
+                ) : (
+                  <Sun className="h-5 w-5 text-[#0F766E]" aria-hidden="true" />
+                )}
+                <h2 className="text-base font-semibold text-[#0F172A]">1.3 Tampilan Tema & Antarmuka</h2>
+              </div>
+              <StatusBadge tone="teal">{theme === 'dark' ? 'Gelap' : 'Terang'}</StatusBadge>
+            </div>
+
+            {onChangeTheme && (
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => onChangeTheme('light')}
+                  className={theme === 'light' ? btnPrimary : btnSecondary}
+                >
+                  <Sun className="h-4 w-4" aria-hidden="true" />
+                  <span>Tema Terang</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeTheme('dark')}
+                  className={theme === 'dark' ? btnPrimary : btnSecondary}
+                >
+                  <Moon className="h-4 w-4" aria-hidden="true" />
+                  <span>Tema Gelap</span>
+                </button>
+              </div>
+            )}
+
+            <label className="mt-4 flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs text-[#334155]">
+              <input
+                type="checkbox"
+                checked={form.hide_sidebar_donation === 1}
+                onChange={async (e) => {
+                  const hidden = e.target.checked;
+                  setForm((p) => ({ ...p, hide_sidebar_donation: hidden ? 1 : 0 }));
+                  await updateHideDonationPref(db, hidden);
+                  await onSettingsChanged();
+                  notify(
+                    'info',
+                    hidden
+                      ? 'Tombol Donasi di sisi kiri disembunyikan (tetap ada di menu Tentang Aplikasi).'
+                      : 'Tombol Donasi di sisi kiri ditampilkan kembali.',
+                  );
+                }}
+                className="mt-0.5 h-4 w-4 accent-[#0F766E]"
+              />
+              <span>
+                Sembunyikan tombol <strong>Donasi</strong> di sidebar kiri (informasi donasi tetap dapat diakses melalui halaman Tentang Aplikasi).
+              </span>
+            </label>
+          </Card>
+
+          <Card className="p-5">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FolderLock className="h-5 w-5 text-[#0F766E]" aria-hidden="true" />
+                <h2 className="text-base font-semibold text-[#0F172A]">Pembaruan Aman & Penyimpanan Data</h2>
+              </div>
+              <StatusBadge tone="success">
+                v{dbStatus?.appVersion ?? '0.1.0'} • Skema v{dbStatus?.schemaVersion ?? 3}
+              </StatusBadge>
+            </div>
+            <p className="text-xs leading-relaxed text-[#475569]">
+              Data SQLCipher dan preferensi disimpan terpisah di folder data pengguna ({dbStatus?.dbDir || 'AppData'}), sehingga pembaruan aplikasi tidak menghapus data. Buat cadangan sebelum update pada kartu di bawah.
+            </p>
+            {onNavigate && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button type="button" onClick={() => onNavigate('tentang')} className={btnSecondary}>
+                  <Info className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Tentang Aplikasi & Panduan Update</span>
+                </button>
+                <button type="button" onClick={() => onNavigate('tentang')} className={btnSecondary}>
+                  <Heart className="h-3.5 w-3.5 text-[#DC2626]" aria-hidden="true" />
+                  <span>Info Developer & Donasi</span>
+                </button>
+              </div>
+            )}
           </Card>
         </div>
       </div>

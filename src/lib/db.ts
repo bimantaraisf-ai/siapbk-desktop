@@ -13,6 +13,8 @@ export interface DbStatus {
   hasLegacyPin: boolean;
   schoolName: string;
   dbDir: string;
+  appVersion?: string;
+  schemaVersion?: number;
 }
 
 const STORAGE_KEY = 'sigurubk_browser_db_v1';
@@ -175,6 +177,7 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       auto_lock_minutes: 5,
       letter_counter: 0,
       confirm_student_delete: 1,
+      hide_sidebar_donation: 0,
       updated_at: ts,
       ...row,
     };
@@ -192,8 +195,18 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       ...row,
     };
   }
-  if (table === 'rpl_documents' || table === 'student_inbox') {
+  if (table === 'rpl_documents') {
     return { created_at: ts, ...row };
+  }
+  if (table === 'student_inbox') {
+    return {
+      nisn: '',
+      urgency: 'Sedang',
+      contact: '',
+      reported_at: ts,
+      created_at: ts,
+      ...row,
+    };
   }
   if (table === 'custom_instruments') return { updated_at: ts, open_questions_json: '[]', ...row };
   if (table === 'other_assessments') return { taken_at: ts, ...row };
@@ -463,6 +476,8 @@ export async function getDbStatus(): Promise<DbStatus> {
     hasLegacyPin: false,
     schoolName: '',
     dbDir: 'localStorage',
+    appVersion: '0.1.0',
+    schemaVersion: 3,
   };
 }
 

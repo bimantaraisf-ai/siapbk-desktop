@@ -4,6 +4,8 @@ import {
   Award,
   BookOpen,
   CalendarClock,
+  Download,
+  FileSpreadsheet,
   Home,
   Inbox,
   Lock,
@@ -37,13 +39,15 @@ import {
   deleteGuestBookEntry,
   deleteHomeVisit,
   deleteStudentInboxItem,
+  importStudentInboxBatch,
   saveBehaviorLog,
   saveCounselingRecord,
   saveGuestBookEntry,
   saveHomeVisit,
   updateStudentInboxStatus,
 } from '../db/queries';
-import { imageFileToPngDataUrl } from '../lib/files';
+import { buildInboxTemplateXlsxBytes, parseInboxSpreadsheet } from '../lib/excel';
+import { imageFileToPngDataUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import { verifyPin } from '../lib/security';
 import type {
   BehaviorCategory,
@@ -114,8 +118,16 @@ export function ServicesCasesPage({
   const [cNextDate, setCNextDate] = useState('');
   const [savingCounseling, setSavingCounseling] = useState(false);
 
-  // State 5.2 Kotak Masalah filter
+  // State 5.2 Kotak Masalah filter & impor Excel/Google Form
   const [inboxFilter, setInboxFilter] = useState<'ALL' | StudentInboxStatus>('ALL');
+  const [importingInbox, setImportingInbox] = useState(false);
+  const [inboxImportSummary, setInboxImportSummary] = useState<{
+    inserted: number;
+    duplicates: number;
+    skippedEmpty: number;
+    unmatchedCount: number;
+    unmatchedSamples: string[];
+  } | null>(null);
 
   // State 5.3 Buku Perilaku
   const [bStudentId, setBStudentId] = useState<number>(0);
@@ -242,18 +254,70 @@ export function ServicesCasesPage({
     }
   }
 
-  function startCounselingFromInbox(item: StudentInboxItem) {
-    const matched = activeStudents.find(
-      (s) =>
-        s.full_name.toLowerCase().includes(item.student_name.toLowerCase()) &&
-        s.class_name.toLowerCase() === item.class_name.toLowerCase(),
+  function findStudentForInboxItem(item: StudentInboxItem): Student | undefined {
+    const cleanNisn = (item.nisn ?? '').trim();
+    if (cleanNisn) {
+      const byNisn = students.find((s) => s.nisn.trim() === cleanNisn);
+      if (byNisn) return byNisn;
+    }
+    const norm = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const nName = norm(item.student_name);
+    const nClass = norm(item.class_name);
+    return students.find(
+      (s) => norm(s.full_name) === nName && (!nClass || norm(s.class_name) === nClass),
     );
+  }
+
+  function startCounselingFromInbox(item: StudentInboxItem) {
+    const matched =
+      findStudentForInboxItem(item) ??
+      activeStudents.find(
+        (s) =>
+          s.full_name.toLowerCase().includes(item.student_name.toLowerCase()) &&
+          s.class_name.toLowerCase() === item.class_name.toLowerCase(),
+      );
     resetCounselingForm();
     if (matched) handlePickCounselingStudent(matched.id);
     setCReferral(`Kotak Masalah (${item.student_name} / ${item.class_name})`);
     setCSymptoms(`[${item.category}] ${item.message}`);
     setTab('konseling');
     notify('info', 'Draf sesi konseling diisi dari Kotak Masalah. Lengkapi dan simpan.');
+  }
+
+  async function handleDownloadInboxTemplate() {
+    const bytes = buildInboxTemplateXlsxBytes();
+    const saved = await saveBinaryFile('Template_Kotak_Masalah_GoogleForm_SI_Guru_BK.xlsx', bytes, {
+      name: 'Excel Workbook',
+      extensions: ['xlsx'],
+    });
+    if (saved) notify('success', 'Template Excel Kotak Masalah berhasil diunduh.');
+  }
+
+  async function handleImportInboxExcel() {
+    setImportingInbox(true);
+    try {
+      const picked = await pickAndReadBinaryFile({
+        name: 'Spreadsheet Kotak Masalah / Google Form',
+        extensions: ['xlsx', 'xls', 'csv'],
+      });
+      if (!picked) return;
+      const parsed = parseInboxSpreadsheet(picked.data, students);
+      if (parsed.rows.length === 0) {
+        notify('error', 'Tidak ditemukan baris masalah/deskripsi valid pada berkas Excel/CSV tersebut.');
+        return;
+      }
+      const res = await importStudentInboxBatch(db, parsed);
+      setInboxImportSummary(res);
+      await onReload();
+      notify(
+        'success',
+        `Impor Kotak Masalah selesai: ${res.inserted} masuk, ${res.duplicates} duplikat dilewati, ${res.unmatchedCount} belum cocok siswa.`,
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal mengimpor respons Kotak Masalah.');
+    } finally {
+      setImportingInbox(false);
+    }
   }
 
   async function handleSaveBehavior(e: React.FormEvent) {
@@ -803,95 +867,154 @@ export function ServicesCasesPage({
                 </button>
               ))}
             </div>
-            <button type="button" onClick={() => setKioskMode(true)} className={btnPrimary}>
-              <MessageSquareHeart className="h-4 w-4" aria-hidden="true" />
-              <span>Buka Mode Kios Kotak Masalah</span>
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={() => void handleDownloadInboxTemplate()} className={btnSecondary}>
+                <Download className="h-4 w-4" aria-hidden="true" />
+                <span>Template Excel</span>
+              </button>
+              <button
+                type="button"
+                disabled={importingInbox}
+                onClick={() => void handleImportInboxExcel()}
+                className={btnSecondary}
+              >
+                <FileSpreadsheet className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+                <span>{importingInbox ? 'Mengimpor...' : 'Impor Excel / Google Form'}</span>
+              </button>
+              <button type="button" onClick={() => setKioskMode(true)} className={btnPrimary}>
+                <MessageSquareHeart className="h-4 w-4" aria-hidden="true" />
+                <span>Buka Mode Kios Kotak Masalah</span>
+              </button>
+            </div>
           </Card>
+
+          {inboxImportSummary && (
+            <div className="rounded-xl border border-[#99F6E4] bg-[#F0FDFA] px-4 py-3 text-xs text-[#0F172A]">
+              <p className="font-semibold text-[#0F766E]">
+                Ringkasan Impor Kotak Masalah: {inboxImportSummary.inserted} pesan baru masuk •{' '}
+                {inboxImportSummary.duplicates} duplikat dilewati • {inboxImportSummary.skippedEmpty} baris kosong dilewati.
+              </p>
+              {inboxImportSummary.unmatchedCount > 0 && (
+                <p className="mt-1 text-[#B45309]">
+                  {inboxImportSummary.unmatchedCount} baris belum cocok persis dengan Data Siswa tetap disimpan agar tidak hilang:{' '}
+                  {inboxImportSummary.unmatchedSamples.join(', ')}.
+                </p>
+              )}
+            </div>
+          )}
 
           {filteredInbox.length === 0 ? (
             <EmptyState
               icon={<Inbox className="h-6 w-6" />}
               title="Antrean Kotak Masalah Kosong"
-              description="Aktifkan Mode Kios Kotak Masalah agar siswa dapat menulis curhat atau mengajukan jadwal konseling secara rahasia."
+              description="Aktifkan Mode Kios Kotak Masalah atau impor respons Google Form (.xlsx/.csv) agar siswa dapat menyampaikan curhat secara rahasia."
               action={
-                <button type="button" onClick={() => setKioskMode(true)} className={btnPrimary}>
-                  Buka Mode Kios Siswa
-                </button>
+                <div className="flex flex-wrap justify-center gap-2">
+                  <button type="button" onClick={() => void handleImportInboxExcel()} className={btnSecondary}>
+                    Impor Google Form / Excel
+                  </button>
+                  <button type="button" onClick={() => setKioskMode(true)} className={btnPrimary}>
+                    Buka Mode Kios Siswa
+                  </button>
+                </div>
               }
             />
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              {filteredInbox.map((item) => (
-                <Card key={item.id} className="p-4">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <p className="font-semibold text-[#0F172A]">
-                        {item.student_name}{' '}
-                        <span className="text-xs font-normal text-[#475569]">({item.class_name})</span>
-                      </p>
-                      <p className="text-xs text-[#0F766E]">
-                        {item.category} • {item.preferred_time || 'Kapan saja'}
-                      </p>
+              {filteredInbox.map((item) => {
+                const matchedStudent = findStudentForInboxItem(item);
+                const urgency = item.urgency ?? 'Sedang';
+                return (
+                  <Card key={item.id} className="p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-semibold text-[#0F172A]">
+                            {item.student_name}{' '}
+                            <span className="text-xs font-normal text-[#475569]">({item.class_name})</span>
+                          </p>
+                          {!matchedStudent && (
+                            <StatusBadge tone="warning">Belum cocok di DB Siswa</StatusBadge>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-xs text-[#0F766E]">
+                          {item.category} • {item.preferred_time || 'Kapan saja'}
+                          {item.reported_at ? ` • Lapor: ${item.reported_at}` : ''}
+                        </p>
+                        {(item.nisn || item.contact) && (
+                          <p className="mt-0.5 text-[11px] text-[#64748B] tabular-nums">
+                            {item.nisn ? `NISN: ${item.nisn}` : ''}
+                            {item.nisn && item.contact ? ' • ' : ''}
+                            {item.contact ? `Kontak: ${item.contact}` : ''}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex flex-col items-end gap-1">
+                        <StatusBadge
+                          tone={
+                            item.status === 'Baru'
+                              ? 'danger'
+                              : item.status === 'Dijadwalkan'
+                                ? 'warning'
+                                : 'success'
+                          }
+                        >
+                          {item.status}
+                        </StatusBadge>
+                        <StatusBadge
+                          tone={urgency === 'Tinggi' ? 'danger' : urgency === 'Rendah' ? 'neutral' : 'teal'}
+                        >
+                          Urgensi: {urgency}
+                        </StatusBadge>
+                      </div>
                     </div>
-                    <StatusBadge
-                      tone={
-                        item.status === 'Baru'
-                          ? 'danger'
-                          : item.status === 'Dijadwalkan'
-                            ? 'warning'
-                            : 'success'
-                      }
-                    >
-                      {item.status}
-                    </StatusBadge>
-                  </div>
-                  <p className="mt-3 rounded-lg bg-[#F8FAFC] p-3 text-xs leading-relaxed text-[#0F172A]">
-                    {item.message}
-                  </p>
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex gap-1.5">
-                      {(['Baru', 'Dijadwalkan', 'Selesai'] as StudentInboxStatus[]).map((st) => (
+                    <p className="mt-3 rounded-lg bg-[#F8FAFC] p-3 text-xs leading-relaxed text-[#0F172A]">
+                      {item.message}
+                    </p>
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex gap-1.5">
+                        {(['Baru', 'Dijadwalkan', 'Selesai'] as StudentInboxStatus[]).map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={async () => {
+                              await updateStudentInboxStatus(db, item.id, st);
+                              await onReload();
+                            }}
+                            className={`rounded border px-2 py-1 text-[11px] font-medium ${
+                              item.status === st
+                                ? 'border-[#0F766E] bg-[#F0FDFA] text-[#0F766E]'
+                                : 'border-[#E2E8F0] bg-white text-[#475569] hover:bg-slate-50'
+                            }`}
+                          >
+                            {st}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex gap-1.5">
                         <button
-                          key={st}
+                          type="button"
+                          onClick={() => startCounselingFromInbox(item)}
+                          className={`${btnSecondary} px-2.5 py-1 text-xs`}
+                        >
+                          Tindak Lanjut
+                        </button>
+                        <button
                           type="button"
                           onClick={async () => {
-                            await updateStudentInboxStatus(db, item.id, st);
+                            await deleteStudentInboxItem(db, item.id);
                             await onReload();
                           }}
-                          className={`rounded border px-2 py-1 text-[11px] font-medium ${
-                            item.status === st
-                              ? 'border-[#0F766E] bg-[#F0FDFA] text-[#0F766E]'
-                              : 'border-[#E2E8F0] bg-white text-[#475569] hover:bg-slate-50'
-                          }`}
+                          aria-label="Hapus pesan kotak masalah"
+                          className={`${btnDanger} px-2 py-1 text-xs`}
                         >
-                          {st}
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
-                      ))}
+                      </div>
                     </div>
-                    <div className="flex gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => startCounselingFromInbox(item)}
-                        className={`${btnSecondary} px-2.5 py-1 text-xs`}
-                      >
-                        Tindak Lanjut
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await deleteStudentInboxItem(db, item.id);
-                          await onReload();
-                        }}
-                        aria-label="Hapus pesan kotak masalah"
-                        className={`${btnDanger} px-2 py-1 text-xs`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-                </Card>
-              ))}
+                  </Card>
+                );
+              })}
             </div>
           )}
         </div>

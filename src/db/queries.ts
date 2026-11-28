@@ -54,6 +54,7 @@ export async function updateSchoolSettings(
       counselors_json = $13,
       auto_lock_minutes = $14,
       confirm_student_delete = $15,
+      hide_sidebar_donation = $16,
       updated_at = datetime('now')
     WHERE id = 1;`,
     [
@@ -72,6 +73,7 @@ export async function updateSchoolSettings(
       data.counselors_json,
       data.auto_lock_minutes,
       data.confirm_student_delete ?? 1,
+      data.hide_sidebar_donation ?? 0,
     ],
   );
 }
@@ -80,6 +82,13 @@ export async function updateConfirmStudentDeletePref(db: SqlExecutor, enabled: b
   await db.execute(
     `UPDATE school_settings SET confirm_student_delete = $1, updated_at = datetime('now') WHERE id = 1;`,
     [enabled ? 1 : 0],
+  );
+}
+
+export async function updateHideDonationPref(db: SqlExecutor, hidden: boolean): Promise<void> {
+  await db.execute(
+    `UPDATE school_settings SET hide_sidebar_donation = $1, updated_at = datetime('now') WHERE id = 1;`,
+    [hidden ? 1 : 0],
   );
 }
 
@@ -771,17 +780,98 @@ export async function createStudentInboxItem(
   input: Omit<StudentInboxItem, 'id' | 'status' | 'created_at'>,
 ): Promise<number> {
   const res = await db.execute(
-    `INSERT INTO student_inbox (student_name, class_name, category, message, preferred_time, status)
-     VALUES ($1, $2, $3, $4, $5, 'Baru');`,
+    `INSERT INTO student_inbox (
+      student_name, class_name, nisn, category, message, urgency, contact, reported_at, preferred_time, status
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Baru');`,
     [
       input.student_name.trim(),
       input.class_name.trim(),
+      (input.nisn ?? '').trim(),
       input.category.trim(),
       input.message.trim(),
+      input.urgency ?? 'Sedang',
+      (input.contact ?? '').trim(),
+      (input.reported_at ?? '').trim(),
       input.preferred_time.trim(),
     ],
   );
   return res.lastInsertId ?? 0;
+}
+
+export async function importStudentInboxBatch(
+  db: SqlExecutor,
+  parsed: {
+    rows: Array<{
+      reported_at?: string;
+      nisn?: string;
+      student_name: string;
+      class_name: string;
+      category: string;
+      message: string;
+      urgency?: StudentInboxItem['urgency'];
+      contact?: string;
+      preferred_time: string;
+    }>;
+    skippedEmpty?: number;
+    unmatchedCount?: number;
+    unmatchedSamples?: string[];
+  },
+): Promise<{
+  inserted: number;
+  duplicates: number;
+  skippedEmpty: number;
+  unmatchedCount: number;
+  unmatchedSamples: string[];
+}> {
+  const existing = await listStudentInbox(db);
+  const norm = (v: string | undefined) => (v ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const buildSig = (item: {
+    student_name: string;
+    class_name: string;
+    category: string;
+    message: string;
+    reported_at?: string;
+  }) =>
+    [
+      norm(item.student_name),
+      norm(item.class_name),
+      norm(item.category),
+      norm(item.message),
+      (item.reported_at ?? '').trim().slice(0, 10),
+    ].join('|');
+
+  const seen = new Set(existing.map(buildSig));
+  let inserted = 0;
+  let duplicates = 0;
+
+  for (const row of parsed.rows) {
+    const sig = buildSig(row);
+    if (seen.has(sig)) {
+      duplicates += 1;
+      continue;
+    }
+    seen.add(sig);
+    await createStudentInboxItem(db, {
+      student_name: row.student_name,
+      class_name: row.class_name,
+      nisn: row.nisn ?? '',
+      category: row.category,
+      message: row.message,
+      urgency: row.urgency ?? 'Sedang',
+      contact: row.contact ?? '',
+      reported_at: row.reported_at ?? '',
+      preferred_time: row.preferred_time,
+    });
+    inserted += 1;
+  }
+
+  return {
+    inserted,
+    duplicates,
+    skippedEmpty: parsed.skippedEmpty ?? 0,
+    unmatchedCount: parsed.unmatchedCount ?? 0,
+    unmatchedSamples: parsed.unmatchedSamples ?? [],
+  };
 }
 
 export async function updateStudentInboxStatus(

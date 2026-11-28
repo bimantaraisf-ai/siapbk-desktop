@@ -1,7 +1,12 @@
 import * as XLSX from 'xlsx';
 import type { ByoiInstrumentType } from '../data/bkInstruments';
 import { inferCohortYear } from './bkLogic';
-import type { AkpdQuestionRow, CustomInstrumentItemRow, Student } from '../types/models';
+import type {
+  AkpdQuestionRow,
+  CustomInstrumentItemRow,
+  InboxUrgency,
+  Student,
+} from '../types/models';
 
 export type StudentImportRow = Omit<Student, 'id' | 'created_at' | 'updated_at'>;
 
@@ -616,4 +621,286 @@ export function parseCustomInstrumentSpreadsheet(
     });
   });
   return items.sort((a, b) => a.item_number - b.item_number);
+}
+
+export interface InboxImportRow {
+  reported_at: string;
+  nisn: string;
+  student_name: string;
+  class_name: string;
+  category: string;
+  message: string;
+  urgency: InboxUrgency;
+  contact: string;
+  preferred_time: string;
+  matched_student_id: number | null;
+}
+
+export interface InboxSpreadsheetParseResult {
+  rows: InboxImportRow[];
+  skippedEmpty: number;
+  unmatchedCount: number;
+  unmatchedSamples: string[];
+}
+
+export function normalizeInboxUrgency(raw: string): InboxUrgency {
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return 'Sedang';
+  if (
+    clean.includes('tinggi') ||
+    clean.includes('mendesak') ||
+    clean.includes('darurat') ||
+    clean.includes('segera') ||
+    clean.includes('urgent') ||
+    clean.includes('berat') ||
+    clean.includes('high') ||
+    clean === '4' ||
+    clean === '5'
+  ) {
+    return 'Tinggi';
+  }
+  if (
+    clean.includes('rendah') ||
+    clean.includes('ringan') ||
+    clean.includes('tidak mendesak') ||
+    clean.includes('low') ||
+    clean === '1' ||
+    clean === '2'
+  ) {
+    return 'Rendah';
+  }
+  return 'Sedang';
+}
+
+function formatInboxTimestamp(raw: unknown): string {
+  if (raw instanceof Date) return formatExcelDateOrText(raw);
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 15000 && raw <= 80000) {
+    const datePart = formatExcelDateOrText(raw);
+    const frac = raw - Math.floor(raw);
+    if (frac > 0.0005) {
+      const totalMins = Math.round(frac * 24 * 60);
+      const hh = pad2(Math.floor(totalMins / 60) % 24);
+      const mm = pad2(totalMins % 60);
+      return `${datePart} ${hh}:${mm}`;
+    }
+    return datePart;
+  }
+  const text = cleanCellString(raw);
+  if (!text) return '';
+  if (/^\d{5}(?:\.\d+)?$/.test(text)) {
+    return formatInboxTimestamp(Number(text));
+  }
+  const matchDt = text.match(/^(\d{1,2}[/\-.]\d{1,2}[/\-.]\d{4}|\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})\s+(\d{1,2}:\d{2})/);
+  if (matchDt) {
+    return `${formatExcelDateOrText(matchDt[1])} ${matchDt[2]}`;
+  }
+  return formatExcelDateOrText(text);
+}
+
+function normMatchToken(val: string): string {
+  return val.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+export function buildInboxTemplateXlsxBytes(): Uint8Array {
+  const headers = [
+    'Tanggal / Timestamp',
+    'NISN',
+    'Nama Siswa',
+    'Kelas',
+    'Kategori Masalah',
+    'Deskripsi Masalah',
+    'Tingkat Urgensi',
+    'Kontak (HP/WA)',
+    'Waktu Konseling Diinginkan',
+  ];
+  const sample = [
+    '2026-11-28 08:30',
+    '0081234567',
+    'Aulia Rahma Putri',
+    'X-A',
+    'Masalah Belajar',
+    'Sulit berkonsentrasi saat belajar di rumah menjelang ujian semester.',
+    'Tinggi',
+    '081234567890',
+    'Jam Istirahat',
+  ];
+  const sheet1 = XLSX.utils.aoa_to_sheet([headers, sample]);
+  sheet1['!cols'] = headers.map((h) => ({ wch: Math.max(18, h.length + 4) }));
+
+  const guide = XLSX.utils.aoa_to_sheet([
+    ['Panduan Impor Kotak Masalah (Google Form -> Excel/CSV)'],
+    ['1. Unduh hasil respons Google Form dalam format .xlsx atau .csv dari Google Sheets / Responses.'],
+    ['2. Nama kolom seperti Timestamp, NISN, Nama Siswa, Kelas, Kategori/Topik, Deskripsi/Cerita Masalah, Tingkat Urgensi, dan Kontak otomatis dicocokkan.'],
+    ['3. Siswa dicocokkan lewat NISN atau Nama + Kelas. Baris yang belum cocok dengan Data Siswa tetap masuk agar tidak hilang dan ditandai untuk verifikasi Guru BK.'],
+    ['4. Pengimporan ulang file yang sama otomatis melewatkan entri duplikat.'],
+  ]);
+  guide['!cols'] = [{ wch: 96 }];
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, sheet1, 'Templat_Kotak_Masalah');
+  XLSX.utils.book_append_sheet(wb, guide, 'Panduan_Google_Form');
+  return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+}
+
+export function parseInboxSpreadsheet(
+  bytes: Uint8Array,
+  students: Student[],
+): InboxSpreadsheetParseResult {
+  const wb = XLSX.read(bytes, { type: 'array' });
+  const sheetName = wb.SheetNames[0];
+  if (!sheetName) {
+    return { rows: [], skippedEmpty: 0, unmatchedCount: 0, unmatchedSamples: [] };
+  }
+  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[sheetName], { defval: '' });
+
+  const byNisn = new Map<string, Student>();
+  const byNameAndClass = new Map<string, Student>();
+  const byNameOnly = new Map<string, Student[]>();
+  for (const st of students) {
+    const cleanNisn = st.nisn.trim();
+    if (cleanNisn) byNisn.set(cleanNisn, st);
+    const nName = normMatchToken(st.full_name);
+    const nClass = normMatchToken(st.class_name);
+    if (nName && nClass) byNameAndClass.set(`${nName}|${nClass}`, st);
+    if (nName) {
+      const list = byNameOnly.get(nName) ?? [];
+      list.push(st);
+      byNameOnly.set(nName, list);
+    }
+  }
+
+  const parsed: InboxImportRow[] = [];
+  let skippedEmpty = 0;
+  let unmatchedCount = 0;
+  const unmatchedSamples: string[] = [];
+
+  for (const row of rawRows) {
+    const rawMsg = pickCol(row, [
+      'deskripsi masalah',
+      'uraian masalah',
+      'cerita masalah',
+      'isi pesan',
+      'keluhan',
+      'masalah yang dihadapi',
+      'ceritakan masalahmu',
+      'detail masalah',
+      'deskripsi',
+      'pesan',
+      'curhat',
+    ]);
+    const rawName = pickCol(
+      row,
+      [
+        'nama siswa',
+        'nama lengkap siswa',
+        'nama peserta didik',
+        'nama konseli',
+        'nama lengkap',
+        'nama kamu',
+        'full name',
+        'nama',
+        'name',
+      ],
+      { excludeTerms: ['ortu', 'orang', 'wali', 'guru'] },
+    );
+
+    if (!rawMsg && !rawName) {
+      skippedEmpty += 1;
+      continue;
+    }
+    if (!rawMsg) {
+      skippedEmpty += 1;
+      continue;
+    }
+
+    const nisn = pickCol(row, ['nisn', 'nomor induk', 'nipd', 'nis']);
+    const className = pickCol(row, ['kelas saat ini', 'kelas', 'rombel', 'class']);
+    const category =
+      pickCol(row, [
+        'kategori topik masalah',
+        'kategori masalah',
+        'topik masalah',
+        'jenis masalah',
+        'kategori',
+        'topik',
+        'permasalahan',
+        'bidang masalah',
+      ]) || 'Curhat / Lainnya';
+    const urgencyRaw = pickCol(row, [
+      'tingkat urgensi prioritas',
+      'tingkat urgensi',
+      'urgensi',
+      'prioritas',
+      'tingkat kepentingan',
+      'skala prioritas',
+      'seberapa mendesak',
+    ]);
+    const contact = pickCol(row, [
+      'kontak yang bisa dihubungi',
+      'kontak hp wa',
+      'no whatsapp',
+      'whatsapp',
+      'no hp',
+      'kontak',
+      'telepon',
+      'email',
+    ]);
+    const preferredTime =
+      pickCol(row, [
+        'waktu konseling diinginkan',
+        'waktu diinginkan',
+        'jadwal diinginkan',
+        'waktu luang',
+        'kapan bisa konseling',
+        'waktu konseling',
+      ]) || 'Menyesuaikan jadwal Guru BK';
+    const tsRaw = pickColRaw(row, [
+      'tanggal timestamp',
+      'timestamp',
+      'cap waktu',
+      'tanda waktu',
+      'waktu pengisian',
+      'tanggal lapor',
+      'tanggal',
+      'date',
+    ]);
+    const reportedAt = formatInboxTimestamp(tsRaw);
+
+    let matched: Student | undefined;
+    if (nisn && byNisn.has(nisn)) {
+      matched = byNisn.get(nisn);
+    } else if (rawName) {
+      const nName = normMatchToken(rawName);
+      const nClass = normMatchToken(className);
+      if (nClass && byNameAndClass.has(`${nName}|${nClass}`)) {
+        matched = byNameAndClass.get(`${nName}|${nClass}`);
+      } else if (!nClass && (byNameOnly.get(nName)?.length ?? 0) === 1) {
+        matched = byNameOnly.get(nName)?.[0];
+      }
+    }
+
+    const finalName = matched?.full_name || rawName || 'Anonim';
+    const finalClass = matched?.class_name || className || 'Belum Terdata';
+    if (!matched) {
+      unmatchedCount += 1;
+      if (unmatchedSamples.length < 10) {
+        unmatchedSamples.push(`${finalName} (${finalClass})`);
+      }
+    }
+
+    parsed.push({
+      reported_at: reportedAt,
+      nisn: matched?.nisn || nisn,
+      student_name: finalName,
+      class_name: finalClass,
+      category,
+      message: rawMsg,
+      urgency: normalizeInboxUrgency(urgencyRaw),
+      contact,
+      preferred_time: preferredTime,
+      matched_student_id: matched?.id ?? null,
+    });
+  }
+
+  return { rows: parsed, skippedEmpty, unmatchedCount, unmatchedSamples };
 }

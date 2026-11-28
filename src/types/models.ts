@@ -8,7 +8,8 @@ export type NavKey =
   | 'layanan'
   | 'persuratan'
   | 'laporan'
-  | 'pengaturan';
+  | 'pengaturan'
+  | 'tentang';
 
 export interface CounselorEntry {
   id: string;
@@ -36,6 +37,7 @@ export interface SchoolSettings {
   auto_lock_minutes: number;
   letter_counter: number;
   confirm_student_delete?: number;
+  hide_sidebar_donation?: number;
   updated_at?: string;
 }
 
@@ -153,6 +155,8 @@ export interface RplSteps {
 export interface RplEvaluation {
   proses: string;
   hasil: string;
+  status?: 'Direncanakan' | 'Terlaksana' | 'Perlu Perbaikan';
+  revisionNote?: string;
 }
 
 export interface RplDocument {
@@ -196,13 +200,18 @@ export interface CounselingRecord {
 }
 
 export type StudentInboxStatus = 'Baru' | 'Dijadwalkan' | 'Selesai';
+export type InboxUrgency = 'Tinggi' | 'Sedang' | 'Rendah';
 
 export interface StudentInboxItem {
   id: number;
   student_name: string;
   class_name: string;
+  nisn?: string;
   category: string;
   message: string;
+  urgency?: InboxUrgency;
+  contact?: string;
+  reported_at?: string;
   preferred_time: string;
   status: StudentInboxStatus;
   created_at: string;
