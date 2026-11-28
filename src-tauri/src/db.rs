@@ -332,6 +332,9 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("sociometry_sessions", "negative_enabled", "ALTER TABLE sociometry_sessions ADD COLUMN negative_enabled INTEGER NOT NULL DEFAULT 0;"),
         ("sociometry_sessions", "negative_criteria", "ALTER TABLE sociometry_sessions ADD COLUMN negative_criteria TEXT NOT NULL DEFAULT '';"),
         ("sociometry_sessions", "max_negative", "ALTER TABLE sociometry_sessions ADD COLUMN max_negative INTEGER NOT NULL DEFAULT 1;"),
+        ("school_settings", "confirm_student_delete", "ALTER TABLE school_settings ADD COLUMN confirm_student_delete INTEGER NOT NULL DEFAULT 1;"),
+        ("students", "cohort_year", "ALTER TABLE students ADD COLUMN cohort_year TEXT NOT NULL DEFAULT '';"),
+        ("students", "updated_at", "ALTER TABLE students ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"),
     ];
     for (table, col, sql) in migrations {
         ensure_column(conn, table, col, sql)?;

@@ -28,7 +28,7 @@ mod commands {
     };
     use crate::lan_server::{
         LanIpOption, LanServerState, LanSessionStatus, StartLanSessionInput, SubmitCallback,
-        detect_lan_ips,
+        detect_lan_ips, exchange_wifi_sync_with_peer,
     };
 
     pub fn resolve_db_paths(app: &AppHandle) -> Result<DbPaths, String> {
@@ -325,6 +325,17 @@ mod commands {
         lan_state.stop_sync();
         Ok(())
     }
+
+    #[tauri::command]
+    pub async fn lan_sync_exchange(
+        app: AppHandle,
+        peer_url: String,
+        delta_json: String,
+    ) -> Result<String, String> {
+        let result = exchange_wifi_sync_with_peer(&peer_url, &delta_json).await?;
+        app.state::<GdriveState>().mark_dirty();
+        Ok(result)
+    }
 }
 
 #[cfg(not(test))]
@@ -455,6 +466,7 @@ pub fn run() {
             commands::lan_server_status,
             commands::lan_start_server,
             commands::lan_stop_server,
+            commands::lan_sync_exchange,
         ])
         .build(tauri::generate_context!())
     {

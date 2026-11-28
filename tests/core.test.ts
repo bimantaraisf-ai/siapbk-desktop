@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import * as XLSX from 'xlsx';
 import {
   AKPD_BANK_SOAL,
   AKPD_PACKAGES,
@@ -11,6 +12,7 @@ import {
 } from '../src/data/bkInstruments.ts';
 import { createBrowserLocalDb, type SqlExecutor } from '../src/lib/db.ts';
 import {
+  archiveCohortStudents,
   createGeneratedLetter,
   createSociometrySession,
   createStudentInboxItem,
@@ -42,6 +44,7 @@ import {
   saveOtherAssessment,
   saveRplDocument,
   saveStudent,
+  updateConfirmStudentDeletePref,
   updateSchoolSettings,
   updateStudentInboxStatus,
   type BackupSnapshot,
@@ -57,9 +60,11 @@ import {
   computeEarlyWarnings,
   fillWhatsAppTemplate,
   formatOfficialLetterNumber,
+  formatStudentReportWhatsApp,
   generateLetterDefaults,
   generateProtaPromes,
   generateRplDraft,
+  inferCohortYear,
   scoreAumPtsdlAssessment,
   scoreDcmAssessment,
   scoreRiasecAssessment,
@@ -70,6 +75,7 @@ import {
   buildAkpdTemplateXlsxBytes,
   buildCustomInstrumentTemplateXlsxBytes,
   buildStudentTemplateXlsxBytes,
+  formatExcelDateOrText,
   parseAkpdSpreadsheet,
   parseCustomInstrumentSpreadsheet,
   parseStudentsSpreadsheet,
@@ -83,7 +89,16 @@ import {
   buildProtaPdfBytes,
   buildRplDocxBytes,
   buildRplPdfBytes,
+  buildStudentReportPdfBytes,
 } from '../src/lib/exporters.ts';
+import {
+  appendWifiSyncLog,
+  buildSyncDelta,
+  clearWifiSyncLogs,
+  loadWifiSyncState,
+  mergeSyncDelta,
+  SYNC_LOG_MAX_ENTRIES,
+} from '../src/lib/sync.ts';
 import {
   decryptBackupPayload,
   encryptBackupPayload,
@@ -795,5 +810,368 @@ test('Scoring BYOI/LJD AUM PTSDL (positif/negatif + openQuestions), Excel BYOI, 
     for (const needle of forbiddenLiterals) {
       assert.ok(!content.includes(needle), `Teks terlarang "${needle}" tidak boleh ada di ${url.pathname}`);
     }
+  }
+});
+
+test('Template Excel AKPD memuat 3 sheet + Detail_Aspek 4 aspek (50 butir) & parser menerima No_1..No_50 serta memperingatkan saat jawaban 0', async () => {
+  const { db, raw } = createSqliteTestExecutor();
+  try {
+    await seedDatabase(db);
+    const smkX = await listAkpdQuestions(db, 'SMK-X');
+    assert.equal(smkX.length, 50);
+
+    const students = [
+      {
+        id: 1,
+        nisn: '0091112223',
+        full_name: 'Nadia Putri',
+        gender: 'P' as const,
+        class_name: 'X-TKJ-1',
+        grade_level: 'X',
+        birth_place_date: '',
+        address: '',
+        parent_name: '',
+        parent_phone: '',
+        family_condition: '',
+        is_kip: 0,
+        risk_flag: 0,
+        status: 'Aktif' as const,
+      },
+    ];
+
+    const tplBytes = buildAkpdTemplateXlsxBytes(smkX, students);
+    const wb = XLSX.read(tplBytes, { type: 'array' });
+    assert.deepEqual(wb.SheetNames, ['Impor_AKPD', 'Daftar_Kode_Soal', 'Detail_Aspek']);
+
+    const kodeRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets['Daftar_Kode_Soal']);
+    assert.equal(kodeRows.length, 50);
+    assert.ok('Aspek' in kodeRows[0]);
+
+    const aspekRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets['Detail_Aspek']);
+    assert.equal(aspekRows.length, 5); // Pribadi, Sosial, Belajar, Karier + Total
+    assert.deepEqual(
+      aspekRows.slice(0, 4).map((r) => r['Aspek']),
+      ['Pribadi', 'Sosial', 'Belajar', 'Karier'],
+    );
+    assert.equal(
+      aspekRows.slice(0, 4).reduce((s, r) => s + Number(r['Jumlah Butir']), 0),
+      50,
+    );
+    assert.equal(aspekRows[4]['Aspek'], 'Total');
+    assert.equal(Number(aspekRows[4]['Jumlah Butir']), 50);
+
+    // Template kosong harus memunculkan warning agar 0 jawaban tidak disimpan diam-diam
+    const blankParsed = parseAkpdSpreadsheet(tplBytes, students, smkX);
+    assert.equal(blankParsed.matched.length, 1);
+    assert.ok(blankParsed.warning);
+
+    // Uji variasi header: No_1..No_50 plus variasi #2, Q3, No.4, 5
+    const customHeaders = [
+      'NISN',
+      'Nama Siswa',
+      'Kelas',
+      ...Array.from({ length: 50 }, (_, idx) => {
+        const n = idx + 1;
+        if (n === 2) return '#2';
+        if (n === 3) return 'Q3';
+        if (n === 4) return 'No.4';
+        if (n === 5) return '5';
+        return `No_${n}`;
+      }),
+    ];
+    const customRow = [
+      '0091112223',
+      'Nadia Putri',
+      'X-TKJ-1',
+      ...Array.from({ length: 50 }, (_, idx) => {
+        const n = idx + 1;
+        return [1, 2, 3, 4, 5, 50].includes(n) ? (n % 2 === 0 ? 'Ya' : '1') : '';
+      }),
+    ];
+    const customWb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(customWb, XLSX.utils.aoa_to_sheet([customHeaders, customRow]), 'Impor');
+    const customBytes = new Uint8Array(XLSX.write(customWb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+
+    const parsed = parseAkpdSpreadsheet(customBytes, students, smkX);
+    assert.equal(parsed.warning, undefined);
+    assert.equal(parsed.recognizedColumnsCount, 50);
+    assert.equal(parsed.matched.length, 1);
+    assert.deepEqual(parsed.matched[0].answerIds, [
+      'AKPD-SMK-X-01',
+      'AKPD-SMK-X-02',
+      'AKPD-SMK-X-03',
+      'AKPD-SMK-X-04',
+      'AKPD-SMK-X-05',
+      'AKPD-SMK-X-50',
+    ]);
+  } finally {
+    raw.close();
+  }
+});
+
+test('Impor Excel menangani serial tanggal lahir (desimal), format tanggal, nama ortu/wali tanpa tertimpa kolom NIK/HP atau "-"', async () => {
+  assert.equal(formatExcelDateOrText(40562.291666666664), '2011-01-19');
+  assert.equal(formatExcelDateOrText('40562.291666666664'), '2011-01-19');
+  assert.equal(formatExcelDateOrText('19/01/2011'), '2011-01-19');
+  assert.equal(formatExcelDateOrText('19-01-2011'), '2011-01-19');
+  assert.equal(formatExcelDateOrText('2011-01-19'), '2011-01-19');
+
+  const wb = XLSX.utils.book_new();
+  const rows = [
+    [
+      'NISN',
+      'Nama Lengkap',
+      'Kelas',
+      'Tingkat',
+      'Tempat Lahir',
+      'Tanggal Lahir',
+      'NIK Ayah',
+      'No HP Ortu',
+      'Nama Orang Tua',
+      'Angkatan',
+    ],
+    [
+      '0110001',
+      'Citra Lestari',
+      'X-A',
+      'X',
+      'Sleman',
+      40562.291666666664,
+      '3404010101800001',
+      '08123456789',
+      'Hendra Wijaya',
+      '',
+    ],
+    [
+      '0110002',
+      'Dimas Pratama',
+      'XII-B',
+      'XII',
+      'Bantul',
+      '14/08/2008',
+      '3402010101780002',
+      '08561112223',
+      '-',
+      '2024',
+    ],
+  ];
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), 'Data_Siswa');
+  const bytes = new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+
+  const parsed = parseStudentsSpreadsheet(bytes);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].birth_place_date, 'Sleman, 2011-01-19');
+  assert.equal(parsed[0].parent_name, 'Hendra Wijaya');
+  assert.equal(parsed[0].parent_phone, '08123456789');
+  assert.equal(parsed[1].birth_place_date, 'Bantul, 2008-08-14');
+  assert.equal(parsed[1].parent_name, '');
+  assert.equal(parsed[1].cohort_year, '2024');
+
+  // Kolom alternatif Nama Wali & TTL tergabung serial
+  const wb2 = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    wb2,
+    XLSX.utils.aoa_to_sheet([
+      ['Nama Siswa', 'Rombel', 'TTL', 'Nama Wali', 'Pekerjaan Ayah'],
+      ['Rina Kartika', 'VIII-C', 40562.291666666664, 'Ibu Sri Wahyuni', 'Wiraswasta'],
+    ]),
+    'Sheet1',
+  );
+  const parsed2 = parseStudentsSpreadsheet(
+    new Uint8Array(XLSX.write(wb2, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer),
+  );
+  assert.equal(parsed2[0].birth_place_date, '2011-01-19');
+  assert.equal(parsed2[0].parent_name, 'Ibu Sri Wahyuni');
+
+  // Re-impor parsial tidak menimpa nama orang tua yang sudah ada
+  const { db, raw } = createSqliteTestExecutor();
+  try {
+    await seedDatabase(db);
+    await importStudentsBatch(db, [parsed[0]]);
+    await importStudentsBatch(db, [{ ...parsed[0], parent_name: '', birth_place_date: '' }]);
+    const stored = await listStudents(db);
+    assert.equal(stored[0].parent_name, 'Hendra Wijaya');
+    assert.equal(stored[0].birth_place_date, 'Sleman, 2011-01-19');
+  } finally {
+    raw.close();
+  }
+});
+
+test('Angkatan, Riwayat Angkatan, Profil 360° lengkap, Laporan PDF/WA & preferensi konfirmasi hapus berfungsi', async () => {
+  assert.equal(inferCohortYear('XII', 'XII-A', 2026), '2024');
+  assert.equal(inferCohortYear('XI', 'XI-B', 2026), '2025');
+  assert.equal(inferCohortYear('X', 'X-C', 2026), '2026');
+
+  const { db, raw } = createSqliteTestExecutor();
+  try {
+    await seedDatabase(db);
+    const id24 = await saveStudent(db, {
+      nisn: '24001',
+      full_name: 'Alumni Angkatan 2024',
+      gender: 'L',
+      class_name: 'XII-IPA-1',
+      grade_level: 'XII',
+      cohort_year: '2024',
+      birth_place_date: 'Yogyakarta, 2008-03-10',
+      address: 'Jl. Kenanga No. 2',
+      parent_name: 'Bapak Hasan',
+      parent_phone: '08139990001',
+      family_condition: 'Lengkap',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif',
+    });
+    const id26 = await saveStudent(db, {
+      nisn: '26001',
+      full_name: 'Siswa Baru 2026',
+      gender: 'P',
+      class_name: 'X-A',
+      grade_level: 'X',
+      cohort_year: '2026',
+      birth_place_date: 'Sleman, 2011-01-19',
+      address: 'Jl. Melati No. 5',
+      parent_name: 'Ibu Aminah',
+      parent_phone: '08139990002',
+      family_condition: 'Lengkap',
+      is_kip: 1,
+      risk_flag: 0,
+      status: 'Aktif',
+    });
+
+    // Arsipkan Angkatan 2024 -> Lulus, tidak mengganggu siswa Angkatan 2026
+    const moved = await archiveCohortStudents(db, '2024', 'Lulus');
+    assert.equal(moved, 1);
+    let all = await listStudents(db);
+    assert.equal(all.find((s) => s.id === id24)?.status, 'Lulus');
+    assert.equal(all.find((s) => s.id === id26)?.status, 'Aktif');
+
+    // Pulihkan kembali ke Aktif
+    const restored = await archiveCohortStudents(db, '2024', 'Aktif');
+    assert.equal(restored, 1);
+    all = await listStudents(db);
+    assert.equal(all.find((s) => s.id === id24)?.status, 'Aktif');
+
+    // Isi rekam lengkap 360° (surat panggilan, tamu, konseling, AKPD)
+    await createGeneratedLetter(db, {
+      letter_number: '099/BK-SIGURUBK/2026',
+      letter_type: 'PANGGILAN_ORTU',
+      student_id: id26,
+      issue_date: '2026-11-28',
+      content_json: JSON.stringify({ title: 'SURAT PANGGILAN ORANG TUA', subject: 'Koordinasi Belajar', details: [] }),
+      nextCounter: 99,
+    });
+    await saveGuestBookEntry(db, {
+      visit_date: '2026-11-28',
+      visitor_name: 'Ibu Aminah',
+      visitor_role: 'Orang Tua',
+      related_student_id: id26,
+      purpose: 'Menghadiri panggilan orang tua',
+      follow_up: 'Pendampingan belajar di rumah',
+    });
+    const detail = await getStudent360Detail(db, id26);
+    assert.equal(detail.generatedLetters.length, 1);
+    assert.equal(detail.guestBookEntries.length, 1);
+
+    const cfg = await getSchoolSettings(db);
+    assert.equal(cfg.confirm_student_delete ?? 1, 1);
+    await updateConfirmStudentDeletePref(db, false);
+    assert.equal((await getSchoolSettings(db)).confirm_student_delete, 0);
+    await updateConfirmStudentDeletePref(db, true);
+    assert.equal((await getSchoolSettings(db)).confirm_student_delete, 1);
+
+    const pdfBytes = buildStudentReportPdfBytes(detail, cfg, []);
+    assert.equal(String.fromCharCode(...pdfBytes.slice(0, 4)), '%PDF');
+    const waSummary = formatStudentReportWhatsApp(detail, cfg, []);
+    assert.ok(waSummary.includes('Siswa Baru 2026'));
+    assert.ok(waSummary.includes('099/BK-SIGURUBK/2026'));
+  } finally {
+    raw.close();
+  }
+});
+
+test('Sinkronisasi Delta Wi-Fi menghindari duplikasi antar perangkat dan membatasi log maksimal 50 entri', async () => {
+  const { db: dbA, raw: rawA } = createSqliteTestExecutor();
+  const { db: dbB, raw: rawB } = createSqliteTestExecutor();
+  const store = new Map<string, string>();
+  const prevStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+      clear: () => store.clear(),
+    },
+  });
+  try {
+    await seedDatabase(dbA);
+    await seedDatabase(dbB);
+
+    const sidA = await saveStudent(dbA, {
+      nisn: '90011',
+      full_name: 'Siswa Perangkat A',
+      gender: 'L',
+      class_name: 'X-A',
+      grade_level: 'X',
+      cohort_year: '2026',
+      birth_place_date: '',
+      address: '',
+      parent_name: 'Pak Rudi',
+      parent_phone: '0812000111',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif',
+    });
+    await saveCounselingRecord(dbA, {
+      student_id: sidA,
+      session_date: '2026-11-20',
+      session_number: 1,
+      service_type: 'Individu',
+      referral_source: 'Wali Kelas',
+      symptoms: 'Sulit mengatur jadwal',
+      diagnosis: '',
+      counseling_approach: 'SFBC',
+      summary: 'Menyusun jadwal harian',
+      follow_up_plan: 'Evaluasi 1 minggu',
+      next_session_date: '2026-11-27',
+    });
+
+    const deltaFromA = await buildSyncDelta(dbA, '', 'dev-a');
+    assert.equal(deltaFromA.students.length, 1);
+    assert.equal(deltaFromA.counselingRecords.length, 1);
+
+    const merge1 = await mergeSyncDelta(dbB, deltaFromA);
+    assert.equal(merge1.inserted, 2);
+    // Sinkron ulang dengan delta yang sama harus bebas duplikat
+    const merge2 = await mergeSyncDelta(dbB, deltaFromA);
+    assert.equal(merge2.inserted, 0);
+    assert.equal((await listStudents(dbB)).length, 1);
+    assert.equal((await listCounselingRecords(dbB)).length, 1);
+
+    // Uji batas maksimal 50 log dan pembersihan log/tembolok
+    let syncState = loadWifiSyncState();
+    for (let i = 0; i < 65; i++) {
+      syncState = appendWifiSyncLog(syncState, {
+        timestamp: `2026-11-28 10:${String(i % 60).padStart(2, '0')}:00`,
+        direction: 'Peer',
+        peerLabel: '192.168.1.10:43780',
+        pushed: 1,
+        pulledInserted: 1,
+        pulledUpdated: 0,
+        skipped: 0,
+        status: 'Sukses',
+        note: `Sesi ${i + 1}`,
+      });
+    }
+    assert.equal(syncState.logs.length, SYNC_LOG_MAX_ENTRIES);
+    assert.equal(syncState.logs[0].note, 'Sesi 65');
+    syncState = clearWifiSyncLogs(syncState, true);
+    assert.equal(syncState.logs.length, 0);
+    assert.equal(syncState.lastSyncAt, '');
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+    rawA.close();
+    rawB.close();
   }
 });

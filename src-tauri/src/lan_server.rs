@@ -20,8 +20,10 @@ use zeroize::Zeroizing;
 
 const STUDENT_PORTAL_HTML: &str = include_str!("student_portal.html");
 const ASSESSMENT_HKDF_INFO: &[u8] = b"sigurubk-assessment-v1";
+const SYNC_RESP_HKDF_INFO: &[u8] = b"sigurubk-sync-resp-v1";
 const PREFERRED_PORT: u16 = 43780;
 const MAX_SUBMIT_BODY_BYTES: usize = 256 * 1024;
+const MAX_SYNC_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -409,59 +411,1054 @@ pub fn generate_ephemeral_keypair() -> Result<(StaticSecret, PublicKey, String),
     Ok((sk, pk, pk_b64))
 }
 
+fn make_aead_aad(client_pk_bytes: &[u8; 32], server_pk_bytes: &[u8; 32]) -> [u8; 64] {
+    let mut aad = [0u8; 64];
+    aad[..32].copy_from_slice(client_pk_bytes);
+    aad[32..].copy_from_slice(server_pk_bytes);
+    aad
+}
+
+fn aead_with_shared(
+    sk: &StaticSecret,
+    other_pk: &PublicKey,
+    aad: &[u8; 64],
+    nonce_arr: &[u8; 12],
+    hkdf_info: &[u8],
+    payload: &[u8],
+    encrypt: bool,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let shared = Zeroizing::new(sk.diffie_hellman(other_pk).to_bytes());
+    if shared.iter().all(|&b| b == 0) {
+        return Err("Pertukaran kunci X25519 ditolak.".to_string());
+    }
+
+    let mut aead_key = Zeroizing::new([0u8; 32]);
+    let hk = Hkdf::<Sha256>::new(Some(nonce_arr), &*shared);
+    hk.expand(hkdf_info, &mut *aead_key)
+        .map_err(|_| "Gagal menurunkan kunci simetris HKDF-SHA256.".to_string())?;
+
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
+    let out = if encrypt {
+        cipher
+            .encrypt(Nonce::from_slice(nonce_arr), Payload { msg: payload, aad })
+            .map_err(|_| "Gagal mengenkripsi paket data.".to_string())?
+    } else {
+        cipher
+            .decrypt(Nonce::from_slice(nonce_arr), Payload { msg: payload, aad })
+            .map_err(|_| "Verifikasi tag atau dekripsi paket data gagal.".to_string())?
+    };
+
+    Ok(Zeroizing::new(out))
+}
+
+fn decode_nonce12(b64: &str) -> Result<[u8; 12], String> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(b64.trim())
+        .map_err(|_| "Format nonce tidak valid.".to_string())?;
+    bytes
+        .try_into()
+        .map_err(|_| "Panjang nonce harus 12 byte.".to_string())
+}
+
+fn decode_pubkey32(b64: &str, label: &str) -> Result<[u8; 32], String> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(b64.trim())
+        .map_err(|_| format!("Format {label} tidak valid."))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("Panjang {label} harus 32 byte."))
+}
+
 pub fn decrypt_assessment_packet(
     server_sk: &StaticSecret,
     server_pk: &PublicKey,
     envelope: &EncryptedEnvelope,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    let epk_bytes = URL_SAFE_NO_PAD
-        .decode(envelope.epk.trim())
-        .map_err(|_| "Format kunci publik klien (epk) tidak valid.".to_string())?;
-    let epk_arr: [u8; 32] = epk_bytes
-        .try_into()
-        .map_err(|_| "Panjang epk harus 32 byte.".to_string())?;
-
-    let nonce_bytes = URL_SAFE_NO_PAD
-        .decode(envelope.nonce.trim())
-        .map_err(|_| "Format nonce tidak valid.".to_string())?;
-    let nonce_arr: [u8; 12] = nonce_bytes
-        .try_into()
-        .map_err(|_| "Panjang nonce harus 12 byte.".to_string())?;
-
+    let epk_arr = decode_pubkey32(&envelope.epk, "kunci publik klien (epk)")?;
+    let nonce_arr = decode_nonce12(&envelope.nonce)?;
     let ct_bytes = URL_SAFE_NO_PAD
         .decode(envelope.ciphertext.trim())
         .map_err(|_| "Format ciphertext tidak valid.".to_string())?;
     if ct_bytes.len() < 16 {
         return Err("Ciphertext terlalu pendek atau rusak.".to_string());
     }
-
     let client_pk = PublicKey::from(epk_arr);
-    let shared = Zeroizing::new(server_sk.diffie_hellman(&client_pk).to_bytes());
-    if shared.iter().all(|&b| b == 0) {
-        return Err("Pertukaran kunci X25519 ditolak.".to_string());
+    let aad = make_aead_aad(client_pk.as_bytes(), server_pk.as_bytes());
+    aead_with_shared(
+        server_sk,
+        &client_pk,
+        &aad,
+        &nonce_arr,
+        ASSESSMENT_HKDF_INFO,
+        &ct_bytes,
+        false,
+    )
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SyncStudentDto {
+    nisn: String,
+    full_name: String,
+    gender: String,
+    class_name: String,
+    #[serde(default)]
+    grade_level: String,
+    #[serde(default)]
+    cohort_year: String,
+    #[serde(default)]
+    birth_place_date: String,
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    parent_name: String,
+    #[serde(default)]
+    parent_phone: String,
+    #[serde(default)]
+    family_condition: String,
+    #[serde(default)]
+    is_kip: i64,
+    #[serde(default)]
+    risk_flag: i64,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SyncAkpdDto {
+    academic_year: String,
+    student_key: String,
+    #[serde(default)]
+    package_key: String,
+    answers_json: String,
+    score_pribadi: i64,
+    score_sosial: i64,
+    score_belajar: i64,
+    score_karier: i64,
+    submitted_at: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SyncCounselingDto {
+    student_key: String,
+    session_date: String,
+    session_number: i64,
+    service_type: String,
+    #[serde(default)]
+    referral_source: String,
+    #[serde(default)]
+    symptoms: String,
+    #[serde(default)]
+    diagnosis: String,
+    #[serde(default)]
+    counseling_approach: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    follow_up_plan: String,
+    #[serde(default)]
+    next_session_date: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SyncBehaviorDto {
+    student_key: String,
+    log_date: String,
+    category: String,
+    description: String,
+    points: i64,
+    #[serde(default)]
+    action_taken: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SyncHomeVisitDto {
+    student_key: String,
+    visit_date: String,
+    #[serde(default)]
+    attendees: String,
+    #[serde(default)]
+    family_condition: String,
+    #[serde(default)]
+    findings: String,
+    #[serde(default)]
+    agreement: String,
+    #[serde(default)]
+    photo_path: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SyncOtherAssessmentDto {
+    student_key: String,
+    assessment_type: String,
+    result_summary: String,
+    detail_json: String,
+    taken_at: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SyncGeneratedLetterDto {
+    letter_number: String,
+    letter_type: String,
+    #[serde(default)]
+    student_key: Option<String>,
+    issue_date: String,
+    content_json: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncDeltaPayload {
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    since: String,
+    #[serde(default)]
+    sent_at: String,
+    #[serde(default)]
+    students: Vec<SyncStudentDto>,
+    #[serde(default)]
+    akpd_responses: Vec<SyncAkpdDto>,
+    #[serde(default)]
+    counseling_records: Vec<SyncCounselingDto>,
+    #[serde(default)]
+    behavior_logs: Vec<SyncBehaviorDto>,
+    #[serde(default)]
+    home_visits: Vec<SyncHomeVisitDto>,
+    #[serde(default)]
+    other_assessments: Vec<SyncOtherAssessmentDto>,
+    #[serde(default)]
+    generated_letters: Vec<SyncGeneratedLetterDto>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResponseEnvelope {
+    pub ok: bool,
+    pub nonce: String,
+    pub ciphertext: String,
+}
+
+fn sync_student_key(nisn: &str, full_name: &str, class_name: &str) -> String {
+    let clean_nisn = nisn.trim();
+    if !clean_nisn.is_empty() {
+        format!("nisn:{clean_nisn}")
+    } else {
+        format!(
+            "bio:{}|{}",
+            full_name.trim().to_ascii_lowercase(),
+            class_name.trim().to_ascii_lowercase()
+        )
+    }
+}
+
+fn norm_sync_ts(raw: &str) -> String {
+    raw.trim().replace('T', " ").chars().take(19).collect()
+}
+
+fn sync_ts_matches(raw: &str, since: &str, date_only: bool) -> bool {
+    if since.trim().is_empty() {
+        return true;
+    }
+    let val = norm_sync_ts(raw);
+    if val.is_empty() {
+        return true;
+    }
+    let cur_since = norm_sync_ts(since);
+    if date_only {
+        val.chars().take(10).collect::<String>() >= cur_since.chars().take(10).collect::<String>()
+    } else {
+        val >= cur_since
+    }
+}
+
+fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDeltaPayload, String> {
+    let mut id_to_dto: HashMap<i64, SyncStudentDto> = HashMap::new();
+    let mut id_to_key: HashMap<i64, String> = HashMap::new();
+    let mut selected_students: HashMap<String, SyncStudentDto> = HashMap::new();
+
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, nisn, full_name, gender, class_name, grade_level, cohort_year,
+                        birth_place_date, address, parent_name, parent_phone, family_condition,
+                        is_kip, risk_flag, status, created_at, updated_at
+                 FROM students;",
+            )
+            .map_err(|_| "Gagal membaca daftar siswa untuk sinkronisasi.".to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    SyncStudentDto {
+                        nisn: r.get(1)?,
+                        full_name: r.get(2)?,
+                        gender: r.get(3)?,
+                        class_name: r.get(4)?,
+                        grade_level: r.get(5)?,
+                        cohort_year: r.get(6)?,
+                        birth_place_date: r.get(7)?,
+                        address: r.get(8)?,
+                        parent_name: r.get(9)?,
+                        parent_phone: r.get(10)?,
+                        family_condition: r.get(11)?,
+                        is_kip: r.get(12)?,
+                        risk_flag: r.get(13)?,
+                        status: r.get(14)?,
+                        created_at: r.get(15)?,
+                        updated_at: r.get(16)?,
+                    },
+                ))
+            })
+            .map_err(|_| "Gagal memuat baris siswa.".to_string())?;
+
+        for row in rows {
+            let (id, dto) = row.map_err(|_| "Gagal membaca data siswa.".to_string())?;
+            let skey = sync_student_key(&dto.nisn, &dto.full_name, &dto.class_name);
+            let stamp = if dto.updated_at.trim().is_empty() {
+                &dto.created_at
+            } else {
+                &dto.updated_at
+            };
+            if sync_ts_matches(stamp, since, false) {
+                selected_students.insert(skey.clone(), dto.clone());
+            }
+            id_to_key.insert(id, skey);
+            id_to_dto.insert(id, dto);
+        }
     }
 
-    let mut aead_key = Zeroizing::new([0u8; 32]);
-    let hk = Hkdf::<Sha256>::new(Some(&nonce_arr), &*shared);
-    hk.expand(ASSESSMENT_HKDF_INFO, &mut *aead_key)
-        .map_err(|_| "Gagal menurunkan kunci simetris HKDF-SHA256.".to_string())?;
+    let include_student = |student_id: i64, selected: &mut HashMap<String, SyncStudentDto>| {
+        if let Some(skey) = id_to_key.get(&student_id)
+            && !selected.contains_key(skey)
+            && let Some(dto) = id_to_dto.get(&student_id)
+        {
+            selected.insert(skey.clone(), dto.clone());
+        }
+    };
 
-    let mut aad = [0u8; 64];
-    aad[..32].copy_from_slice(client_pk.as_bytes());
-    aad[32..].copy_from_slice(server_pk.as_bytes());
+    let mut akpd_responses = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT academic_year, student_id, package_key, answers_json,
+                        score_pribadi, score_sosial, score_belajar, score_karier, submitted_at
+                 FROM akpd_responses;",
+            )
+            .map_err(|_| "Gagal membaca respons AKPD.".to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })
+            .map_err(|_| "Gagal memuat AKPD.".to_string())?;
+        for row in rows {
+            let (yr, sid, pkg, ans, sp, ss, sb, sk, sub_at) =
+                row.map_err(|_| "Gagal membaca baris AKPD.".to_string())?;
+            if !sync_ts_matches(&sub_at, since, false) {
+                continue;
+            }
+            if let Some(skey) = id_to_key.get(&sid) {
+                include_student(sid, &mut selected_students);
+                akpd_responses.push(SyncAkpdDto {
+                    academic_year: yr,
+                    student_key: skey.clone(),
+                    package_key: pkg,
+                    answers_json: ans,
+                    score_pribadi: sp,
+                    score_sosial: ss,
+                    score_belajar: sb,
+                    score_karier: sk,
+                    submitted_at: sub_at,
+                });
+            }
+        }
+    }
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
-    let plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&nonce_arr),
-            Payload {
-                msg: &ct_bytes,
-                aad: &aad,
-            },
+    let mut counseling_records = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT student_id, session_date, session_number, service_type, referral_source,
+                        symptoms, diagnosis, counseling_approach, summary, follow_up_plan, next_session_date
+                 FROM counseling_records;",
+            )
+            .map_err(|_| "Gagal membaca konseling.".to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    SyncCounselingDto {
+                        student_key: String::new(),
+                        session_date: r.get(1)?,
+                        session_number: r.get(2)?,
+                        service_type: r.get(3)?,
+                        referral_source: r.get(4)?,
+                        symptoms: r.get(5)?,
+                        diagnosis: r.get(6)?,
+                        counseling_approach: r.get(7)?,
+                        summary: r.get(8)?,
+                        follow_up_plan: r.get(9)?,
+                        next_session_date: r.get(10)?,
+                    },
+                ))
+            })
+            .map_err(|_| "Gagal memuat konseling.".to_string())?;
+        for row in rows {
+            let (sid, mut item) = row.map_err(|_| "Gagal membaca baris konseling.".to_string())?;
+            if !sync_ts_matches(&item.session_date, since, true) {
+                continue;
+            }
+            if let Some(skey) = id_to_key.get(&sid) {
+                include_student(sid, &mut selected_students);
+                item.student_key = skey.clone();
+                counseling_records.push(item);
+            }
+        }
+    }
+
+    let mut behavior_logs = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT student_id, log_date, category, description, points, action_taken FROM behavior_logs;")
+            .map_err(|_| "Gagal membaca catatan perilaku.".to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    SyncBehaviorDto {
+                        student_key: String::new(),
+                        log_date: r.get(1)?,
+                        category: r.get(2)?,
+                        description: r.get(3)?,
+                        points: r.get(4)?,
+                        action_taken: r.get(5)?,
+                    },
+                ))
+            })
+            .map_err(|_| "Gagal memuat perilaku.".to_string())?;
+        for row in rows {
+            let (sid, mut item) = row.map_err(|_| "Gagal membaca baris perilaku.".to_string())?;
+            if !sync_ts_matches(&item.log_date, since, true) {
+                continue;
+            }
+            if let Some(skey) = id_to_key.get(&sid) {
+                include_student(sid, &mut selected_students);
+                item.student_key = skey.clone();
+                behavior_logs.push(item);
+            }
+        }
+    }
+
+    let mut home_visits = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT student_id, visit_date, attendees, family_condition, findings, agreement, photo_path FROM home_visits;")
+            .map_err(|_| "Gagal membaca home visit.".to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    SyncHomeVisitDto {
+                        student_key: String::new(),
+                        visit_date: r.get(1)?,
+                        attendees: r.get(2)?,
+                        family_condition: r.get(3)?,
+                        findings: r.get(4)?,
+                        agreement: r.get(5)?,
+                        photo_path: r.get(6)?,
+                    },
+                ))
+            })
+            .map_err(|_| "Gagal memuat home visit.".to_string())?;
+        for row in rows {
+            let (sid, mut item) = row.map_err(|_| "Gagal membaca baris home visit.".to_string())?;
+            if !sync_ts_matches(&item.visit_date, since, true) {
+                continue;
+            }
+            if let Some(skey) = id_to_key.get(&sid) {
+                include_student(sid, &mut selected_students);
+                item.student_key = skey.clone();
+                home_visits.push(item);
+            }
+        }
+    }
+
+    let mut other_assessments = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT student_id, assessment_type, result_summary, detail_json, taken_at FROM other_assessments;")
+            .map_err(|_| "Gagal membaca asesmen lain.".to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    SyncOtherAssessmentDto {
+                        student_key: String::new(),
+                        assessment_type: r.get(1)?,
+                        result_summary: r.get(2)?,
+                        detail_json: r.get(3)?,
+                        taken_at: r.get(4)?,
+                    },
+                ))
+            })
+            .map_err(|_| "Gagal memuat asesmen lain.".to_string())?;
+        for row in rows {
+            let (sid, mut item) = row.map_err(|_| "Gagal membaca baris asesmen lain.".to_string())?;
+            if !sync_ts_matches(&item.taken_at, since, false) {
+                continue;
+            }
+            if let Some(skey) = id_to_key.get(&sid) {
+                include_student(sid, &mut selected_students);
+                item.student_key = skey.clone();
+                other_assessments.push(item);
+            }
+        }
+    }
+
+    let mut generated_letters = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT letter_number, letter_type, student_id, issue_date, content_json FROM generated_letters;")
+            .map_err(|_| "Gagal membaca persuratan.".to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|_| "Gagal memuat persuratan.".to_string())?;
+        for row in rows {
+            let (num, ltype, sid_opt, issue_date, content_json) =
+                row.map_err(|_| "Gagal membaca baris persuratan.".to_string())?;
+            if !sync_ts_matches(&issue_date, since, true) {
+                continue;
+            }
+            let skey = sid_opt.and_then(|sid| {
+                include_student(sid, &mut selected_students);
+                id_to_key.get(&sid).cloned()
+            });
+            generated_letters.push(SyncGeneratedLetterDto {
+                letter_number: num,
+                letter_type: ltype,
+                student_key: skey,
+                issue_date,
+                content_json,
+            });
+        }
+    }
+
+    Ok(SyncDeltaPayload {
+        device_id: "host".to_string(),
+        since: since.to_string(),
+        sent_at: crate::backup::now_unix_secs().to_string(),
+        students: selected_students.into_values().collect(),
+        akpd_responses,
+        counseling_records,
+        behavior_logs,
+        home_visits,
+        other_assessments,
+        generated_letters,
+    })
+}
+
+fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Result<usize, String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|_| "Gagal memulai transaksi sinkronisasi.".to_string())?;
+
+    let result: Result<usize, String> = (|| {
+        let mut merged_count = 0usize;
+        let mut key_to_id: HashMap<String, i64> = HashMap::new();
+        let mut cur_ts_by_key: HashMap<String, (i64, String, SyncStudentDto)> = HashMap::new();
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, nisn, full_name, gender, class_name, grade_level, cohort_year,
+                            birth_place_date, address, parent_name, parent_phone, family_condition,
+                            is_kip, risk_flag, status, created_at, updated_at
+                     FROM students;",
+                )
+                .map_err(|_| "Gagal membaca siswa tujuan.".to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        SyncStudentDto {
+                            nisn: r.get(1)?,
+                            full_name: r.get(2)?,
+                            gender: r.get(3)?,
+                            class_name: r.get(4)?,
+                            grade_level: r.get(5)?,
+                            cohort_year: r.get(6)?,
+                            birth_place_date: r.get(7)?,
+                            address: r.get(8)?,
+                            parent_name: r.get(9)?,
+                            parent_phone: r.get(10)?,
+                            family_condition: r.get(11)?,
+                            is_kip: r.get(12)?,
+                            risk_flag: r.get(13)?,
+                            status: r.get(14)?,
+                            created_at: r.get(15)?,
+                            updated_at: r.get(16)?,
+                        },
+                    ))
+                })
+                .map_err(|_| "Gagal memuat indeks siswa.".to_string())?;
+            for row in rows {
+                let (id, dto) = row.map_err(|_| "Gagal membaca siswa tujuan.".to_string())?;
+                let k = sync_student_key(&dto.nisn, &dto.full_name, &dto.class_name);
+                let ts = norm_sync_ts(if dto.updated_at.trim().is_empty() {
+                    &dto.created_at
+                } else {
+                    &dto.updated_at
+                });
+                key_to_id.insert(k.clone(), id);
+                cur_ts_by_key.insert(k, (id, ts, dto));
+            }
+        }
+
+        for inc in &payload.students {
+            let k = sync_student_key(&inc.nisn, &inc.full_name, &inc.class_name);
+            let inc_ts = norm_sync_ts(if inc.updated_at.trim().is_empty() {
+                &inc.created_at
+            } else {
+                &inc.updated_at
+            });
+            if let Some((eid, cur_ts, prev)) = cur_ts_by_key.get(&k).cloned() {
+                if inc_ts >= cur_ts {
+                    let pick_nonempty = |a: &str, b: &str| {
+                        let t = a.trim();
+                        if t.is_empty() { b.trim().to_string() } else { t.to_string() }
+                    };
+                    conn.execute(
+                        "UPDATE students SET
+                           nisn = ?1, full_name = ?2, gender = ?3, class_name = ?4, grade_level = ?5,
+                           cohort_year = ?6, birth_place_date = ?7, address = ?8, parent_name = ?9,
+                           parent_phone = ?10, family_condition = ?11, is_kip = ?12, risk_flag = ?13,
+                           status = ?14, updated_at = CASE WHEN trim(?15) <> '' THEN ?15 ELSE datetime('now') END
+                         WHERE id = ?16;",
+                        params![
+                            inc.nisn.trim(),
+                            inc.full_name.trim(),
+                            inc.gender,
+                            inc.class_name.trim(),
+                            inc.grade_level.trim(),
+                            pick_nonempty(&inc.cohort_year, &prev.cohort_year),
+                            pick_nonempty(&inc.birth_place_date, &prev.birth_place_date),
+                            pick_nonempty(&inc.address, &prev.address),
+                            pick_nonempty(&inc.parent_name, &prev.parent_name),
+                            pick_nonempty(&inc.parent_phone, &prev.parent_phone),
+                            pick_nonempty(&inc.family_condition, &prev.family_condition),
+                            inc.is_kip,
+                            inc.risk_flag,
+                            if inc.status.trim().is_empty() { "Aktif" } else { inc.status.trim() },
+                            inc_ts,
+                            eid,
+                        ],
+                    )
+                    .map_err(|_| "Gagal memperbarui data siswa sinkronisasi.".to_string())?;
+                    merged_count += 1;
+                }
+            } else {
+                conn.execute(
+                    "INSERT INTO students (
+                       nisn, full_name, gender, class_name, grade_level, cohort_year,
+                       birth_place_date, address, parent_name, parent_phone, family_condition,
+                       is_kip, risk_flag, status, updated_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
+                       CASE WHEN trim(?15) <> '' THEN ?15 ELSE datetime('now') END);",
+                    params![
+                        inc.nisn.trim(),
+                        inc.full_name.trim(),
+                        inc.gender,
+                        inc.class_name.trim(),
+                        inc.grade_level.trim(),
+                        inc.cohort_year.trim(),
+                        inc.birth_place_date.trim(),
+                        inc.address.trim(),
+                        inc.parent_name.trim(),
+                        inc.parent_phone.trim(),
+                        inc.family_condition.trim(),
+                        inc.is_kip,
+                        inc.risk_flag,
+                        if inc.status.trim().is_empty() { "Aktif" } else { inc.status.trim() },
+                        inc_ts,
+                    ],
+                )
+                .map_err(|_| "Gagal menambahkan siswa sinkronisasi.".to_string())?;
+                key_to_id.insert(k, conn.last_insert_rowid());
+                merged_count += 1;
+            }
+        }
+
+        for r in &payload.akpd_responses {
+            let Some(&sid) = key_to_id.get(&r.student_key) else { continue };
+            let cur_sub: Option<String> = conn
+                .query_row(
+                    "SELECT submitted_at FROM akpd_responses WHERE academic_year = ?1 AND student_id = ?2 LIMIT 1;",
+                    params![r.academic_year, sid],
+                    |row| row.get(0),
+                )
+                .ok();
+            if let Some(prev_ts) = cur_sub
+                && norm_sync_ts(&prev_ts) > norm_sync_ts(&r.submitted_at)
+            {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO akpd_responses (
+                   academic_year, student_id, package_key, answers_json,
+                   score_pribadi, score_sosial, score_belajar, score_karier, submitted_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(academic_year, student_id) DO UPDATE SET
+                   package_key = excluded.package_key,
+                   answers_json = excluded.answers_json,
+                   score_pribadi = excluded.score_pribadi,
+                   score_sosial = excluded.score_sosial,
+                   score_belajar = excluded.score_belajar,
+                   score_karier = excluded.score_karier,
+                   submitted_at = excluded.submitted_at;",
+                params![
+                    r.academic_year,
+                    sid,
+                    r.package_key,
+                    r.answers_json,
+                    r.score_pribadi,
+                    r.score_sosial,
+                    r.score_belajar,
+                    r.score_karier,
+                    norm_sync_ts(&r.submitted_at),
+                ],
+            )
+            .map_err(|_| "Gagal menyimpan AKPD sinkronisasi.".to_string())?;
+            merged_count += 1;
+        }
+
+        for c in &payload.counseling_records {
+            let Some(&sid) = key_to_id.get(&c.student_key) else { continue };
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM counseling_records
+                     WHERE student_id = ?1 AND session_date = ?2 AND session_number = ?3 AND service_type = ?4;",
+                    params![sid, c.session_date, c.session_number, c.service_type],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if exists > 0 {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO counseling_records (
+                   student_id, session_date, session_number, service_type, referral_source,
+                   symptoms, diagnosis, counseling_approach, summary, follow_up_plan, next_session_date
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11);",
+                params![
+                    sid, c.session_date, c.session_number, c.service_type, c.referral_source,
+                    c.symptoms, c.diagnosis, c.counseling_approach, c.summary, c.follow_up_plan, c.next_session_date,
+                ],
+            )
+            .map_err(|_| "Gagal menyalin konseling sinkronisasi.".to_string())?;
+            merged_count += 1;
+        }
+
+        for b in &payload.behavior_logs {
+            let Some(&sid) = key_to_id.get(&b.student_key) else { continue };
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM behavior_logs
+                     WHERE student_id = ?1 AND log_date = ?2 AND category = ?3 AND lower(trim(description)) = lower(trim(?4));",
+                    params![sid, b.log_date, b.category, b.description],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if exists > 0 {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO behavior_logs (student_id, log_date, category, description, points, action_taken)
+                 VALUES (?1,?2,?3,?4,?5,?6);",
+                params![sid, b.log_date, b.category, b.description, b.points, b.action_taken],
+            )
+            .map_err(|_| "Gagal menyalin perilaku sinkronisasi.".to_string())?;
+            merged_count += 1;
+        }
+
+        for h in &payload.home_visits {
+            let Some(&sid) = key_to_id.get(&h.student_key) else { continue };
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM home_visits
+                     WHERE student_id = ?1 AND visit_date = ?2 AND lower(trim(attendees)) = lower(trim(?3));",
+                    params![sid, h.visit_date, h.attendees],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if exists > 0 {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO home_visits (student_id, visit_date, attendees, family_condition, findings, agreement, photo_path)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7);",
+                params![sid, h.visit_date, h.attendees, h.family_condition, h.findings, h.agreement, h.photo_path],
+            )
+            .map_err(|_| "Gagal menyalin home visit sinkronisasi.".to_string())?;
+            merged_count += 1;
+        }
+
+        for o in &payload.other_assessments {
+            let Some(&sid) = key_to_id.get(&o.student_key) else { continue };
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM other_assessments
+                     WHERE student_id = ?1 AND assessment_type = ?2 AND taken_at = ?3;",
+                    params![sid, o.assessment_type, o.taken_at],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if exists > 0 {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO other_assessments (student_id, assessment_type, result_summary, detail_json, taken_at)
+                 VALUES (?1,?2,?3,?4,?5);",
+                params![sid, o.assessment_type, o.result_summary, o.detail_json, o.taken_at],
+            )
+            .map_err(|_| "Gagal menyalin asesmen sinkronisasi.".to_string())?;
+            merged_count += 1;
+        }
+
+        for l in &payload.generated_letters {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM generated_letters WHERE trim(letter_number) = trim(?1) AND issue_date = ?2;",
+                    params![l.letter_number, l.issue_date],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if exists > 0 {
+                continue;
+            }
+            let sid_opt = l.student_key.as_ref().and_then(|k| key_to_id.get(k).copied());
+            conn.execute(
+                "INSERT INTO generated_letters (letter_number, letter_type, student_id, issue_date, content_json)
+                 VALUES (?1,?2,?3,?4,?5);",
+                params![l.letter_number, l.letter_type, sid_opt, l.issue_date, l.content_json],
+            )
+            .map_err(|_| "Gagal menyalin surat sinkronisasi.".to_string())?;
+            merged_count += 1;
+        }
+
+        Ok(merged_count)
+    })();
+
+    match result {
+        Ok(cnt) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|_| "Gagal menyelesaikan transaksi sinkronisasi.".to_string())?;
+            Ok(cnt)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+pub fn process_sync_exchange_bytes(
+    body: &[u8],
+    server_sk: &StaticSecret,
+    server_pk: &PublicKey,
+    conn_arc: &Mutex<Option<Connection>>,
+) -> Result<(usize, SyncResponseEnvelope), (u16, String)> {
+    let envelope: EncryptedEnvelope = serde_json::from_slice(body).map_err(|_| {
+        (
+            400u16,
+            "Sinkronisasi plain-text ditolak. Wajib terenkripsi { epk, nonce, ciphertext }."
+                .to_string(),
         )
-        .map_err(|_| "Verifikasi tag atau dekripsi paket jawaban gagal.".to_string())?;
+    })?;
+    let client_pk_arr = decode_pubkey32(&envelope.epk, "kunci publik rekan (epk)")
+        .map_err(|m| (400u16, m))?;
+    let client_pk = PublicKey::from(client_pk_arr);
+    let plaintext = decrypt_assessment_packet(server_sk, server_pk, &envelope)
+        .map_err(|m| (400u16, m))?;
+    let incoming: SyncDeltaPayload = serde_json::from_slice(&plaintext).map_err(|_| {
+        (400u16, "Payload delta sinkronisasi tidak valid.".to_string())
+    })?;
 
-    Ok(Zeroizing::new(plaintext))
+    let (merged_count, host_delta_json) = {
+        let guard = conn_arc
+            .lock()
+            .map_err(|_| (500u16, "Kunci database sedang sibuk.".to_string()))?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| (503u16, "Brankas database sedang terkunci.".to_string()))?;
+        // Ekstrak delta host sebelum menggabungkan delta peer agar data peer tidak memantul balik.
+        let host_delta = extract_sync_delta_from_conn(conn, &incoming.since)
+            .map_err(|m| (500u16, m))?;
+        let merged = apply_sync_delta_to_conn(conn, &incoming).map_err(|m| (400u16, m))?;
+        let json_bytes = Zeroizing::new(
+            serde_json::to_vec(&host_delta)
+                .map_err(|_| (500u16, "Gagal menyusun respons delta sinkronisasi.".to_string()))?,
+        );
+        (merged, json_bytes)
+    };
+
+    let mut resp_nonce = [0u8; 12];
+    getrandom::fill(&mut resp_nonce)
+        .map_err(|_| (500u16, "Gagal menghasilkan nonce respons sinkronisasi.".to_string()))?;
+    let aad = make_aead_aad(client_pk.as_bytes(), server_pk.as_bytes());
+    let ct = aead_with_shared(
+        server_sk,
+        &client_pk,
+        &aad,
+        &resp_nonce,
+        SYNC_RESP_HKDF_INFO,
+        &host_delta_json,
+        true,
+    )
+    .map_err(|m| (500u16, m))?;
+
+    Ok((
+        merged_count,
+        SyncResponseEnvelope {
+            ok: true,
+            nonce: URL_SAFE_NO_PAD.encode(resp_nonce),
+            ciphertext: URL_SAFE_NO_PAD.encode(&*ct),
+        },
+    ))
+}
+
+pub fn parse_sync_peer_url(raw_url: &str) -> Result<(String, PublicKey), String> {
+    let normalized = if raw_url.trim().starts_with("http://") || raw_url.trim().starts_with("https://") {
+        raw_url.trim().to_string()
+    } else {
+        format!("http://{}", raw_url.trim())
+    };
+    let parsed = url::Url::parse(&normalized)
+        .map_err(|_| "Tautan sinkronisasi Wi-Fi tidak valid.".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Alamat IP/host perangkat tujuan kosong.".to_string())?;
+    let port = parsed
+        .port()
+        .ok_or_else(|| "Port server sinkronisasi belum tercantum.".to_string())?;
+    let fragment = parsed
+        .fragment()
+        .ok_or_else(|| "Kunci sesi E2EE (#pk=...) belum ditemukan pada tautan.".to_string())?;
+
+    let mut pk_b64 = None;
+    for pair in fragment.split('&') {
+        if let Some(val) = pair.strip_prefix("pk=") {
+            pk_b64 = Some(val.to_string());
+            break;
+        }
+    }
+    let pk_str = pk_b64.ok_or_else(|| "Parameter kunci pk=... pada tautan tidak ditemukan.".to_string())?;
+    let pk_arr = decode_pubkey32(&pk_str, "kunci server (pk)")?;
+    Ok((format!("{}://{}:{}/api/sync/exchange", parsed.scheme(), host, port), PublicKey::from(pk_arr)))
+}
+
+pub fn build_encrypted_sync_request(
+    client_sk: &StaticSecret,
+    server_pk: &PublicKey,
+    delta_bytes: &[u8],
+) -> Result<EncryptedEnvelope, String> {
+    let client_pk = PublicKey::from(client_sk);
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut nonce).map_err(|_| "Gagal menghasilkan nonce acak.".to_string())?;
+    let aad = make_aead_aad(client_pk.as_bytes(), server_pk.as_bytes());
+    let ct = aead_with_shared(
+        client_sk,
+        server_pk,
+        &aad,
+        &nonce,
+        ASSESSMENT_HKDF_INFO,
+        delta_bytes,
+        true,
+    )?;
+    Ok(EncryptedEnvelope {
+        epk: URL_SAFE_NO_PAD.encode(client_pk.as_bytes()),
+        nonce: URL_SAFE_NO_PAD.encode(nonce),
+        ciphertext: URL_SAFE_NO_PAD.encode(&*ct),
+    })
+}
+
+pub fn decrypt_sync_response(
+    client_sk: &StaticSecret,
+    server_pk: &PublicKey,
+    resp: &SyncResponseEnvelope,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let client_pk = PublicKey::from(client_sk);
+    let nonce_arr = decode_nonce12(&resp.nonce)?;
+    let ct = URL_SAFE_NO_PAD
+        .decode(resp.ciphertext.trim())
+        .map_err(|_| "Format ciphertext respons sinkronisasi tidak valid.".to_string())?;
+    let aad = make_aead_aad(client_pk.as_bytes(), server_pk.as_bytes());
+    aead_with_shared(
+        client_sk,
+        server_pk,
+        &aad,
+        &nonce_arr,
+        SYNC_RESP_HKDF_INFO,
+        &ct,
+        false,
+    )
+}
+
+pub async fn exchange_wifi_sync_with_peer(
+    peer_url: &str,
+    delta_json: &str,
+) -> Result<String, String> {
+    let (endpoint, server_pk) = parse_sync_peer_url(peer_url)?;
+    let (client_sk, _client_pk, _) = generate_ephemeral_keypair()?;
+    let req_envelope = build_encrypted_sync_request(&client_sk, &server_pk, delta_json.as_bytes())?;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|_| "Gagal menyiapkan klien jaringan sinkronisasi.".to_string())?;
+    let res = client
+        .post(&endpoint)
+        .json(&serde_json::json!({
+            "epk": req_envelope.epk,
+            "nonce": req_envelope.nonce,
+            "ciphertext": req_envelope.ciphertext,
+        }))
+        .send()
+        .await
+        .map_err(|err| format!("Gagal menghubungi perangkat host di jaringan Wi-Fi: {err}"))?;
+
+    if !res.status().is_success() {
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        return Err(format!("Perangkat host menolak sinkronisasi ({status}): {body}"));
+    }
+
+    let resp_env: SyncResponseEnvelope = res
+        .json()
+        .await
+        .map_err(|_| "Respons sinkronisasi dari host tidak dapat dibaca.".to_string())?;
+    let plain = decrypt_sync_response(&client_sk, &server_pk, &resp_env)?;
+    String::from_utf8(plain.to_vec())
+        .map_err(|_| "Data delta hasil dekripsi bukan UTF-8 yang valid.".to_string())
 }
 
 fn query_active_students(
@@ -1073,6 +2070,18 @@ fn handle_request(
 
     match (method, path) {
         (Method::Get, "/" | "/assess" | "/assess/") => {
+            if session.assessment_type == "SYNC" {
+                let _ = req.respond(build_json_response(
+                    200,
+                    &json!({
+                        "ok": true,
+                        "mode": "SYNC",
+                        "schoolName": session.school_name,
+                        "message": "Endpoint Sinkronisasi Wi-Fi Terenkripsi SI Guru BK aktif."
+                    }),
+                ));
+                return;
+            }
             let mut resp = Response::from_string(STUDENT_PORTAL_HTML);
             if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]) {
                 resp.add_header(h);
@@ -1081,6 +2090,19 @@ fn handle_request(
                 resp.add_header(h);
             }
             let _ = req.respond(resp);
+        }
+        (Method::Get, "/api/sync/info") => {
+            if session.assessment_type != "SYNC" {
+                let _ = req.respond(build_json_response(
+                    403,
+                    &json!({ "ok": false, "error": "Server tidak dalam mode sinkronisasi." }),
+                ));
+                return;
+            }
+            let _ = req.respond(build_json_response(
+                200,
+                &json!({ "ok": true, "mode": "SYNC", "schoolName": session.school_name }),
+            ));
         }
         (Method::Get, "/api/session") => {
             let guard = match conn_arc.lock() {
@@ -1196,6 +2218,58 @@ fn handle_request(
                 }
             }
         }
+        (Method::Post, "/api/sync/exchange") => {
+            if session.assessment_type != "SYNC" {
+                let _ = req.respond(build_json_response(
+                    403,
+                    &json!({ "ok": false, "error": "Server LAN tidak sedang dalam mode sinkronisasi Wi-Fi." }),
+                ));
+                return;
+            }
+            let mut body = Vec::new();
+            if req
+                .as_reader()
+                .take(MAX_SYNC_BODY_BYTES as u64 + 1)
+                .read_to_end(&mut body)
+                .is_err()
+            {
+                let _ = req.respond(build_json_response(
+                    400,
+                    &json!({ "ok": false, "error": "Gagal membaca payload sinkronisasi." }),
+                ));
+                return;
+            }
+            if body.len() > MAX_SYNC_BODY_BYTES {
+                let _ = req.respond(build_json_response(
+                    413,
+                    &json!({ "ok": false, "error": "Ukuran delta sinkronisasi melebihi batas 8 MB." }),
+                ));
+                return;
+            }
+            match process_sync_exchange_bytes(&body, server_sk, server_pk, conn_arc) {
+                Ok((merged_count, resp_env)) => {
+                    let count = submission_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(cb) = on_submit {
+                        cb(LanSubmissionEvent {
+                            assessment_type: "SYNC".to_string(),
+                            student_id: merged_count as i64,
+                            student_name: format!("Sinkronisasi Wi-Fi ({merged_count} perubahan)"),
+                            submission_count: count,
+                        });
+                    }
+                    let _ = req.respond(build_json_response(
+                        200,
+                        &serde_json::to_value(resp_env).unwrap_or_else(|_| json!({ "ok": false })),
+                    ));
+                }
+                Err((status, msg)) => {
+                    let _ = req.respond(build_json_response(
+                        status,
+                        &json!({ "ok": false, "error": msg }),
+                    ));
+                }
+            }
+        }
         _ => {
             let _ = req.respond(build_json_response(
                 404,
@@ -1212,7 +2286,7 @@ fn spawn_lan_server_inner(
 ) -> Result<RunningServer, String> {
     if !matches!(
         session.assessment_type.as_str(),
-        "AKPD" | "SOSIOMETRI" | "VAK" | "RIASEC" | "DCM" | "AUM_PTSDL"
+        "AKPD" | "SOSIOMETRI" | "VAK" | "RIASEC" | "DCM" | "AUM_PTSDL" | "SYNC"
     ) {
         return Err("Jenis instrumen tidak didukung untuk sesi QR.".to_string());
     }
@@ -1220,7 +2294,7 @@ fn spawn_lan_server_inner(
         if session.sociometry.is_none() || session.target_class.trim().is_empty() {
             return Err("Sesi Sosiometri mewajibkan kelas sasaran dan konfigurasi sesi.".to_string());
         }
-    } else if session.questions.is_empty() {
+    } else if session.assessment_type != "SYNC" && session.questions.is_empty() {
         return Err("Daftar butir soal atau konfigurasi LJD tidak boleh kosong.".to_string());
     }
     {
@@ -1839,5 +2913,91 @@ mod tests {
             )
             .unwrap();
         assert!(aum_summary.contains("100% (8/8)"));
+    }
+
+    #[test]
+    fn sync_exchange_e2ee_and_delta_deduplication_works() {
+        let host_dir = TempDirGuard::new("sync_host");
+        let peer_dir = TempDirGuard::new("sync_peer");
+        let host_paths = DbPaths::from_dir(&host_dir.0);
+        let peer_paths = DbPaths::from_dir(&peer_dir.0);
+
+        let mut host_slot: Option<Connection> = None;
+        let mut peer_slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut host_slot, &host_paths, "123456".to_string()).unwrap();
+        setup_pin_with_paths(&mut peer_slot, &peer_paths, "123456".to_string()).unwrap();
+        let host_conn = host_slot.take().unwrap();
+        let peer_conn = peer_slot.take().unwrap();
+
+        host_conn
+            .execute(
+                "INSERT INTO students (nisn, full_name, gender, class_name, grade_level, cohort_year, parent_name, status, updated_at)
+                 VALUES ('111001', 'Nadia Host', 'P', 'X-A', 'X', '2026', 'Pak Budi', 'Aktif', '2026-08-01 09:00:00');",
+                [],
+            )
+            .unwrap();
+        let host_sid = host_conn.last_insert_rowid();
+        host_conn
+            .execute(
+                "INSERT INTO counseling_records (student_id, session_date, session_number, service_type, summary)
+                 VALUES (?1, '2026-08-02', 1, 'Individu', 'Adaptasi kelas baru');",
+                [host_sid],
+            )
+            .unwrap();
+
+        peer_conn
+            .execute(
+                "INSERT INTO students (nisn, full_name, gender, class_name, grade_level, cohort_year, parent_name, status, updated_at)
+                 VALUES ('222002', 'Raka Peer', 'L', 'XI-B', 'XI', '2025', 'Ibu Sari', 'Aktif', '2026-08-03 10:00:00');",
+                [],
+            )
+            .unwrap();
+        let peer_sid = peer_conn.last_insert_rowid();
+        peer_conn
+            .execute(
+                "INSERT INTO behavior_logs (student_id, log_date, category, description, points, action_taken)
+                 VALUES (?1, '2026-08-04', 'Prestasi', 'Juara Lomba Karya Ilmiah', 20, 'Piagam');",
+                [peer_sid],
+            )
+            .unwrap();
+
+        let host_arc = Arc::new(Mutex::new(Some(host_conn)));
+        let (server_sk, server_pk, pk_b64) = generate_ephemeral_keypair().unwrap();
+        let (parsed_url, parsed_pk) =
+            parse_sync_peer_url(&format!("192.168.1.50:43780/#pk={pk_b64}&mode=sync")).unwrap();
+        assert_eq!(parsed_url, "http://192.168.1.50:43780/api/sync/exchange");
+        assert_eq!(parsed_pk.as_bytes(), server_pk.as_bytes());
+
+        // Simulasi pertukaran 2x agar idempoten tanpa duplikasi.
+        for _ in 0..2 {
+            let mut peer_delta = extract_sync_delta_from_conn(&peer_conn, "").unwrap();
+            peer_delta.device_id = "peer-1".to_string();
+            let peer_bytes = serde_json::to_vec(&peer_delta).unwrap();
+            let (client_sk, _client_pk, _) = generate_ephemeral_keypair().unwrap();
+            let env = build_encrypted_sync_request(&client_sk, &parsed_pk, &peer_bytes).unwrap();
+            let wire = serde_json::to_vec(&json!({
+                "epk": env.epk,
+                "nonce": env.nonce,
+                "ciphertext": env.ciphertext,
+            }))
+            .unwrap();
+
+            let (_merged, resp_env) =
+                process_sync_exchange_bytes(&wire, &server_sk, &server_pk, &host_arc).unwrap();
+            let resp_plain = decrypt_sync_response(&client_sk, &parsed_pk, &resp_env).unwrap();
+            let host_delta: SyncDeltaPayload = serde_json::from_slice(&resp_plain).unwrap();
+            apply_sync_delta_to_conn(&peer_conn, &host_delta).unwrap();
+        }
+
+        let host_guard = host_arc.lock().unwrap();
+        let hc = host_guard.as_ref().unwrap();
+        let host_students: i64 = hc.query_row("SELECT count(*) FROM students;", [], |r| r.get(0)).unwrap();
+        let peer_students: i64 = peer_conn.query_row("SELECT count(*) FROM students;", [], |r| r.get(0)).unwrap();
+        let host_beh: i64 = hc.query_row("SELECT count(*) FROM behavior_logs;", [], |r| r.get(0)).unwrap();
+        let peer_coun: i64 = peer_conn.query_row("SELECT count(*) FROM counseling_records;", [], |r| r.get(0)).unwrap();
+        assert_eq!(host_students, 2);
+        assert_eq!(peer_students, 2);
+        assert_eq!(host_beh, 1);
+        assert_eq!(peer_coun, 1);
     }
 }

@@ -514,9 +514,14 @@ export function App() {
               db={db}
               settings={settings}
               students={students}
+              questions={questions}
+              academicYear={academicYear}
               warnings={warnings}
+              lanStatus={lanStatus}
+              onLanStatusChange={setLanStatus}
               selectedStudentId={selectedStudentId}
               onClearSelectedStudent={() => setSelectedStudentId(null)}
+              onNavigate={setActiveTab}
               onReload={reloadAll}
               notify={notify}
             />

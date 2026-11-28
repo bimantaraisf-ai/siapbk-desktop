@@ -174,11 +174,12 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       pin_hash: '',
       auto_lock_minutes: 5,
       letter_counter: 0,
+      confirm_student_delete: 1,
       updated_at: ts,
       ...row,
     };
   }
-  if (table === 'students') return { created_at: ts, ...row };
+  if (table === 'students') return { cohort_year: '', created_at: ts, updated_at: ts, ...row };
   if (table === 'akpd_responses') return { submitted_at: ts, package_key: '', ...row };
   if (table === 'akpd_questions') return { package_key: '', grade_level: '', ...row };
   if (table === 'sociometry_sessions') {

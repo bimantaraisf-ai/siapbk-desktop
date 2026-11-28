@@ -35,6 +35,7 @@ export interface SchoolSettings {
   pin_hash: string;
   auto_lock_minutes: number;
   letter_counter: number;
+  confirm_student_delete?: number;
   updated_at?: string;
 }
 
@@ -45,6 +46,7 @@ export interface Student {
   gender: 'L' | 'P';
   class_name: string;
   grade_level: string;
+  cohort_year?: string;
   birth_place_date: string;
   address: string;
   parent_name: string;
@@ -54,6 +56,7 @@ export interface Student {
   risk_flag: number;
   status: 'Aktif' | 'Lulus' | 'Pindah';
   created_at?: string;
+  updated_at?: string;
 }
 
 export interface AkpdQuestionRow {
@@ -274,4 +277,16 @@ export interface EarlyWarningItem {
   student: Student;
   reasons: string[];
   severity: 'high' | 'medium';
+}
+
+export interface Student360Detail {
+  student: Student | null;
+  akpdResponses: AkpdResponse[];
+  otherAssessments: OtherAssessment[];
+  counselingRecords: CounselingRecord[];
+  behaviorLogs: BehaviorLog[];
+  homeVisits: HomeVisit[];
+  generatedLetters: GeneratedLetter[];
+  guestBookEntries: GuestBookEntry[];
+  sociometrySessions: SociometrySession[];
 }

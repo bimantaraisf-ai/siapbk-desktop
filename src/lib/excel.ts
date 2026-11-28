@@ -1,8 +1,26 @@
 import * as XLSX from 'xlsx';
 import type { ByoiInstrumentType } from '../data/bkInstruments';
+import { inferCohortYear } from './bkLogic';
 import type { AkpdQuestionRow, CustomInstrumentItemRow, Student } from '../types/models';
 
-export type StudentImportRow = Omit<Student, 'id' | 'created_at'>;
+export type StudentImportRow = Omit<Student, 'id' | 'created_at' | 'updated_at'>;
+
+const PARENT_EXCLUDE_TERMS = [
+  'hp',
+  'wa',
+  'whatsapp',
+  'telepon',
+  'telp',
+  'nik',
+  'pekerjaan',
+  'pendidikan',
+  'penghasilan',
+  'tahun',
+  'lahir',
+  'alamat',
+  'kip',
+  'kondisi',
+];
 
 function normHeader(raw: string): string {
   return raw
@@ -12,17 +30,122 @@ function normHeader(raw: string): string {
     .trim();
 }
 
-function pickCol(row: Record<string, unknown>, aliases: string[]): string {
+function cleanCellString(v: unknown): string {
+  const text = String(v ?? '').trim();
+  if (!text || text === '-' || text === '—' || text === '--') return '';
+  return text;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function formatExcelDateOrText(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+    return `${raw.getUTCFullYear()}-${pad2(raw.getUTCMonth() + 1)}-${pad2(raw.getUTCDate())}`;
+  }
+
+  const numericSerial =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && /^\d{5}(?:\.\d+)?$/.test(raw.trim())
+        ? Number(raw.trim())
+        : Number.NaN;
+
+  if (Number.isFinite(numericSerial) && numericSerial >= 15000 && numericSerial <= 80000) {
+    const dt = new Date(Date.UTC(1899, 11, 30) + Math.floor(numericSerial) * 86_400_000);
+    if (!Number.isNaN(dt.getTime())) {
+      return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+    }
+  }
+
+  const text = cleanCellString(raw);
+  if (!text) return '';
+
+  const isoMatch = text.match(/^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})(?:[T\s].*)?$/);
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${pad2(month)}-${pad2(day)}`;
+    }
+  }
+
+  const dmyMatch = text.match(/^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})$/);
+  if (dmyMatch) {
+    let day = Number(dmyMatch[1]);
+    let month = Number(dmyMatch[2]);
+    const year = Number(dmyMatch[3]);
+    if (day <= 12 && month > 12) {
+      [day, month] = [month, day];
+    }
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${pad2(month)}-${pad2(day)}`;
+    }
+  }
+
+  return text;
+}
+
+function formatTtlValue(raw: unknown): string {
+  if (raw instanceof Date || typeof raw === 'number') {
+    return formatExcelDateOrText(raw);
+  }
+  const text = cleanCellString(raw);
+  if (!text) return '';
+  if (/^\d{5}(?:\.\d+)?$/.test(text)) {
+    return formatExcelDateOrText(text);
+  }
+  const commaIdx = text.lastIndexOf(',');
+  if (commaIdx > 0) {
+    const place = text.slice(0, commaIdx).trim();
+    const datePart = formatExcelDateOrText(text.slice(commaIdx + 1).trim());
+    return datePart ? `${place}, ${datePart}` : place;
+  }
+  return formatExcelDateOrText(text);
+}
+
+function pickColRaw(
+  row: Record<string, unknown>,
+  aliases: string[],
+  options?: { excludeTerms?: string[]; allowDash?: boolean },
+): unknown {
   const entries = Object.entries(row);
+  const excludes = options?.excludeTerms ?? [];
+  const hasVal = (v: unknown) =>
+    options?.allowDash ? String(v ?? '').trim() !== '' : cleanCellString(v) !== '';
+  const isAllowed = (norm: string) => {
+    const tokens = norm.split(' ');
+    return !excludes.some((ex) => tokens.includes(ex));
+  };
+
   for (const alias of aliases) {
     for (const [k, v] of entries) {
-      if (normHeader(k) === alias || normHeader(k).includes(alias)) {
-        const text = String(v ?? '').trim();
-        if (text) return text;
+      const norm = normHeader(k);
+      if (norm === alias && isAllowed(norm) && hasVal(v)) {
+        return v;
+      }
+    }
+  }
+  for (const alias of aliases) {
+    for (const [k, v] of entries) {
+      const norm = normHeader(k);
+      if (norm.includes(alias) && isAllowed(norm) && hasVal(v)) {
+        return v;
       }
     }
   }
   return '';
+}
+
+function pickCol(
+  row: Record<string, unknown>,
+  aliases: string[],
+  options?: { excludeTerms?: string[] },
+): string {
+  return cleanCellString(pickColRaw(row, aliases, options));
 }
 
 function parseGender(raw: string): 'L' | 'P' {
@@ -49,6 +172,7 @@ export function buildStudentTemplateXlsxBytes(): Uint8Array {
     'L/P',
     'Kelas',
     'Tingkat',
+    'Angkatan',
     'Tempat Tanggal Lahir',
     'Alamat',
     'Nama Orang Tua/Wali',
@@ -62,7 +186,8 @@ export function buildStudentTemplateXlsxBytes(): Uint8Array {
     'P',
     'X-A',
     'X',
-    'Sleman, 14 Mei 2010',
+    '2026',
+    'Sleman, 2010-05-14',
     'Jl. Kaliurang Km 6, Sleman',
     'Budi Santoso',
     '081234567890',
@@ -92,13 +217,49 @@ export function parseStudentsSpreadsheet(bytes: Uint8Array): StudentImportRow[] 
     const nisn = pickCol(row, ['nisn', 'nipd', 'nis']);
     const genderRaw = pickCol(row, ['l p', 'jenis kelamin', 'jk', 'gender']);
     const gradeRaw = pickCol(row, ['tingkat', 'tingkat pendidikan', 'fase']);
-    const ttlDirect = pickCol(row, ['tempat tanggal lahir', 'ttl']);
+    const gradeLevel = inferGradeLevel(className, gradeRaw);
+    const cohortRaw = pickCol(row, ['angkatan', 'tahun masuk', 'cohort year', 'cohort']);
+    const cohortYear = cohortRaw.replace(/[^0-9]/g, '').slice(0, 4) || inferCohortYear(gradeLevel, className);
+
+    const ttlDirectRaw = pickColRaw(row, ['tempat tanggal lahir', 'ttl']);
     const birthPlace = pickCol(row, ['tempat lahir']);
-    const birthDate = pickCol(row, ['tanggal lahir']);
-    const ttl = ttlDirect || [birthPlace, birthDate].filter(Boolean).join(', ');
+    const birthDateRaw = pickColRaw(row, ['tanggal lahir', 'tgl lahir', 'birth date']);
+    const birthDateFormatted = formatExcelDateOrText(birthDateRaw);
+    const ttl = formatTtlValue(ttlDirectRaw) || [birthPlace, birthDateFormatted].filter(Boolean).join(', ');
+
     const address = pickCol(row, ['alamat']);
-    const parentName = pickCol(row, ['nama orang tua wali', 'nama ortu', 'nama wali', 'nama ayah', 'nama ibu']);
-    const parentPhone = pickCol(row, ['no whatsapp ortu', 'whatsapp ortu', 'no hp ortu', 'hp ortu', 'no hp', 'telepon']);
+    const parentName = pickCol(
+      row,
+      [
+        'nama orang tua wali',
+        'nama orang tua',
+        'nama ortu wali',
+        'nama ortu',
+        'nama wali',
+        'parent name',
+        'orang tua wali',
+        'orang tua',
+        'ortu',
+        'wali murid',
+        'wali',
+        'nama ayah',
+        'nama ibu',
+        'ayah ibu',
+        'ayah',
+        'ibu',
+      ],
+      { excludeTerms: PARENT_EXCLUDE_TERMS },
+    );
+    const parentPhone = pickCol(row, [
+      'no whatsapp ortu',
+      'whatsapp ortu',
+      'no hp ortu',
+      'hp ortu',
+      'no telepon ortu',
+      'no hp',
+      'whatsapp',
+      'telepon',
+    ]);
     const familyCond = pickCol(row, ['kondisi keluarga', 'keterangan keluarga']);
     const kipRaw = pickCol(row, ['status kip', 'penerima kip', 'kip']);
 
@@ -107,7 +268,8 @@ export function parseStudentsSpreadsheet(bytes: Uint8Array): StudentImportRow[] 
       full_name: fullName,
       gender: parseGender(genderRaw),
       class_name: className,
-      grade_level: inferGradeLevel(className, gradeRaw),
+      grade_level: gradeLevel,
+      cohort_year: cohortYear,
       birth_place_date: ttl,
       address,
       parent_name: parentName,
@@ -119,6 +281,76 @@ export function parseStudentsSpreadsheet(bytes: Uint8Array): StudentImportRow[] 
     });
   }
   return parsed;
+}
+
+const AKPD_ASPECT_DETAILS: Array<{
+  no: number;
+  domain: 'Pribadi' | 'Sosial' | 'Belajar' | 'Karier';
+  focus: string;
+  recommendation: string;
+}> = [
+  {
+    no: 1,
+    domain: 'Pribadi',
+    focus: 'Pemahaman diri, regulasi emosi, karakter etis, dan kemandirian pribadi',
+    recommendation: 'Bimbingan Klasikal, Bimbingan Kelompok, Konseling Individual',
+  },
+  {
+    no: 2,
+    domain: 'Sosial',
+    focus: 'Relasi teman sebaya, komunikasi asertif, empati, dan etika sosial',
+    recommendation: 'Bimbingan Kelompok, Bimbingan Klasikal, Konseling Kelompok',
+  },
+  {
+    no: 3,
+    domain: 'Belajar',
+    focus: 'Strategi belajar efektif, kedisiplinan tugas, konsentrasi, dan motivasi belajar',
+    recommendation: 'Bimbingan Klasikal, Layanan Penguasaan Konten, Konseling Belajar',
+  },
+  {
+    no: 4,
+    domain: 'Karier',
+    focus: 'Wawasan profesi, peminatan jurusan/studi lanjut, dan rencana pasca-lulus',
+    recommendation: 'Layanan Peminatan / Perencanaan Individual, Bimbingan Klasikal, Bimbingan Kelompok',
+  },
+];
+
+function formatItemNumberRanges(nums: number[]): string {
+  if (nums.length === 0) return '-';
+  const sorted = Array.from(new Set(nums)).sort((a, b) => a - b);
+  const parts: string[] = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const cur = sorted[i];
+    if (cur === prev + 1) {
+      prev = cur;
+      continue;
+    }
+    parts.push(start === prev ? String(start) : `${start}–${prev}`);
+    start = cur;
+    prev = cur;
+  }
+  parts.push(start === prev ? String(start) : `${start}–${prev}`);
+  return parts.join(', ');
+}
+
+function resolveAkpdColumnQuestionId(
+  colKey: string,
+  validQuestionIds: Set<string>,
+  byNumber: Map<string, string>,
+): string | undefined {
+  const raw = colKey.trim();
+  const upper = raw.toUpperCase();
+  if (validQuestionIds.has(upper)) return upper;
+
+  const stripped = raw
+    .replace(/^(?:#|Q(?=\d)|NO[._\s-]*|BUTIR[._\s-]*|ITEM[._\s-]*)+/i, '')
+    .trim();
+  if (/^\d+$/.test(stripped)) {
+    return byNumber.get(String(Number(stripped)));
+  }
+  return undefined;
 }
 
 export function buildAkpdTemplateXlsxBytes(
@@ -141,12 +373,12 @@ export function buildAkpdTemplateXlsxBytes(
     ]);
   }
   const sheet = XLSX.utils.aoa_to_sheet([headers, ...sampleRows]);
-  sheet['!cols'] = headers.map((h) => ({ wch: h.startsWith('AKPD-') ? 11 : 18 }));
+  sheet['!cols'] = headers.map((h) => ({ wch: h.startsWith('AKPD-') ? 16 : 20 }));
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, sheet, 'Impor_AKPD');
 
   const legendRows = [
-    ['Kode Butir', 'Paket', 'Nomor', 'Bidang', 'Jenjang', 'Pernyataan', 'Keterangan Pengisian'],
+    ['Kode Butir', 'Paket', 'Nomor', 'Aspek', 'Jenjang', 'Pernyataan', 'Keterangan Pengisian'],
     ...questions.map((q) => [
       q.id,
       q.package_key || `${q.level}-${q.grade_level}`,
@@ -154,11 +386,56 @@ export function buildAkpdTemplateXlsxBytes(
       q.domain,
       q.level,
       q.statement,
-      'Isi 1 atau Ya pada sheet Impor_AKPD jika siswa memilih butir ini (boleh pakai kode butir atau nomor 1-50)',
+      'Isi 1 atau Ya pada sheet Impor_AKPD (header kolom boleh AKPD-..., 1–50, No_1, No 1, No.1, #1, atau Q1)',
     ]),
   ];
   const legendSheet = XLSX.utils.aoa_to_sheet(legendRows);
+  legendSheet['!cols'] = [
+    { wch: 18 },
+    { wch: 12 },
+    { wch: 8 },
+    { wch: 11 },
+    { wch: 10 },
+    { wch: 56 },
+    { wch: 52 },
+  ];
   XLSX.utils.book_append_sheet(wb, legendSheet, 'Daftar_Kode_Soal');
+
+  const aspectRows: Array<Array<string | number>> = [
+    ['No', 'Aspek', 'Nomor Butir', 'Jumlah Butir', 'Fokus Kebutuhan', 'Rekomendasi Layanan BK'],
+    ...AKPD_ASPECT_DETAILS.map((meta) => {
+      const domainNums = questions
+        .filter((q) => q.domain === meta.domain)
+        .map((q) => q.item_number);
+      return [
+        meta.no,
+        meta.domain,
+        formatItemNumberRanges(domainNums),
+        domainNums.length,
+        meta.focus,
+        meta.recommendation,
+      ];
+    }),
+    [
+      '',
+      'Total',
+      questions.length > 0 ? `1–${questions.length}` : '-',
+      questions.length,
+      'Rekap 4 Aspek AKPD (Pribadi, Sosial, Belajar, Karier)',
+      'Dasar pemetaan prioritas Prota, Promes, dan RPL BK',
+    ],
+  ];
+  const aspectSheet = XLSX.utils.aoa_to_sheet(aspectRows);
+  aspectSheet['!cols'] = [
+    { wch: 6 },
+    { wch: 12 },
+    { wch: 28 },
+    { wch: 14 },
+    { wch: 52 },
+    { wch: 56 },
+  ];
+  XLSX.utils.book_append_sheet(wb, aspectSheet, 'Detail_Aspek');
+
   return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
 }
 
@@ -172,10 +449,15 @@ export function parseAkpdSpreadsheet(
   bytes: Uint8Array,
   students: Student[],
   questions: AkpdQuestionRow[],
-): { matched: ParsedAkpdImportRow[]; unmatchedNames: string[] } {
+): {
+  matched: ParsedAkpdImportRow[];
+  unmatchedNames: string[];
+  recognizedColumnsCount: number;
+  warning?: string;
+} {
   const wb = XLSX.read(bytes, { type: 'array' });
   const sheetName = wb.SheetNames[0];
-  if (!sheetName) return { matched: [], unmatchedNames: [] };
+  if (!sheetName) return { matched: [], unmatchedNames: [], recognizedColumnsCount: 0 };
   const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[sheetName], { defval: '' });
 
   const byNisn = new Map(students.filter((s) => s.nisn.trim()).map((s) => [s.nisn.trim(), s]));
@@ -183,9 +465,10 @@ export function parseAkpdSpreadsheet(
     students.map((s) => [`${s.full_name.trim().toLowerCase()}|${s.class_name.trim().toLowerCase()}`, s]),
   );
   const byNameOnly = new Map(students.map((s) => [s.full_name.trim().toLowerCase(), s]));
-  const validQuestionIds = new Set(questions.map((q) => q.id));
+  const validQuestionIds = new Set(questions.map((q) => q.id.toUpperCase()));
   const byNumber = new Map(questions.map((q) => [String(q.item_number), q.id]));
 
+  const recognizedCols = new Set<string>();
   const matched: ParsedAkpdImportRow[] = [];
   const unmatchedNames: string[] = [];
 
@@ -207,18 +490,19 @@ export function parseAkpdSpreadsheet(
 
     const chosen = new Set<string>();
     for (const [colKey, val] of Object.entries(row)) {
-      const upperKey = colKey.trim().toUpperCase();
       const strVal = String(val ?? '').trim();
-      const targetId = validQuestionIds.has(upperKey)
-        ? upperKey
-        : byNumber.get(colKey.trim().replace(/^no\.?\s*/i, ''));
-      if (targetId && ['1', 'ya', 'y', 'v', 'x', 'true', 'iya', 'pilih'].includes(strVal.toLowerCase())) {
-        chosen.add(targetId);
+      const targetId = resolveAkpdColumnQuestionId(colKey, validQuestionIds, byNumber);
+      if (targetId) {
+        recognizedCols.add(colKey);
+        if (['1', 'ya', 'y', 'v', 'x', 'true', 'iya', 'pilih'].includes(strVal.toLowerCase())) {
+          chosen.add(targetId);
+        }
       }
       if (normHeader(colKey).includes('item terpilih') || normHeader(colKey).includes('butir masalah')) {
+        recognizedCols.add(colKey);
         for (const token of strVal.split(/[,;\n]+/).map((t) => t.trim()).filter(Boolean)) {
-          if (validQuestionIds.has(token.toUpperCase())) chosen.add(token.toUpperCase());
-          else if (byNumber.has(token)) chosen.add(byNumber.get(token)!);
+          const resolvedToken = resolveAkpdColumnQuestionId(token, validQuestionIds, byNumber);
+          if (resolvedToken) chosen.add(resolvedToken);
         }
       }
     }
@@ -226,11 +510,25 @@ export function parseAkpdSpreadsheet(
     matched.push({
       studentId: student.id,
       studentName: student.full_name,
-      answerIds: Array.from(chosen),
+      answerIds: Array.from(chosen).sort(),
     });
   }
 
-  return { matched, unmatchedNames };
+  const totalSelected = matched.reduce((sum, r) => sum + r.answerIds.length, 0);
+  let warning: string | undefined;
+  if (matched.length > 0 && totalSelected === 0) {
+    warning =
+      recognizedCols.size === 0
+        ? `Baris siswa cocok (${matched.length} siswa), tetapi tidak ada kolom butir yang cocok dan total jawaban terdeteksi = 0. Gunakan header kolom kode butir (AKPD-...), 1–50, No_1, No 1, No.1, #1, atau Q1.`
+        : `Baris siswa cocok (${matched.length} siswa), tetapi total jawaban 'Ya' terdeteksi = 0. Periksa pengisian tanda 1/Ya agar data kosong tidak tersimpan diam-diam.`;
+  }
+
+  return {
+    matched,
+    unmatchedNames,
+    recognizedColumnsCount: recognizedCols.size,
+    warning,
+  };
 }
 
 export function buildCustomInstrumentTemplateXlsxBytes(type: ByoiInstrumentType): Uint8Array {

@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS school_settings (
   pin_hash TEXT NOT NULL DEFAULT '',
   auto_lock_minutes INTEGER NOT NULL DEFAULT 5,
   letter_counter INTEGER NOT NULL DEFAULT 0,
+  confirm_student_delete INTEGER NOT NULL DEFAULT 1,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS students (
   gender TEXT NOT NULL DEFAULT 'L',
   class_name TEXT NOT NULL,
   grade_level TEXT NOT NULL DEFAULT '',
+  cohort_year TEXT NOT NULL DEFAULT '',
   birth_place_date TEXT NOT NULL DEFAULT '',
   address TEXT NOT NULL DEFAULT '',
   parent_name TEXT NOT NULL DEFAULT '',
@@ -36,7 +38,8 @@ CREATE TABLE IF NOT EXISTS students (
   is_kip INTEGER NOT NULL DEFAULT 0,
   risk_flag INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'Aktif',
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_students_nisn_unique

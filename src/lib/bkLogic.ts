@@ -27,6 +27,7 @@ import type {
   SociometryChoice,
   SociometrySession,
   Student,
+  Student360Detail,
 } from '../types/models';
 
 export interface AkpdDomainScores {
@@ -1272,4 +1273,111 @@ export function aggregateLapelprog(input: {
     behaviorCount: filteredBehavior.length,
     guestBookCount: filteredGuests.length,
   };
+}
+
+export function getCurrentAcademicStartYear(refDate: Date = new Date()): number {
+  const year = refDate.getFullYear();
+  return refDate.getMonth() >= 6 ? year : year - 1;
+}
+
+export function inferCohortYear(
+  gradeLevel: string,
+  className = '',
+  academicStartYear: number = getCurrentAcademicStartYear(),
+): string {
+  const token = `${gradeLevel} ${className}`.toUpperCase();
+  let offset = 0;
+  if (/(?:^|[\s-])(XII|IX|12|9)(?:$|[\s-])/.test(token)) {
+    offset = 2;
+  } else if (/(?:^|[\s-])(XI|VIII|11|8)(?:$|[\s-])/.test(token)) {
+    offset = 1;
+  } else if (/(?:^|[\s-])(X|VII|10|7)(?:$|[\s-])/.test(token)) {
+    offset = 0;
+  }
+  return String(academicStartYear - offset);
+}
+
+export function formatStudentReportWhatsApp(
+  detail: Student360Detail,
+  school: SchoolSettings,
+  akpdQuestions: AkpdQuestionRow[] = [],
+): string {
+  const st = detail.student;
+  if (!st) return '';
+
+  const qMap = new Map(akpdQuestions.map((q) => [q.id, q]));
+  const lines: string[] = [
+    `Assalamu'alaikum / Salam hormat Bapak/Ibu *${st.parent_name || 'Orang Tua/Wali Murid'}*,`,
+    `Berikut kami sampaikan ringkasan perkembangan peserta didik dari Layanan Bimbingan & Konseling *${school.school_name}*:`,
+    '',
+    `*IDENTITAS SISWA*`,
+    `• Nama: ${st.full_name}`,
+    `• Kelas / Angkatan: ${st.class_name}${st.cohort_year ? ` (Angkatan ${st.cohort_year})` : ''}`,
+    `• NISN: ${st.nisn || '-'}`,
+    `• Status: ${st.status}`,
+  ];
+
+  const latestAkpd = detail.akpdResponses[0];
+  if (latestAkpd) {
+    let checkedIds: string[] = [];
+    try {
+      const parsed = JSON.parse(latestAkpd.answers_json);
+      if (Array.isArray(parsed)) checkedIds = parsed.map(String);
+    } catch {
+      checkedIds = [];
+    }
+    const sampleTopics = checkedIds
+      .map((id) => qMap.get(id)?.statement)
+      .filter((s): s is string => Boolean(s))
+      .slice(0, 3);
+    lines.push(
+      '',
+      `*HASIL ASESMEN KEBUTUHAN (AKPD - ${latestAkpd.academic_year})*`,
+      `• Skor Bidang: Pribadi (${latestAkpd.score_pribadi}), Sosial (${latestAkpd.score_sosial}), Belajar (${latestAkpd.score_belajar}), Karier (${latestAkpd.score_karier})`,
+    );
+    if (sampleTopics.length > 0) {
+      lines.push(`• Sorotan kebutuhan: ${sampleTopics.join('; ')}`);
+    }
+  }
+
+  if (detail.otherAssessments.length > 0) {
+    lines.push('', `*ASESMEN MINAT / BELAJAR*`);
+    for (const item of detail.otherAssessments.slice(0, 4)) {
+      lines.push(`• ${item.assessment_type}: ${item.result_summary}`);
+    }
+  }
+
+  if (detail.counselingRecords.length > 0 || detail.homeVisits.length > 0) {
+    lines.push('', `*RIWAYAT KONSELING & PENDAMPINGAN*`);
+    lines.push(
+      `• Total sesi konseling: ${detail.counselingRecords.length} | Home visit: ${detail.homeVisits.length}`,
+    );
+    const latestC = detail.counselingRecords[0];
+    if (latestC) {
+      lines.push(
+        `• Konseling terakhir (${latestC.session_date} - ${latestC.service_type}): ${latestC.summary || latestC.symptoms || '-'}`,
+      );
+      if (latestC.follow_up_plan) lines.push(`• Tindak lanjut: ${latestC.follow_up_plan}`);
+    }
+  }
+
+  if (detail.generatedLetters.length > 0) {
+    lines.push('', `*RIWAYAT PEMANGGILAN / SURAT BK*`);
+    for (const lt of detail.generatedLetters.slice(0, 3)) {
+      lines.push(`• ${lt.issue_date} (${lt.letter_type.replace(/_/g, ' ')}) — No. ${lt.letter_number}`);
+    }
+  }
+
+  if (detail.behaviorLogs.length > 0) {
+    lines.push('', `*CATATAN PERILAKU & PRESTASI*`);
+    for (const log of detail.behaviorLogs.slice(0, 3)) {
+      lines.push(`• [${log.category}] ${log.log_date}: ${log.description} (${log.points > 0 ? `+${log.points}` : log.points} poin)`);
+    }
+  }
+
+  lines.push(
+    '',
+    `Apabila Bapak/Ibu memerlukan koordinasi lanjutan, silakan membalas pesan ini atau menghubungi Guru BK (*${school.counselor_name || 'Tim BK'}*). Terima kasih atas kerja sama Bapak/Ibu.`,
+  );
+  return lines.join('\n');
 }

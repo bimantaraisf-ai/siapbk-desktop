@@ -53,6 +53,7 @@ export function SettingsPage({
     counselor_name: settings.counselor_name,
     counselor_nip: settings.counselor_nip,
     auto_lock_minutes: settings.auto_lock_minutes,
+    confirm_student_delete: settings.confirm_student_delete ?? 1,
   });
 
   const [counselors, setCounselors] = useState<CounselorEntry[]>(() => {
@@ -85,6 +86,7 @@ export function SettingsPage({
       counselor_name: settings.counselor_name,
       counselor_nip: settings.counselor_nip,
       auto_lock_minutes: settings.auto_lock_minutes,
+      confirm_student_delete: settings.confirm_student_delete ?? 1,
     });
     try {
       setCounselors(JSON.parse(settings.counselors_json || '[]') as CounselorEntry[]);
@@ -395,6 +397,22 @@ export function SettingsPage({
                   value={form.counselor_nip}
                   onChange={(e) => setForm({ ...form, counselor_nip: e.target.value })}
                 />
+              </div>
+
+              <div className="sm:col-span-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-2.5">
+                <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-[#0F172A]">
+                  <input
+                    type="checkbox"
+                    checked={(form.confirm_student_delete ?? 1) === 1}
+                    onChange={(e) =>
+                      setForm({ ...form, confirm_student_delete: e.target.checked ? 1 : 0 })
+                    }
+                    className="h-4 w-4 accent-[#0F766E]"
+                  />
+                  <span>
+                    Tampilkan dialog konfirmasi sebelum menghapus data siswa (nonaktifkan jika ingin langsung menghapus)
+                  </span>
+                </label>
               </div>
             </div>
 

@@ -289,9 +289,13 @@ export function AssessmentsPage({
         extensions: ['xlsx', 'xls', 'csv'],
       });
       if (!picked) return;
-      const { matched, unmatchedNames } = parseAkpdSpreadsheet(picked.data, activeStudents, visibleQuestions);
+      const { matched, unmatchedNames, warning } = parseAkpdSpreadsheet(picked.data, activeStudents, visibleQuestions);
       if (matched.length === 0) {
         notify('error', 'Tidak ada baris siswa yang cocok dengan data siswa di database.');
+        return;
+      }
+      if (warning) {
+        notify('error', warning);
         return;
       }
       for (const row of matched) {

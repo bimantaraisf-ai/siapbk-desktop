@@ -1,5 +1,5 @@
 import { isTauriRuntime, type SqlExecutor } from '../db/client';
-import { computeAkpdScores } from '../lib/bkLogic';
+import { computeAkpdScores, inferCohortYear } from '../lib/bkLogic';
 import type {
   AkpdQuestionRow,
   AkpdResponse,
@@ -19,6 +19,7 @@ import type {
   SociometryChoice,
   SociometrySession,
   Student,
+  Student360Detail,
   StudentInboxItem,
   StudentInboxStatus,
 } from '../types/models';
@@ -52,6 +53,7 @@ export async function updateSchoolSettings(
       counselor_nip = $12,
       counselors_json = $13,
       auto_lock_minutes = $14,
+      confirm_student_delete = $15,
       updated_at = datetime('now')
     WHERE id = 1;`,
     [
@@ -69,7 +71,15 @@ export async function updateSchoolSettings(
       data.counselor_nip,
       data.counselors_json,
       data.auto_lock_minutes,
+      data.confirm_student_delete ?? 1,
     ],
+  );
+}
+
+export async function updateConfirmStudentDeletePref(db: SqlExecutor, enabled: boolean): Promise<void> {
+  await db.execute(
+    `UPDATE school_settings SET confirm_student_delete = $1, updated_at = datetime('now') WHERE id = 1;`,
+    [enabled ? 1 : 0],
   );
 }
 
@@ -88,22 +98,26 @@ export async function listStudents(db: SqlExecutor): Promise<Student[]> {
 
 export async function saveStudent(
   db: SqlExecutor,
-  input: Omit<Student, 'id' | 'created_at'> & { id?: number },
+  input: Omit<Student, 'id' | 'created_at' | 'updated_at'> & { id?: number },
 ): Promise<number> {
   const cleanNisn = input.nisn.trim();
+  const cleanClass = input.class_name.trim();
+  const cleanGrade = input.grade_level.trim();
+  const cohortYear = (input.cohort_year ?? '').trim() || inferCohortYear(cleanGrade, cleanClass);
   if (input.id) {
     await db.execute(
       `UPDATE students SET
         nisn = $1, full_name = $2, gender = $3, class_name = $4, grade_level = $5,
-        birth_place_date = $6, address = $7, parent_name = $8, parent_phone = $9,
-        family_condition = $10, is_kip = $11, risk_flag = $12, status = $13
-      WHERE id = $14;`,
+        cohort_year = $6, birth_place_date = $7, address = $8, parent_name = $9, parent_phone = $10,
+        family_condition = $11, is_kip = $12, risk_flag = $13, status = $14, updated_at = datetime('now')
+      WHERE id = $15;`,
       [
         cleanNisn,
         input.full_name.trim(),
         input.gender,
-        input.class_name.trim(),
-        input.grade_level.trim(),
+        cleanClass,
+        cleanGrade,
+        cohortYear,
         input.birth_place_date.trim(),
         input.address.trim(),
         input.parent_name.trim(),
@@ -120,16 +134,17 @@ export async function saveStudent(
 
   const res = await db.execute(
     `INSERT INTO students (
-      nisn, full_name, gender, class_name, grade_level,
+      nisn, full_name, gender, class_name, grade_level, cohort_year,
       birth_place_date, address, parent_name, parent_phone,
-      family_condition, is_kip, risk_flag, status
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13);`,
+      family_condition, is_kip, risk_flag, status, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,datetime('now'));`,
     [
       cleanNisn,
       input.full_name.trim(),
       input.gender,
-      input.class_name.trim(),
-      input.grade_level.trim(),
+      cleanClass,
+      cleanGrade,
+      cohortYear,
       input.birth_place_date.trim(),
       input.address.trim(),
       input.parent_name.trim(),
@@ -145,7 +160,7 @@ export async function saveStudent(
 
 export async function importStudentsBatch(
   db: SqlExecutor,
-  rows: Array<Omit<Student, 'id' | 'created_at'>>,
+  rows: Array<Omit<Student, 'id' | 'created_at' | 'updated_at'>>,
 ): Promise<{ inserted: number; updated: number; skipped: number }> {
   let inserted = 0;
   let updated = 0;
@@ -160,18 +175,28 @@ export async function importStudentsBatch(
     }
 
     const nisn = row.nisn.trim();
-    let existing: { id: number }[] = [];
+    let existing: Student[] = [];
     if (nisn) {
-      existing = await db.select<{ id: number }[]>('SELECT id FROM students WHERE nisn = $1 LIMIT 1;', [nisn]);
+      existing = await db.select<Student[]>('SELECT * FROM students WHERE nisn = $1 LIMIT 1;', [nisn]);
     } else {
-      existing = await db.select<{ id: number }[]>(
-        'SELECT id FROM students WHERE lower(full_name) = lower($1) AND lower(class_name) = lower($2) LIMIT 1;',
+      existing = await db.select<Student[]>(
+        'SELECT * FROM students WHERE lower(full_name) = lower($1) AND lower(class_name) = lower($2) LIMIT 1;',
         [fullName, className],
       );
     }
 
     if (existing.length > 0) {
-      await saveStudent(db, { ...row, id: existing[0].id });
+      const prev = existing[0];
+      await saveStudent(db, {
+        ...row,
+        id: prev.id,
+        cohort_year: (row.cohort_year ?? '').trim() || prev.cohort_year || inferCohortYear(row.grade_level, className),
+        birth_place_date: row.birth_place_date.trim() || prev.birth_place_date,
+        address: row.address.trim() || prev.address,
+        parent_name: row.parent_name.trim() || prev.parent_name,
+        parent_phone: row.parent_phone.trim() || prev.parent_phone,
+        family_condition: row.family_condition.trim() || prev.family_condition,
+      });
       updated += 1;
     } else {
       await saveStudent(db, row);
@@ -180,6 +205,26 @@ export async function importStudentsBatch(
   }
 
   return { inserted, updated, skipped };
+}
+
+export async function archiveCohortStudents(
+  db: SqlExecutor,
+  cohortYear: string,
+  targetStatus: 'Lulus' | 'Aktif' = 'Lulus',
+): Promise<number> {
+  const all = await listStudents(db);
+  const targets = all.filter((st) => {
+    const cohort = (st.cohort_year ?? '').trim() || inferCohortYear(st.grade_level, st.class_name);
+    if (cohort !== cohortYear) return false;
+    return targetStatus === 'Lulus' ? st.status === 'Aktif' : st.status === 'Lulus';
+  });
+  for (const st of targets) {
+    await db.execute(
+      `UPDATE students SET status = $1, updated_at = datetime('now') WHERE id = $2;`,
+      [targetStatus, st.id],
+    );
+  }
+  return targets.length;
 }
 
 export async function deleteStudent(db: SqlExecutor, studentId: number): Promise<void> {
@@ -588,39 +633,68 @@ export async function deleteRplDocument(db: SqlExecutor, id: number): Promise<vo
   await db.execute('DELETE FROM rpl_documents WHERE id = $1;', [id]);
 }
 
-export async function getStudent360Detail(db: SqlExecutor, studentId: number) {
-  const [studentRows, akpdResponses, otherAssessments, counselingRecords, behaviorLogs, homeVisits] =
-    await Promise.all([
-      db.select<Student[]>('SELECT * FROM students WHERE id = $1;', [studentId]),
-      db.select<AkpdResponse[]>(
-        'SELECT * FROM akpd_responses WHERE student_id = $1 ORDER BY submitted_at DESC;',
-        [studentId],
-      ),
-      db.select<OtherAssessment[]>(
-        'SELECT * FROM other_assessments WHERE student_id = $1 ORDER BY taken_at DESC;',
-        [studentId],
-      ),
-      db.select<CounselingRecord[]>(
-        'SELECT * FROM counseling_records WHERE student_id = $1 ORDER BY session_date DESC, id DESC;',
-        [studentId],
-      ),
-      db.select<BehaviorLog[]>(
-        'SELECT * FROM behavior_logs WHERE student_id = $1 ORDER BY log_date DESC, id DESC;',
-        [studentId],
-      ),
-      db.select<HomeVisit[]>(
-        'SELECT * FROM home_visits WHERE student_id = $1 ORDER BY visit_date DESC, id DESC;',
-        [studentId],
-      ),
-    ]);
-
-  return {
-    student: studentRows[0] ?? null,
+export async function getStudent360Detail(db: SqlExecutor, studentId: number): Promise<Student360Detail> {
+  const [
+    studentRows,
     akpdResponses,
     otherAssessments,
     counselingRecords,
     behaviorLogs,
     homeVisits,
+    generatedLetters,
+    guestBookEntries,
+    allSociometrySessions,
+  ] = await Promise.all([
+    db.select<Student[]>('SELECT * FROM students WHERE id = $1;', [studentId]),
+    db.select<AkpdResponse[]>(
+      'SELECT * FROM akpd_responses WHERE student_id = $1 ORDER BY submitted_at DESC;',
+      [studentId],
+    ),
+    db.select<OtherAssessment[]>(
+      'SELECT * FROM other_assessments WHERE student_id = $1 ORDER BY taken_at DESC;',
+      [studentId],
+    ),
+    db.select<CounselingRecord[]>(
+      'SELECT * FROM counseling_records WHERE student_id = $1 ORDER BY session_date DESC, id DESC;',
+      [studentId],
+    ),
+    db.select<BehaviorLog[]>(
+      'SELECT * FROM behavior_logs WHERE student_id = $1 ORDER BY log_date DESC, id DESC;',
+      [studentId],
+    ),
+    db.select<HomeVisit[]>(
+      'SELECT * FROM home_visits WHERE student_id = $1 ORDER BY visit_date DESC, id DESC;',
+      [studentId],
+    ),
+    db.select<GeneratedLetter[]>(
+      'SELECT * FROM generated_letters WHERE student_id = $1 ORDER BY issue_date DESC, id DESC;',
+      [studentId],
+    ),
+    db.select<GuestBookEntry[]>(
+      'SELECT * FROM guest_book WHERE related_student_id = $1 ORDER BY visit_date DESC, id DESC;',
+      [studentId],
+    ),
+    db.select<SociometrySession[]>(
+      'SELECT * FROM sociometry_sessions ORDER BY created_at DESC, id DESC;',
+    ),
+  ]);
+
+  const student = studentRows[0] ?? null;
+  const studentClassLower = student?.class_name.trim().toLowerCase() ?? '';
+  const sociometrySessions = studentClassLower
+    ? allSociometrySessions.filter((s) => s.class_name.trim().toLowerCase() === studentClassLower)
+    : [];
+
+  return {
+    student,
+    akpdResponses,
+    otherAssessments,
+    counselingRecords,
+    behaviorLogs,
+    homeVisits,
+    generatedLetters,
+    guestBookEntries,
+    sociometrySessions,
   };
 }
 

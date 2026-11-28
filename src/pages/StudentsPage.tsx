@@ -1,16 +1,25 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
+  Check,
+  Copy,
   Download,
   Eye,
+  FileText,
+  GraduationCap,
   MessageCircle,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
   Trash2,
   Upload,
   Users,
+  Wifi,
 } from 'lucide-react';
+import type { LanSessionStatus } from '../components/LanQrModal';
+import { WifiSyncModal } from '../components/WifiSyncModal';
 import { WHATSAPP_TEMPLATES } from '../data/bkInstruments';
 import {
   Card,
@@ -26,22 +35,41 @@ import {
 } from '../components/ui';
 import type { SqlExecutor } from '../db/client';
 import {
+  archiveCohortStudents,
   deleteStudent,
   getStudent360Detail,
   importStudentsBatch,
   saveStudent,
+  updateConfirmStudentDeletePref,
 } from '../db/queries';
-import { buildWhatsAppUrl, fillWhatsAppTemplate } from '../lib/bkLogic';
+import {
+  analyzeSociometry,
+  buildWhatsAppUrl,
+  fillWhatsAppTemplate,
+  formatStudentReportWhatsApp,
+  inferCohortYear,
+} from '../lib/bkLogic';
 import { buildStudentTemplateXlsxBytes, parseStudentsSpreadsheet } from '../lib/excel';
+import { buildStudentReportPdfBytes } from '../lib/exporters';
 import { openExternalUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
-import type { EarlyWarningItem, SchoolSettings, Student } from '../types/models';
+import type {
+  AkpdQuestionRow,
+  EarlyWarningItem,
+  LetterContentPayload,
+  NavKey,
+  SchoolSettings,
+  SociometryChoice,
+  Student,
+  Student360Detail,
+} from '../types/models';
 
-const EMPTY_FORM: Omit<Student, 'id' | 'created_at'> = {
+const EMPTY_FORM: Omit<Student, 'id' | 'created_at' | 'updated_at'> = {
   nisn: '',
   full_name: '',
   gender: 'L',
   class_name: '',
   grade_level: '',
+  cohort_year: '',
   birth_place_date: '',
   address: '',
   parent_name: '',
@@ -52,54 +80,121 @@ const EMPTY_FORM: Omit<Student, 'id' | 'created_at'> = {
   status: 'Aktif',
 };
 
+type Profile360Tab = 'ringkasan' | 'asesmen' | 'konseling' | 'panggilan' | 'perilaku';
+
+function resolveStudentCohort(student: Pick<Student, 'cohort_year' | 'grade_level' | 'class_name'>): string {
+  const raw = (student.cohort_year ?? '').trim();
+  return raw || inferCohortYear(student.grade_level, student.class_name);
+}
+
+function parseJsonSafe<T>(raw: string, fallback: T): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export function StudentsPage({
   db,
   settings,
   students,
+  questions,
+  academicYear,
   warnings,
+  lanStatus,
+  onLanStatusChange,
   selectedStudentId,
   onClearSelectedStudent,
+  onNavigate,
   onReload,
   notify,
 }: {
   db: SqlExecutor;
   settings: SchoolSettings;
   students: Student[];
+  questions: AkpdQuestionRow[];
+  academicYear: string;
   warnings: EarlyWarningItem[];
+  lanStatus: LanSessionStatus;
+  onLanStatusChange: (status: LanSessionStatus) => void;
   selectedStudentId: number | null;
   onClearSelectedStudent: () => void;
+  onNavigate: (tab: NavKey) => void;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [search, setSearch] = useState('');
+  const [cohortView, setCohortView] = useState<'active' | 'history'>('active');
+  const [cohortFilter, setCohortFilter] = useState('ALL');
   const [classFilter, setClassFilter] = useState('ALL');
   const [onlyEws, setOnlyEws] = useState(false);
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | undefined>(undefined);
-  const [form, setForm] = useState<Omit<Student, 'id' | 'created_at'>>(EMPTY_FORM);
+  const [form, setForm] = useState<Omit<Student, 'id' | 'created_at' | 'updated_at'>>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
 
-  const [detail360, setDetail360] = useState<Awaited<ReturnType<typeof getStudent360Detail>> | null>(null);
+  const [detail360, setDetail360] = useState<Student360Detail | null>(null);
+  const [detailTab, setDetailTab] = useState<Profile360Tab>('ringkasan');
+  const [copiedSummary, setCopiedSummary] = useState(false);
+
   const [waStudent, setWaStudent] = useState<Student | null>(null);
   const [waTemplateId, setWaTemplateId] = useState(WHATSAPP_TEMPLATES[0].id);
   const [waDate, setWaDate] = useState('Senin, 1 Desember 2026');
   const [waTime, setWaTime] = useState('09.00');
   const [waText, setWaText] = useState('');
+  const [waCustomReportMode, setWaCustomReportMode] = useState(false);
+
+  const [deleteCandidate, setDeleteCandidate] = useState<Student | null>(null);
+  const [dontAskDeleteAgain, setDontAskDeleteAgain] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  const [wifiSyncOpen, setWifiSyncOpen] = useState(false);
 
   const warningByStudent = useMemo(
     () => new Map(warnings.map((w) => [w.student.id, w])),
     [warnings],
   );
 
-  const classes = useMemo(
-    () => Array.from(new Set(students.map((s) => s.class_name))).sort((a, b) => a.localeCompare(b)),
+  const questionById = useMemo(
+    () => new Map(questions.map((q) => [q.id, q])),
+    [questions],
+  );
+
+  const viewStudents = useMemo(() => {
+    return students.filter((s) =>
+      cohortView === 'active' ? s.status === 'Aktif' : s.status !== 'Aktif',
+    );
+  }, [students, cohortView]);
+
+  const activeCount = useMemo(
+    () => students.filter((s) => s.status === 'Aktif').length,
     [students],
+  );
+  const historyCount = students.length - activeCount;
+
+  const cohortStats = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const s of viewStudents) {
+      const yr = resolveStudentCohort(s);
+      map.set(yr, (map.get(yr) ?? 0) + 1);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+  }, [viewStudents]);
+
+  const classes = useMemo(
+    () =>
+      Array.from(new Set(viewStudents.map((s) => s.class_name))).sort((a, b) =>
+        a.localeCompare(b),
+      ),
+    [viewStudents],
   );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return students.filter((s) => {
+    return viewStudents.filter((s) => {
+      if (cohortFilter !== 'ALL' && resolveStudentCohort(s) !== cohortFilter) return false;
       if (classFilter !== 'ALL' && s.class_name !== classFilter) return false;
       if (onlyEws && !warningByStudent.has(s.id)) return false;
       if (!q) return true;
@@ -107,20 +202,26 @@ export function StudentsPage({
         s.full_name.toLowerCase().includes(q) ||
         s.nisn.toLowerCase().includes(q) ||
         s.class_name.toLowerCase().includes(q) ||
+        resolveStudentCohort(s).includes(q) ||
         s.parent_name.toLowerCase().includes(q)
       );
     });
-  }, [students, classFilter, onlyEws, search, warningByStudent]);
+  }, [viewStudents, cohortFilter, classFilter, onlyEws, search, warningByStudent]);
+
+  useEffect(() => {
+    setCohortFilter('ALL');
+    setClassFilter('ALL');
+  }, [cohortView]);
 
   useEffect(() => {
     if (selectedStudentId) {
-      openProfile360(selectedStudentId);
+      void openProfile360(selectedStudentId);
       onClearSelectedStudent();
     }
   }, [selectedStudentId]);
 
   useEffect(() => {
-    if (!waStudent) return;
+    if (!waStudent || waCustomReportMode) return;
     const tpl = WHATSAPP_TEMPLATES.find((t) => t.id === waTemplateId) ?? WHATSAPP_TEMPLATES[0];
     setWaText(
       fillWhatsAppTemplate(tpl.template, {
@@ -132,11 +233,12 @@ export function StudentsPage({
         jam: waTime,
       }),
     );
-  }, [waStudent, waTemplateId, waDate, waTime, settings.school_name]);
+  }, [waStudent, waTemplateId, waDate, waTime, settings.school_name, waCustomReportMode]);
 
-  async function openProfile360(studentId: number) {
+  async function openProfile360(studentId: number, initialTab: Profile360Tab = 'ringkasan') {
     try {
       const data = await getStudent360Detail(db, studentId);
+      setDetailTab(initialTab);
       setDetail360(data);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal memuat Profil Siswa 360°.');
@@ -194,20 +296,111 @@ export function StudentsPage({
     }
   }
 
-  async function handleDelete(student: Student) {
-    if (!window.confirm(`Hapus data siswa "${student.full_name}" beserta seluruh rekam asesmennya?`)) return;
-    await deleteStudent(db, student.id);
-    await onReload();
-    notify('info', `Data siswa "${student.full_name}" telah dihapus.`);
+  async function executeDelete(student: Student, disableConfirmFuture = false) {
+    setDeleting(true);
+    try {
+      if (disableConfirmFuture) {
+        await updateConfirmStudentDeletePref(db, false);
+      }
+      await deleteStudent(db, student.id);
+      setDeleteCandidate(null);
+      setDontAskDeleteAgain(false);
+      if (detail360?.student?.id === student.id) {
+        setDetail360(null);
+      }
+      await onReload();
+      notify('info', `Data siswa "${student.full_name}" telah dihapus.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal menghapus data siswa.');
+    } finally {
+      setDeleting(false);
+    }
   }
+
+  function handleRequestDelete(student: Student) {
+    if ((settings.confirm_student_delete ?? 1) === 0) {
+      void executeDelete(student, false);
+      return;
+    }
+    setDontAskDeleteAgain(false);
+    setDeleteCandidate(student);
+  }
+
+  async function handleArchiveCohort(cohortYear: string, targetStatus: 'Lulus' | 'Aktif') {
+    const count = await archiveCohortStudents(db, cohortYear, targetStatus);
+    await onReload();
+    if (count === 0) {
+      notify('info', `Tidak ada siswa Angkatan ${cohortYear} yang perlu diubah statusnya.`);
+      return;
+    }
+    notify(
+      'success',
+      targetStatus === 'Lulus'
+        ? `${count} siswa Angkatan ${cohortYear} dipindahkan ke Riwayat Angkatan (Lulus).`
+        : `${count} siswa Angkatan ${cohortYear} diaktifkan kembali.`,
+    );
+  }
+
+  async function handleDownloadStudentReportPdf(detail: Student360Detail) {
+    if (!detail.student) return;
+    const safeName = detail.student.full_name.replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const bytes = buildStudentReportPdfBytes(detail, settings, questions);
+    const saved = await saveBinaryFile(`Laporan_BK_${safeName}.pdf`, bytes, {
+      name: 'PDF Document',
+      extensions: ['pdf'],
+    });
+    if (saved) notify('success', `Laporan PDF ${detail.student.full_name} berhasil diunduh.`);
+  }
+
+  function handleOpenWaReportFrom360(detail: Student360Detail) {
+    if (!detail.student) return;
+    const reportText = formatStudentReportWhatsApp(detail, settings, questions);
+    setWaCustomReportMode(true);
+    setWaStudent(detail.student);
+    setWaText(reportText);
+  }
+
+  function handleCopy360Report(detail: Student360Detail) {
+    const text = formatStudentReportWhatsApp(detail, settings, questions);
+    if (!text) return;
+    void navigator.clipboard.writeText(text).then(() => {
+      setCopiedSummary(true);
+      notify('success', 'Ringkasan laporan siswa disalin ke clipboard.');
+      setTimeout(() => setCopiedSummary(false), 1800);
+    });
+  }
+
+  const sociometryProfileRows = useMemo(() => {
+    if (!detail360?.student || detail360.sociometrySessions.length === 0) return [];
+    const target = detail360.student;
+    return detail360.sociometrySessions.map((session) => {
+      const classmates = students.filter(
+        (s) => s.class_name.trim().toLowerCase() === session.class_name.trim().toLowerCase(),
+      );
+      const choices = parseJsonSafe<SociometryChoice[]>(session.choices_json, []);
+      const analysis = analyzeSociometry(classmates, choices, {
+        weightingMode: session.weighting_mode ?? 'equal',
+        negativeEnabled: session.negative_enabled === 1 ? true : undefined,
+      });
+      const node = analysis.nodes.find((n) => n.student.id === target.id);
+      return { session, node };
+    });
+  }, [detail360, students]);
 
   return (
     <div className="space-y-5">
       <SectionHeader
         title="Data Siswa Binaan & Profil 360°"
-        subtitle="Modul 2 — Impor Dapodik/Excel 1-klik, Early Warning System otomatis, dan pintasan WhatsApp orang tua."
+        subtitle="Modul 2 — Manajemen per Angkatan, Riwayat Alumni, Impor Dapodik/Excel, Laporan Siswa, & Sinkronisasi Wi-Fi."
         actions={
           <>
+            <button type="button" onClick={() => setWifiSyncOpen(true)} className={btnSecondary}>
+              <Wifi className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+              <span>Sinkronisasi Wi-Fi</span>
+              {lanStatus.running && lanStatus.assessmentType === 'SYNC' && (
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+              )}
+            </button>
             <button type="button" onClick={handleDownloadTemplate} className={btnSecondary}>
               <Download className="h-4 w-4" aria-hidden="true" />
               <span>Template Excel</span>
@@ -220,7 +413,7 @@ export function StudentsPage({
               type="button"
               onClick={() => {
                 setEditingId(undefined);
-                setForm(EMPTY_FORM);
+                setForm({ ...EMPTY_FORM, cohort_year: String(new Date().getFullYear()) });
                 setFormOpen(true);
               }}
               className={btnPrimary}
@@ -232,6 +425,80 @@ export function StudentsPage({
         }
       />
 
+      {/* Navigasi Siswa Aktif vs Riwayat Angkatan */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-xl border border-[#E2E8F0] bg-white p-1">
+          <button
+            type="button"
+            onClick={() => setCohortView('active')}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+              cohortView === 'active'
+                ? 'bg-[#0F766E] text-white'
+                : 'text-[#475569] hover:bg-slate-100'
+            }`}
+          >
+            <Users className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Siswa Aktif ({activeCount})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCohortView('history')}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+              cohortView === 'history'
+                ? 'bg-[#0F766E] text-white'
+                : 'text-[#475569] hover:bg-slate-100'
+            }`}
+          >
+            <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Riwayat Angkatan ({historyCount})</span>
+          </button>
+        </div>
+
+        {cohortFilter !== 'ALL' && cohortView === 'active' && (
+          <button
+            type="button"
+            onClick={() => void handleArchiveCohort(cohortFilter, 'Lulus')}
+            className={btnSecondary}
+          >
+            <Archive className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+            <span>Luluskan / Arsipkan Angkatan {cohortFilter}</span>
+          </button>
+        )}
+
+        {cohortFilter !== 'ALL' && cohortView === 'history' && (
+          <button
+            type="button"
+            onClick={() => void handleArchiveCohort(cohortFilter, 'Aktif')}
+            className={btnSecondary}
+          >
+            <RotateCcw className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+            <span>Aktifkan Kembali Angkatan {cohortFilter}</span>
+          </button>
+        )}
+      </div>
+
+      {/* Ringkasan Angkatan di Tab Riwayat Angkatan */}
+      {cohortView === 'history' && cohortStats.length > 0 && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {cohortStats.map(([yr, cnt]) => (
+            <Card key={yr} className="flex items-center justify-between gap-3 p-3.5">
+              <div>
+                <p className="text-xs font-medium text-[#64748B]">Arsip Angkatan</p>
+                <p className="text-base font-bold text-[#0F172A]">Angkatan {yr}</p>
+                <p className="text-xs text-[#475569]">{cnt} siswa (Lulus / Pindah)</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCohortFilter((prev) => (prev === yr ? 'ALL' : yr))}
+                className={cohortFilter === yr ? btnPrimary : btnSecondary}
+              >
+                {cohortFilter === yr ? 'Semua' : 'Lihat'}
+              </button>
+            </Card>
+          ))}
+        </div>
+      )}
+
       <Card className="p-4">
         <div className="flex flex-wrap items-center gap-3">
           <div className="relative min-w-[220px] flex-1">
@@ -242,11 +509,25 @@ export function StudentsPage({
             <input
               aria-label="Cari siswa"
               className={`${inputCls} pl-9`}
-              placeholder="Cari nama, NISN, kelas, atau nama orang tua..."
+              placeholder="Cari nama, NISN, kelas, angkatan, atau nama orang tua..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
+
+          <select
+            aria-label="Filter angkatan"
+            className={`${inputCls} w-auto min-w-[155px]`}
+            value={cohortFilter}
+            onChange={(e) => setCohortFilter(e.target.value)}
+          >
+            <option value="ALL">Semua Angkatan ({viewStudents.length})</option>
+            {cohortStats.map(([yr, cnt]) => (
+              <option key={yr} value={yr}>
+                Angkatan {yr} ({cnt})
+              </option>
+            ))}
+          </select>
 
           <select
             aria-label="Filter kelas"
@@ -254,7 +535,7 @@ export function StudentsPage({
             value={classFilter}
             onChange={(e) => setClassFilter(e.target.value)}
           >
-            <option value="ALL">Semua Kelas ({students.length})</option>
+            <option value="ALL">Semua Kelas ({viewStudents.length})</option>
             {classes.map((cls) => (
               <option key={cls} value={cls}>
                 Kelas {cls}
@@ -277,12 +558,22 @@ export function StudentsPage({
       {filtered.length === 0 ? (
         <EmptyState
           icon={<Users className="h-6 w-6" />}
-          title="Belum Ada Data Siswa yang Ditampilkan"
-          description="Tambahkan siswa secara manual atau impor daftar siswa sekaligus dari file Excel/CSV Dapodik."
+          title={
+            cohortView === 'history'
+              ? 'Belum Ada Siswa di Riwayat Angkatan'
+              : 'Belum Ada Data Siswa yang Ditampilkan'
+          }
+          description={
+            cohortView === 'history'
+              ? 'Arsip siswa yang telah lulus atau pindah akan muncul di sini, terpisah dari angkatan aktif.'
+              : 'Tambahkan siswa secara manual atau impor daftar siswa sekaligus dari file Excel/CSV Dapodik.'
+          }
           action={
-            <button type="button" onClick={handleImportExcel} className={btnPrimary}>
-              Impor Excel / Dapodik
-            </button>
+            cohortView === 'active' ? (
+              <button type="button" onClick={handleImportExcel} className={btnPrimary}>
+                Impor Excel / Dapodik
+              </button>
+            ) : undefined
           }
         />
       ) : (
@@ -292,7 +583,7 @@ export function StudentsPage({
               <thead className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-xs font-semibold text-[#475569]">
                 <tr>
                   <th className="px-4 py-3">Siswa & NISN</th>
-                  <th className="px-4 py-3">Kelas</th>
+                  <th className="px-4 py-3">Kelas & Angkatan</th>
                   <th className="px-4 py-3">Orang Tua & WA</th>
                   <th className="px-4 py-3">Status & EWS</th>
                   <th className="px-4 py-3 text-right">Aksi</th>
@@ -301,6 +592,7 @@ export function StudentsPage({
               <tbody className="divide-y divide-[#E2E8F0]">
                 {filtered.map((s) => {
                   const warn = warningByStudent.get(s.id);
+                  const cohort = resolveStudentCohort(s);
                   return (
                     <tr key={s.id} className="hover:bg-slate-50/70">
                       <td className="px-4 py-3">
@@ -310,9 +602,14 @@ export function StudentsPage({
                         </p>
                       </td>
                       <td className="px-4 py-3">
-                        <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-[#0F172A]">
-                          {s.class_name}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-[#0F172A]">
+                            {s.class_name}
+                          </span>
+                          <span className="rounded-md border border-teal-200 bg-teal-50 px-2 py-0.5 text-[11px] font-medium text-[#0F766E]">
+                            Angkatan {cohort}
+                          </span>
+                        </div>
                       </td>
                       <td className="px-4 py-3">
                         <p className="text-xs font-medium text-[#0F172A]">{s.parent_name || '-'}</p>
@@ -328,7 +625,9 @@ export function StudentsPage({
                               {warn.severity === 'high' ? 'EWS Tinggi' : 'EWS Pantau'}
                             </StatusBadge>
                           ) : (
-                            <StatusBadge tone="success">{s.status}</StatusBadge>
+                            <StatusBadge tone={s.status === 'Aktif' ? 'success' : 'neutral'}>
+                              {s.status}
+                            </StatusBadge>
                           )}
                           {s.is_kip === 1 && <StatusBadge tone="teal">KIP</StatusBadge>}
                         </div>
@@ -342,7 +641,7 @@ export function StudentsPage({
                         <div className="flex justify-end gap-1.5">
                           <button
                             type="button"
-                            onClick={() => openProfile360(s.id)}
+                            onClick={() => void openProfile360(s.id)}
                             className={`${btnSecondary} px-2.5 py-1.5 text-xs`}
                             title="Buka Profil Siswa 360°"
                           >
@@ -351,7 +650,10 @@ export function StudentsPage({
                           </button>
                           <button
                             type="button"
-                            onClick={() => setWaStudent(s)}
+                            onClick={() => {
+                              setWaCustomReportMode(false);
+                              setWaStudent(s);
+                            }}
                             className={`${btnSecondary} px-2.5 py-1.5 text-xs text-[#047857]`}
                             aria-label={`Kirim WhatsApp ke orang tua ${s.full_name}`}
                             title="WhatsApp Orang Tua"
@@ -368,6 +670,7 @@ export function StudentsPage({
                                 gender: s.gender,
                                 class_name: s.class_name,
                                 grade_level: s.grade_level,
+                                cohort_year: resolveStudentCohort(s),
                                 birth_place_date: s.birth_place_date,
                                 address: s.address,
                                 parent_name: s.parent_name,
@@ -386,7 +689,7 @@ export function StudentsPage({
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDelete(s)}
+                            onClick={() => handleRequestDelete(s)}
                             aria-label={`Hapus ${s.full_name}`}
                             className={`${btnDanger} px-2.5 py-1.5 text-xs`}
                           >
@@ -402,6 +705,55 @@ export function StudentsPage({
           </div>
         </Card>
       )}
+
+      {/* Modal Konfirmasi Hapus Siswa + Opsi Jangan Tampilkan Lagi */}
+      <Modal
+        open={Boolean(deleteCandidate)}
+        onClose={() => !deleting && setDeleteCandidate(null)}
+        title="Konfirmasi Hapus Data Siswa"
+        maxWidthClass="max-w-md"
+      >
+        {deleteCandidate && (
+          <div className="space-y-4">
+            <p className="text-sm text-[#334155]">
+              Apakah Anda yakin ingin menghapus data siswa{' '}
+              <strong className="text-[#0F172A]">{deleteCandidate.full_name}</strong> ({deleteCandidate.class_name}) beserta rekam AKPD, konseling, perilaku, dan home visit miliknya?
+            </p>
+
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs text-[#475569]">
+              <input
+                type="checkbox"
+                checked={dontAskDeleteAgain}
+                onChange={(e) => setDontAskDeleteAgain(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-[#0F766E]"
+              />
+              <span>
+                Jangan tampilkan lagi dialog konfirmasi hapus (dapat diaktifkan kembali melalui menu Pengaturan).
+              </span>
+            </label>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteCandidate(null)}
+                className={btnSecondary}
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void executeDelete(deleteCandidate, dontAskDeleteAgain)}
+                className={btnDanger}
+              >
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                <span>{deleting ? 'Menghapus...' : 'Ya, Hapus Siswa'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* Modal Tambah / Edit Siswa */}
       <Modal
@@ -441,7 +793,17 @@ export function StudentsPage({
                 onChange={(e) => setForm({ ...form, class_name: e.target.value })}
               />
             </div>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label htmlFor="st-cohort" className={labelCls}>Angkatan</label>
+                <input
+                  id="st-cohort"
+                  className={`${inputCls} tabular-nums`}
+                  placeholder="2026"
+                  value={form.cohort_year ?? ''}
+                  onChange={(e) => setForm({ ...form, cohort_year: e.target.value })}
+                />
+              </div>
               <div>
                 <label htmlFor="st-gender" className={labelCls}>L/P</label>
                 <select
@@ -475,6 +837,7 @@ export function StudentsPage({
               <input
                 id="st-ttl"
                 className={inputCls}
+                placeholder="Sleman, 2011-01-19"
                 value={form.birth_place_date}
                 onChange={(e) => setForm({ ...form, birth_place_date: e.target.value })}
               />
@@ -551,34 +914,62 @@ export function StudentsPage({
         </form>
       </Modal>
 
-      {/* Modal Profil Siswa 360° */}
+      {/* Modal Profil Siswa 360° Lengkap & Terbuka Langsung Detailnya */}
       <Modal
         open={Boolean(detail360?.student)}
         onClose={() => setDetail360(null)}
         title={`Profil Siswa 360° — ${detail360?.student?.full_name ?? ''}`}
-        maxWidthClass="max-w-3xl"
+        maxWidthClass="max-w-4xl"
       >
         {detail360?.student && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 sm:grid-cols-2">
-              <div>
-                <p className="text-xs text-[#64748B]">Identitas Akademik</p>
-                <p className="font-semibold text-[#0F172A]">
-                  {detail360.student.full_name} ({detail360.student.class_name})
-                </p>
-                <p className="text-xs text-[#475569] tabular-nums">
-                  NISN: {detail360.student.nisn || '-'} • {detail360.student.birth_place_date || 'TTL belum diisi'}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-[#64748B]">Keluarga & Kontak Orang Tua</p>
-                <p className="font-semibold text-[#0F172A]">
-                  {detail360.student.parent_name || '-'} ({detail360.student.parent_phone || '-'})
-                </p>
-                <p className="text-xs text-[#475569]">
-                  {detail360.student.family_condition || 'Tidak ada catatan khusus'}
-                  {detail360.student.is_kip === 1 ? ' • Penerima KIP' : ''}
-                </p>
+            {/* Ringkasan Identitas & Aksi Cepat Laporan */}
+            <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base font-bold text-[#0F172A]">{detail360.student.full_name}</h3>
+                    <StatusBadge tone="teal">Kelas {detail360.student.class_name}</StatusBadge>
+                    <StatusBadge tone="neutral">Angkatan {resolveStudentCohort(detail360.student)}</StatusBadge>
+                    <StatusBadge tone={detail360.student.status === 'Aktif' ? 'success' : 'neutral'}>
+                      {detail360.student.status}
+                    </StatusBadge>
+                  </div>
+                  <p className="mt-1 text-xs text-[#475569] tabular-nums">
+                    NISN: {detail360.student.nisn || '-'} • {detail360.student.birth_place_date || 'TTL belum diisi'} • Orang Tua/Wali: {detail360.student.parent_name || '-'} ({detail360.student.parent_phone || '-'})
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadStudentReportPdf(detail360)}
+                    className={btnPrimary}
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Unduh Laporan PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenWaReportFrom360(detail360)}
+                    className={btnSecondary}
+                  >
+                    <MessageCircle className="h-3.5 w-3.5 text-[#047857]" aria-hidden="true" />
+                    <span>Kirim ke Ortu (WA)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy360Report(detail360)}
+                    className={btnSecondary}
+                  >
+                    {copiedSummary ? (
+                      <Check className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>{copiedSummary ? 'Disalin' : 'Salin'}</span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -589,75 +980,255 @@ export function StudentsPage({
               </div>
             )}
 
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div className="rounded-xl border border-[#E2E8F0] p-3.5">
-                <h3 className="text-sm font-semibold text-[#0F172A]">Rekam AKPD</h3>
-                {detail360.akpdResponses.length === 0 ? (
-                  <p className="mt-2 text-xs text-[#64748B]">Belum mengisi kuesioner AKPD.</p>
-                ) : (
-                  <div className="mt-2 space-y-2 text-xs">
-                    {detail360.akpdResponses.map((r) => (
-                      <div key={r.id} className="rounded-lg bg-[#F8FAFC] p-2.5">
-                        <p className="font-semibold text-[#0F766E]">Tahun {r.academic_year}</p>
-                        <p className="mt-1 text-[#334155] tabular-nums">
-                          Pribadi: {r.score_pribadi} • Sosial: {r.score_sosial} • Belajar: {r.score_belajar} • Karier: {r.score_karier}
-                        </p>
-                      </div>
-                    ))}
+            {/* Navigasi Tab Profil 360° */}
+            <div className="flex flex-wrap gap-1.5 border-b border-[#E2E8F0] pb-2">
+              {(
+                [
+                  ['ringkasan', 'Ringkasan & Keluarga'],
+                  ['asesmen', `Asesmen (${detail360.akpdResponses.length + detail360.otherAssessments.length})`],
+                  ['konseling', `Konseling & Home Visit (${detail360.counselingRecords.length + detail360.homeVisits.length})`],
+                  ['panggilan', `Pemanggilan Ortu & Surat (${detail360.generatedLetters.length + detail360.guestBookEntries.length})`],
+                  ['perilaku', `Perilaku & Prestasi (${detail360.behaviorLogs.length})`],
+                ] as Array<[Profile360Tab, string]>
+              ).map(([tabKey, tabLabel]) => (
+                <button
+                  key={tabKey}
+                  type="button"
+                  onClick={() => setDetailTab(tabKey)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    detailTab === tabKey
+                      ? 'bg-[#0F766E] text-white'
+                      : 'bg-slate-100 text-[#475569] hover:bg-slate-200'
+                  }`}
+                >
+                  {tabLabel}
+                </button>
+              ))}
+            </div>
+
+            {/* Tab 1: Ringkasan & Keluarga */}
+            {detailTab === 'ringkasan' && (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="rounded-xl border border-[#E2E8F0] p-4 text-xs">
+                  <h4 className="text-sm font-semibold text-[#0F172A]">Identitas & Domisili</h4>
+                  <dl className="mt-2.5 space-y-1.5 text-[#334155]">
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#64748B]">Jenis Kelamin:</dt>
+                      <dd className="font-medium">{detail360.student.gender === 'P' ? 'Perempuan' : 'Laki-laki'}</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#64748B]">Kelas / Tingkat:</dt>
+                      <dd className="font-medium">{detail360.student.class_name} ({detail360.student.grade_level || '-'})</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#64748B]">Angkatan Masuk:</dt>
+                      <dd className="font-medium">{resolveStudentCohort(detail360.student)}</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#64748B]">Tempat, Tanggal Lahir:</dt>
+                      <dd className="font-medium">{detail360.student.birth_place_date || '-'}</dd>
+                    </div>
+                    <div className="pt-1">
+                      <dt className="text-[#64748B]">Alamat Lengkap:</dt>
+                      <dd className="mt-0.5 font-medium text-[#0F172A]">{detail360.student.address || '-'}</dd>
+                    </div>
+                  </dl>
+                </div>
+
+                <div className="rounded-xl border border-[#E2E8F0] p-4 text-xs">
+                  <h4 className="text-sm font-semibold text-[#0F172A]">Keluarga, Wali & Rekap Aktivitas</h4>
+                  <dl className="mt-2.5 space-y-1.5 text-[#334155]">
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#64748B]">Orang Tua / Wali:</dt>
+                      <dd className="font-medium">{detail360.student.parent_name || '-'}</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#64748B]">WhatsApp Ortu:</dt>
+                      <dd className="font-medium tabular-nums">{detail360.student.parent_phone || '-'}</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#64748B]">Status Bantuan:</dt>
+                      <dd className="font-medium">{detail360.student.is_kip === 1 ? 'Penerima KIP' : 'Non-KIP'}</dd>
+                    </div>
+                    <div className="pt-1">
+                      <dt className="text-[#64748B]">Kondisi Keluarga:</dt>
+                      <dd className="mt-0.5 font-medium text-[#0F172A]">{detail360.student.family_condition || '-'}</dd>
+                    </div>
+                  </dl>
+
+                  <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-100 pt-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDetail360(null);
+                        onNavigate('layanan');
+                      }}
+                      className={btnSecondary}
+                    >
+                      Buka Modul Layanan Konseling
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDetail360(null);
+                        onNavigate('persuratan');
+                      }}
+                      className={btnSecondary}
+                    >
+                      Buat Surat Pemanggilan
+                    </button>
                   </div>
-                )}
+                </div>
               </div>
+            )}
 
-              <div className="rounded-xl border border-[#E2E8F0] p-3.5">
-                <h3 className="text-sm font-semibold text-[#0F172A]">Gaya Belajar (VAK), RIASEC, DCM & AUM PTSDL</h3>
-                {detail360.otherAssessments.length === 0 ? (
-                  <p className="mt-2 text-xs text-[#64748B]">Belum ada hasil VAK, RIASEC, DCM, atau AUM PTSDL.</p>
-                ) : (
-                  <ul className="mt-2 space-y-2 text-xs">
-                    {detail360.otherAssessments.map((a) => (
-                      <li key={a.id} className="rounded-lg bg-[#F8FAFC] p-2.5">
-                        <span className="font-semibold text-[#0F766E]">{a.assessment_type}:</span>{' '}
-                        <span className="text-[#0F172A]">{a.result_summary}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
+            {/* Tab 2: Asesmen Lengkap (AKPD + Butir Dipilih, VAK/RIASEC/DCM/AUM, Sosiometri) */}
+            {detailTab === 'asesmen' && (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-[#E2E8F0] p-4">
+                  <h4 className="text-sm font-semibold text-[#0F172A]">Hasil AKPD & Rincian Butir Kebutuhan Siswa</h4>
+                  {detail360.akpdResponses.length === 0 ? (
+                    <p className="mt-2 text-xs text-[#64748B]">Belum mengisi kuesioner AKPD.</p>
+                  ) : (
+                    <div className="mt-2.5 space-y-3 text-xs">
+                      {detail360.akpdResponses.map((r) => {
+                        const checkedIds = parseJsonSafe<string[]>(r.answers_json, []);
+                        return (
+                          <div key={r.id} className="rounded-lg border border-slate-200 bg-[#F8FAFC] p-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-[#0F766E]">
+                                Tahun Ajaran {r.academic_year} {r.package_key ? `(${r.package_key})` : ''}
+                              </span>
+                              <span className="text-[#64748B]">{r.submitted_at.slice(0, 10)}</span>
+                            </div>
+                            <p className="mt-1 font-medium text-[#0F172A] tabular-nums">
+                              Pribadi: {r.score_pribadi} • Sosial: {r.score_sosial} • Belajar: {r.score_belajar} • Karier: {r.score_karier}
+                            </p>
+                            {checkedIds.length > 0 && (
+                              <div className="mt-2 max-h-40 overflow-y-auto rounded border border-slate-200 bg-white p-2">
+                                <p className="mb-1 text-[11px] font-semibold text-[#475569]">
+                                  Butir Kebutuhan yang Dipilih ({checkedIds.length} item):
+                                </p>
+                                <ul className="space-y-1 text-[11px] text-[#334155]">
+                                  {checkedIds.map((qid) => {
+                                    const q = questionById.get(qid);
+                                    return (
+                                      <li key={qid}>
+                                        {q ? (
+                                          <span>
+                                            <strong>[{q.domain} #{q.item_number}]</strong> {q.statement}
+                                          </span>
+                                        ) : (
+                                          <span>Butir {qid}</span>
+                                        )}
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div className="rounded-xl border border-[#E2E8F0] p-4">
+                    <h4 className="text-sm font-semibold text-[#0F172A]">VAK, RIASEC, DCM & AUM PTSDL</h4>
+                    {detail360.otherAssessments.length === 0 ? (
+                      <p className="mt-2 text-xs text-[#64748B]">Belum ada hasil VAK, RIASEC, DCM, atau AUM PTSDL.</p>
+                    ) : (
+                      <ul className="mt-2.5 space-y-2 text-xs">
+                        {detail360.otherAssessments.map((a) => (
+                          <li key={a.id} className="rounded-lg bg-[#F8FAFC] p-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-[#0F766E]">{a.assessment_type}</span>
+                              <span className="text-[11px] text-[#64748B]">{a.taken_at.slice(0, 10)}</span>
+                            </div>
+                            <p className="mt-1 text-[#0F172A]">{a.result_summary}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl border border-[#E2E8F0] p-4">
+                    <h4 className="text-sm font-semibold text-[#0F172A]">Status Sosiometri Kelas</h4>
+                    {sociometryProfileRows.length === 0 ? (
+                      <p className="mt-2 text-xs text-[#64748B]">Belum ada sesi sosiometri untuk kelas {detail360.student.class_name}.</p>
+                    ) : (
+                      <ul className="mt-2.5 space-y-2 text-xs">
+                        {sociometryProfileRows.map(({ session, node }) => (
+                          <li key={session.id} className="rounded-lg bg-[#F8FAFC] p-2.5">
+                            <p className="font-semibold text-[#0F766E]">
+                              {session.academic_year} • {session.criteria_question}
+                            </p>
+                            {node ? (
+                              <p className="mt-1 text-[#0F172A]">
+                                Kategori: <strong>{node.category}</strong> • I_p: {node.ip.toFixed(2)} • I_r: {node.ir.toFixed(2)} • Dipilih {node.chosenCount}x
+                              </p>
+                            ) : (
+                              <p className="mt-1 text-[#64748B]">Siswa belum masuk kalkulasi node sesi ini.</p>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
               </div>
+            )}
 
-              <div className="rounded-xl border border-[#E2E8F0] p-3.5">
-                <h3 className="text-sm font-semibold text-[#0F172A]">
-                  Riwayat Konseling ({detail360.counselingRecords.length}) & Home Visit ({detail360.homeVisits.length})
-                </h3>
+            {/* Tab 3: Konseling & Home Visit */}
+            {detailTab === 'konseling' && (
+              <div className="space-y-3">
                 {detail360.counselingRecords.length === 0 && detail360.homeVisits.length === 0 ? (
-                  <p className="mt-2 text-xs text-[#64748B]">Belum ada riwayat sesi konseling atau Home Visit.</p>
+                  <p className="rounded-xl border border-[#E2E8F0] p-4 text-xs text-[#64748B]">
+                    Belum ada riwayat sesi konseling atau Home Visit untuk siswa ini.
+                  </p>
                 ) : (
-                  <div className="mt-2 max-h-48 space-y-2 overflow-y-auto text-xs">
+                  <div className="space-y-3 text-xs">
                     {detail360.counselingRecords.map((rec) => (
-                      <div key={`c-${rec.id}`} className="rounded-lg bg-[#F8FAFC] p-2.5">
-                        <p className="font-semibold text-[#0F766E]">
-                          Konseling {rec.service_type} #{rec.session_number} • {rec.session_date}
-                        </p>
+                      <div key={`c-${rec.id}`} className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-[#0F766E]">
+                            Konseling {rec.service_type} — Sesi #{rec.session_number} ({rec.session_date})
+                          </span>
+                          <span className="text-[11px] text-[#64748B]">
+                            Rujukan: {rec.referral_source || 'Mandiri'}
+                          </span>
+                        </div>
                         {rec.counseling_approach && (
-                          <p className="text-[11px] text-[#475569]">{rec.counseling_approach}</p>
+                          <p className="mt-1 text-[11px] font-medium text-[#475569]">
+                            Pendekatan: {rec.counseling_approach}
+                          </p>
                         )}
-                        <p className="mt-0.5 text-[#0F172A]">{rec.summary || rec.symptoms || '-'}</p>
-                        {rec.next_session_date && (
-                          <p className="mt-0.5 text-[11px] text-[#0F766E]">
-                            Tindak lanjut: {rec.next_session_date} ({rec.follow_up_plan || 'Sesi lanjutan'})
+                        <p className="mt-1 text-[#0F172A]">
+                          <strong>Masalah / Gejala:</strong> {rec.symptoms || '-'}
+                        </p>
+                        <p className="mt-0.5 text-[#0F172A]">
+                          <strong>Ringkasan Sesi:</strong> {rec.summary || '-'}
+                        </p>
+                        {(rec.follow_up_plan || rec.next_session_date) && (
+                          <p className="mt-1 font-medium text-[#0F766E]">
+                            Tindak lanjut ({rec.next_session_date || 'Terjadwal'}): {rec.follow_up_plan || '-'}
                           </p>
                         )}
                       </div>
                     ))}
                     {detail360.homeVisits.map((hv) => (
-                      <div key={`hv-${hv.id}`} className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
-                        <p className="font-semibold text-[#0F172A]">Home Visit • {hv.visit_date}</p>
-                        <p className="text-[11px] text-[#475569]">Ditemui: {hv.attendees || '-'}</p>
-                        <p className="mt-0.5 text-[#0F172A]">{hv.findings || hv.agreement || '-'}</p>
+                      <div key={`hv-${hv.id}`} className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <p className="font-semibold text-[#0F172A]">Kunjungan Rumah (Home Visit) • {hv.visit_date}</p>
+                        <p className="mt-0.5 text-[#475569]">Pihak ditemui: {hv.attendees || '-'} • Kondisi: {hv.family_condition || '-'}</p>
+                        <p className="mt-1 text-[#0F172A]"><strong>Temuan:</strong> {hv.findings || '-'}</p>
+                        <p className="mt-0.5 text-[#0F766E]"><strong>Kesepakatan:</strong> {hv.agreement || '-'}</p>
                         {hv.photo_path && (
                           <img
                             src={hv.photo_path}
                             alt="Foto Home Visit"
-                            className="mt-1.5 h-16 w-20 rounded border object-cover"
+                            className="mt-2 h-20 w-28 rounded border object-cover"
                           />
                         )}
                       </div>
@@ -665,17 +1236,68 @@ export function StudentsPage({
                   </div>
                 )}
               </div>
+            )}
 
-              <div className="rounded-xl border border-[#E2E8F0] p-3.5">
-                <h3 className="text-sm font-semibold text-[#0F172A]">
-                  Catatan Perilaku & Prestasi ({detail360.behaviorLogs.length})
-                </h3>
-                {detail360.behaviorLogs.length === 0 ? (
-                  <p className="mt-2 text-xs text-[#64748B]">Belum ada catatan pelanggaran atau prestasi.</p>
+            {/* Tab 4: Pemanggilan Orang Tua, Surat Resmi & Buku Tamu */}
+            {detailTab === 'panggilan' && (
+              <div className="space-y-3 text-xs">
+                {detail360.generatedLetters.length === 0 && detail360.guestBookEntries.length === 0 ? (
+                  <div className="rounded-xl border border-[#E2E8F0] p-4 text-[#64748B]">
+                    <p>Belum ada surat pemanggilan orang tua atau catatan kehadiran wali murid terkait siswa ini.</p>
+                  </div>
                 ) : (
-                  <ul className="mt-2 max-h-48 space-y-2 overflow-y-auto text-xs">
+                  <>
+                    {detail360.generatedLetters.map((lt) => {
+                      const payload = parseJsonSafe<Partial<LetterContentPayload>>(lt.content_json, {});
+                      return (
+                        <div key={`lt-${lt.id}`} className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F766E]">
+                              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                              {payload.title || lt.letter_type.replace(/_/g, ' ')}
+                            </span>
+                            <StatusBadge tone={lt.letter_type === 'PANGGILAN_ORTU' ? 'warning' : 'teal'}>
+                              No. {lt.letter_number} • {lt.issue_date}
+                            </StatusBadge>
+                          </div>
+                          {payload.subject && (
+                            <p className="mt-1 font-medium text-[#0F172A]">Perihal: {payload.subject}</p>
+                          )}
+                          {Array.isArray(payload.details) && payload.details.length > 0 && (
+                            <ul className="mt-1 space-y-0.5 text-[#475569]">
+                              {payload.details.map((d, idx) => (
+                                <li key={idx}>• {d.label}: {d.value}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {detail360.guestBookEntries.map((gb) => (
+                      <div key={`gb-${gb.id}`} className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <p className="font-semibold text-[#0F172A]">
+                          Kunjungan / Buku Tamu: {gb.visitor_name} ({gb.visitor_role}) • {gb.visit_date}
+                        </p>
+                        <p className="mt-0.5 text-[#334155]">Keperluan: {gb.purpose}</p>
+                        {gb.follow_up && <p className="mt-0.5 text-[#0F766E]">Tindak lanjut: {gb.follow_up}</p>}
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Tab 5: Perilaku & Prestasi */}
+            {detailTab === 'perilaku' && (
+              <div className="space-y-3 text-xs">
+                {detail360.behaviorLogs.length === 0 ? (
+                  <p className="rounded-xl border border-[#E2E8F0] p-4 text-[#64748B]">
+                    Belum ada catatan pelanggaran atau prestasi.
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
                     {detail360.behaviorLogs.map((log) => (
-                      <li key={log.id} className="rounded-lg bg-[#F8FAFC] p-2.5">
+                      <li key={log.id} className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-semibold text-[#0F172A]">
                             {log.category} • {log.log_date}
@@ -691,106 +1313,136 @@ export function StudentsPage({
                             poin
                           </span>
                         </div>
-                        <p className="mt-0.5 text-[#334155]">{log.description}</p>
+                        <p className="mt-1 text-[#334155]">{log.description}</p>
                         {log.action_taken && (
-                          <p className="text-[11px] text-[#64748B]">Tindak lanjut: {log.action_taken}</p>
+                          <p className="mt-0.5 text-[11px] text-[#64748B]">Tindak lanjut: {log.action_taken}</p>
                         )}
                       </li>
                     ))}
                   </ul>
                 )}
               </div>
-            </div>
+            )}
           </div>
         )}
       </Modal>
 
-      {/* Modal WhatsApp Orang Tua */}
+      {/* Modal WhatsApp Orang Tua / Kirim Laporan */}
       <Modal
         open={Boolean(waStudent)}
         onClose={() => setWaStudent(null)}
-        title={`Kirim Pesan WhatsApp — Ortu ${waStudent?.full_name ?? ''}`}
+        title={`Kirim Pesan / Laporan WhatsApp — ${waStudent?.full_name ?? ''}`}
       >
         {waStudent && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="sm:col-span-3">
-                <label htmlFor="wa-tpl" className={labelCls}>Pilih Template Pesan Sopan</label>
-                <select
-                  id="wa-tpl"
-                  className={inputCls}
-                  value={waTemplateId}
-                  onChange={(e) => setWaTemplateId(e.target.value)}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWaCustomReportMode(false)}
+                  className={!waCustomReportMode ? btnPrimary : btnSecondary}
                 >
-                  {WHATSAPP_TEMPLATES.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="sm:col-span-2">
-                <label htmlFor="wa-date" className={labelCls}>Hari & Tanggal (jika undangan)</label>
-                <input
-                  id="wa-date"
-                  className={inputCls}
-                  value={waDate}
-                  onChange={(e) => setWaDate(e.target.value)}
-                />
-              </div>
-              <div>
-                <label htmlFor="wa-time" className={labelCls}>Jam (WIB)</label>
-                <input
-                  id="wa-time"
-                  className={inputCls}
-                  value={waTime}
-                  onChange={(e) => setWaTime(e.target.value)}
-                />
+                  Templat Panggilan / Konsultasi
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const detail = await getStudent360Detail(db, waStudent.id);
+                    setWaCustomReportMode(true);
+                    setWaText(formatStudentReportWhatsApp(detail, settings, questions));
+                  }}
+                  className={waCustomReportMode ? btnPrimary : btnSecondary}
+                >
+                  Ringkasan Laporan Siswa 360°
+                </button>
               </div>
             </div>
 
+            {!waCustomReportMode && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-3">
+                  <label htmlFor="wa-tpl" className={labelCls}>Pilih Templat Pesan</label>
+                  <select
+                    id="wa-tpl"
+                    className={inputCls}
+                    value={waTemplateId}
+                    onChange={(e) => setWaTemplateId(e.target.value)}
+                  >
+                    {WHATSAPP_TEMPLATES.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label htmlFor="wa-date" className={labelCls}>Hari / Tanggal Pertemuan</label>
+                  <input id="wa-date" className={inputCls} value={waDate} onChange={(e) => setWaDate(e.target.value)} />
+                </div>
+                <div>
+                  <label htmlFor="wa-time" className={labelCls}>Jam (WIB)</label>
+                  <input id="wa-time" className={inputCls} value={waTime} onChange={(e) => setWaTime(e.target.value)} />
+                </div>
+              </div>
+            )}
+
             <div>
-              <label htmlFor="wa-msg" className={labelCls}>Pratinjau Pesan (dapat diedit)</label>
+              <label htmlFor="wa-body" className={labelCls}>
+                Pratinjau Pesan ke {waStudent.parent_phone || '(nomor belum diisi)'}
+              </label>
               <textarea
-                id="wa-msg"
-                rows={5}
+                id="wa-body"
+                rows={7}
                 className={inputCls}
                 value={waText}
                 onChange={(e) => setWaText(e.target.value)}
               />
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs text-[#475569] tabular-nums">
-                Tujuan: {waStudent.parent_phone || 'Nomor belum tercatat (akan memilih kontak di WA)'}
-              </span>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await navigator.clipboard.writeText(waText);
-                    notify('info', 'Teks pesan disalin ke clipboard.');
-                  }}
-                  className={btnSecondary}
-                >
-                  Salin Teks
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await openExternalUrl(buildWhatsAppUrl(waStudent.parent_phone, waText));
-                    setWaStudent(null);
-                  }}
-                  className={btnPrimary}
-                >
-                  <MessageCircle className="h-4 w-4" aria-hidden="true" />
-                  <span>Buka WhatsApp</span>
-                </button>
-              </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(waText);
+                  notify('info', 'Teks pesan disalin ke clipboard.');
+                }}
+                className={btnSecondary}
+              >
+                <Copy className="h-4 w-4" aria-hidden="true" />
+                <span>Salin Teks</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const url = buildWhatsAppUrl(waStudent.parent_phone, waText);
+                  if (!url) {
+                    notify('error', 'Nomor WhatsApp orang tua/wali siswa ini belum diisi.');
+                    return;
+                  }
+                  void openExternalUrl(url);
+                }}
+                className={btnPrimary}
+              >
+                <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                <span>Buka WhatsApp Web / Aplikasi</span>
+              </button>
             </div>
           </div>
         )}
       </Modal>
+
+      {/* Modal Sinkronisasi Wi-Fi Antar-Perangkat */}
+      <WifiSyncModal
+        open={wifiSyncOpen}
+        onClose={() => setWifiSyncOpen(false)}
+        db={db}
+        schoolName={settings.school_name}
+        academicYear={academicYear}
+        lanStatus={lanStatus}
+        onLanStatusChange={onLanStatusChange}
+        onReload={onReload}
+        notify={notify}
+      />
     </div>
   );
 }

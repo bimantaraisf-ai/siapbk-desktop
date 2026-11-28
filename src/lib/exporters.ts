@@ -15,11 +15,13 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { LapelprogReport, ProtaPromesEntry, Workload24JpResult } from './bkLogic';
 import type {
+  AkpdQuestionRow,
   LetterContentPayload,
   RplDocument,
   RplEvaluation,
   RplSteps,
   SchoolSettings,
+  Student360Detail,
 } from '../types/models';
 
 function dataUrlToUint8Array(dataUrl: string): Uint8Array | null {
@@ -702,6 +704,122 @@ export function buildLapelprogPdfBytes(
 
   const lastY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 200;
   drawSignaturePdf(doc, lastY, settings);
+
+  return new Uint8Array(doc.output('arraybuffer'));
+}
+
+export function buildStudentReportPdfBytes(
+  detail: Student360Detail,
+  settings: SchoolSettings,
+  akpdQuestions: AkpdQuestionRow[] = [],
+): Uint8Array {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const st = detail.student;
+  let y = drawKopPdf(doc, settings);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11.5);
+  doc.text('LAPORAN PROFIL & PERKEMBANGAN PESERTA DIDIK (360°)', pageWidth / 2, y, {
+    align: 'center',
+  });
+  y += 6;
+
+  autoTable(doc, {
+    startY: y,
+    theme: 'grid',
+    headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 9 },
+    styles: { fontSize: 9, cellPadding: 2.2 },
+    head: [['Identitas & Keluarga Siswa', 'Keterangan']],
+    body: [
+      ['Nama Lengkap / NISN', `${st?.full_name ?? '-'} (${st?.nisn || '-'})`],
+      ['Kelas / Tingkat / Angkatan', `${st?.class_name ?? '-'} / ${st?.grade_level || '-'} / Angkatan ${st?.cohort_year || '-'}`],
+      ['Tempat, Tanggal Lahir & L/P', `${st?.birth_place_date || '-'} (${st?.gender ?? '-'})`],
+      ['Alamat', st?.address || '-'],
+      ['Orang Tua / Wali & WhatsApp', `${st?.parent_name || '-'} (${st?.parent_phone || '-'})`],
+      ['Kondisi Keluarga / Status', `${st?.family_condition || '-'} • Status: ${st?.status ?? '-'}${st?.is_kip ? ' • KIP' : ''}`],
+    ],
+  });
+
+  const qMap = new Map(akpdQuestions.map((q) => [q.id, q]));
+  const latestAkpd = detail.akpdResponses[0];
+  let nextY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 30) + 5;
+
+  const assessmentRows: string[][] = [];
+  if (latestAkpd) {
+    let checkedIds: string[] = [];
+    try {
+      const parsed = JSON.parse(latestAkpd.answers_json);
+      if (Array.isArray(parsed)) checkedIds = parsed.map(String);
+    } catch {
+      checkedIds = [];
+    }
+    const itemsText = checkedIds
+      .slice(0, 6)
+      .map((id) => qMap.get(id)?.statement ?? id)
+      .join('; ');
+    assessmentRows.push([
+      `AKPD (${latestAkpd.academic_year})`,
+      `Pribadi: ${latestAkpd.score_pribadi}, Sosial: ${latestAkpd.score_sosial}, Belajar: ${latestAkpd.score_belajar}, Karier: ${latestAkpd.score_karier}`,
+      itemsText || `${checkedIds.length} butir dipilih`,
+    ]);
+  }
+  for (const item of detail.otherAssessments) {
+    assessmentRows.push([item.assessment_type, item.taken_at.slice(0, 10), item.result_summary]);
+  }
+  if (assessmentRows.length === 0) {
+    assessmentRows.push(['Asesmen BK', '-', 'Belum ada data asesmen tersimpan']);
+  }
+
+  autoTable(doc, {
+    startY: nextY,
+    theme: 'grid',
+    headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 9 },
+    styles: { fontSize: 8.5, cellPadding: 2 },
+    head: [['Instrumen Asesmen', 'Tanggal / Skor', 'Ringkasan / Butir Utama']],
+    body: assessmentRows,
+  });
+
+  nextY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? nextY + 24) + 5;
+  const serviceRows: string[][] = [
+    ...detail.counselingRecords.map((c) => [
+      `Konseling ${c.service_type}`,
+      c.session_date,
+      `${c.summary || c.symptoms || '-'}${c.follow_up_plan ? ` | Tindak Lanjut: ${c.follow_up_plan}` : ''}`,
+    ]),
+    ...detail.homeVisits.map((h) => [
+      'Home Visit',
+      h.visit_date,
+      `Temuan: ${h.findings || '-'} | Kesepakatan: ${h.agreement || '-'}`,
+    ]),
+    ...detail.generatedLetters.map((l) => [
+      `Surat (${l.letter_type.replace(/_/g, ' ')})`,
+      l.issue_date,
+      `Nomor: ${l.letter_number}`,
+    ]),
+    ...detail.behaviorLogs.map((b) => [
+      `Perilaku (${b.category})`,
+      b.log_date,
+      `${b.description} (${b.points > 0 ? `+${b.points}` : b.points} poin)${b.action_taken ? ` — ${b.action_taken}` : ''}`,
+    ]),
+  ];
+  if (serviceRows.length === 0) {
+    serviceRows.push(['Riwayat Layanan BK', '-', 'Belum ada catatan layanan, pemanggilan orang tua, atau perilaku.']);
+  }
+
+  autoTable(doc, {
+    startY: nextY,
+    theme: 'grid',
+    headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 9 },
+    styles: { fontSize: 8.5, cellPadding: 2 },
+    head: [['Jenis Catatan / Layanan', 'Tanggal', 'Uraian & Tindak Lanjut']],
+    body: serviceRows,
+  });
+
+  const finalY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 220;
+  drawSignaturePdf(doc, finalY, settings, {
+    rightLabel: 'Guru BK / Konselor Sekolah',
+  });
 
   return new Uint8Array(doc.output('arraybuffer'));
 }
