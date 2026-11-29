@@ -379,6 +379,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let Some(window) = app.get_webview_window("main") else {
                 eprintln!("[SI Guru BK] Window utama 'main' tidak ditemukan (gagal membuat WebView2).");

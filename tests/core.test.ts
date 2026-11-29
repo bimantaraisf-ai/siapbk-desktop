@@ -81,6 +81,11 @@ import {
   validateSociometryChoice,
 } from '../src/lib/bkLogic.ts';
 import {
+  calcDownloadProgressPercent,
+  formatReleaseSummary,
+  formatUpdaterErrorMessage,
+} from '../src/lib/updater.ts';
+import {
   buildAkpdTemplateXlsxBytes,
   buildCustomInstrumentTemplateXlsxBytes,
   buildInboxTemplateXlsxBytes,
@@ -1854,4 +1859,31 @@ test('Template & Impor Hasil Excel VAK, RIASEC, DCM, dan AUM PTSDL (Mode Rekap B
   } finally {
     raw.close();
   }
+});
+
+test('Helper pembaruan aplikasi memformat error non-teknis, progres, dan catatan rilis dengan aman', () => {
+  assert.match(
+    formatUpdaterErrorMessage(new Error('error sending request for url: dns error')),
+    /Tidak dapat terhubung ke internet/,
+  );
+  assert.match(
+    formatUpdaterErrorMessage(new Error('404 Not Found')),
+    /Belum ada paket pembaruan resmi/,
+  );
+  assert.match(
+    formatUpdaterErrorMessage(new Error('signature verification failed')),
+    /belum dapat diverifikasi keamanannya/,
+  );
+  assert.doesNotMatch(
+    formatUpdaterErrorMessage(new Error('error sending request')),
+    /endpoint|latest\.json|pubkey|http/i,
+  );
+
+  assert.equal(calcDownloadProgressPercent(500, 1000), 50);
+  assert.equal(calcDownloadProgressPercent(1500, 1000), 100);
+  assert.equal(calcDownloadProgressPercent(500, null), null);
+  assert.equal(calcDownloadProgressPercent(500, 0), null);
+
+  assert.match(formatReleaseSummary(''), /Penyempurnaan fitur/);
+  assert.equal(formatReleaseSummary('  - Perbaikan laporan PDF\r\n- Optimasi performa  '), '- Perbaikan laporan PDF\n- Optimasi performa');
 });

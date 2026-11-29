@@ -1,8 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { save } from '@tauri-apps/plugin-dialog';
+import { relaunch } from '@tauri-apps/plugin-process';
+import { check, type Update } from '@tauri-apps/plugin-updater';
 import {
+  AlertCircle,
   ArrowRight,
   Check,
+  CheckCircle2,
   Copy,
   Download,
   FolderLock,
@@ -10,6 +14,7 @@ import {
   Info,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   SunMoon,
 } from 'lucide-react';
 import {
@@ -22,6 +27,11 @@ import {
 import { isTauriRuntime, type DbStatus, type SqlExecutor } from '../db/client';
 import { updateHideDonationPref } from '../db/queries';
 import { exportLocalBackup } from '../lib/backup';
+import {
+  calcDownloadProgressPercent,
+  formatReleaseSummary,
+  formatUpdaterErrorMessage,
+} from '../lib/updater';
 import type { AppTheme } from '../lib/theme';
 import type { NavKey, SchoolSettings } from '../types/models';
 
@@ -55,6 +65,126 @@ export function AboutPage({
   const [backingUp, setBackingUp] = useState(false);
   const [copiedNote, setCopiedNote] = useState(false);
   const [togglingHide, setTogglingHide] = useState(false);
+
+  const pendingUpdateRef = useRef<Update | null>(null);
+  const [updateStage, setUpdateStage] = useState<
+    'idle' | 'checking' | 'up_to_date' | 'available' | 'downloading' | 'relaunching' | 'notice'
+  >('idle');
+  const [availableUpdateInfo, setAvailableUpdateInfo] = useState<{
+    version: string;
+    date?: string;
+    body: string;
+  } | null>(null);
+  const [updateNotice, setUpdateNotice] = useState('');
+  const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
+  const [downloadPhaseText, setDownloadPhaseText] = useState('');
+
+  async function releasePendingUpdate() {
+    const prev = pendingUpdateRef.current;
+    pendingUpdateRef.current = null;
+    if (prev) {
+      await prev.close().catch(() => {});
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      void releasePendingUpdate();
+    };
+  }, []);
+
+  async function handleCheckForUpdate() {
+    if (!tauriMode) {
+      setUpdateStage('notice');
+      setUpdateNotice(
+        'Pemeriksaan pembaruan otomatis tersedia saat menggunakan aplikasi desktop SI Guru BK.',
+      );
+      notify('info', 'Pembaruan otomatis hanya tersedia pada aplikasi desktop terpasang.');
+      return;
+    }
+
+    setUpdateStage('checking');
+    setUpdateNotice('');
+    setAvailableUpdateInfo(null);
+    setDownloadPercent(null);
+    setDownloadPhaseText('');
+    await releasePendingUpdate();
+
+    try {
+      const update = await check();
+      if (!update) {
+        setUpdateStage('up_to_date');
+        notify('success', `Aplikasi sudah menggunakan versi terbaru (v${appVersion}).`);
+        return;
+      }
+      pendingUpdateRef.current = update;
+      setAvailableUpdateInfo({
+        version: update.version,
+        date: update.date,
+        body: formatReleaseSummary(update.body),
+      });
+      setUpdateStage('available');
+      notify('info', `Versi baru v${update.version} tersedia untuk dipasang.`);
+    } catch (err) {
+      const friendly = formatUpdaterErrorMessage(err);
+      setUpdateStage('notice');
+      setUpdateNotice(friendly);
+      notify('info', friendly);
+    }
+  }
+
+  async function handleDownloadAndInstallUpdate() {
+    const update = pendingUpdateRef.current;
+    if (!update) return;
+
+    setUpdateStage('downloading');
+    setUpdateNotice('');
+    setDownloadPercent(0);
+    setDownloadPhaseText('Menghubungkan dan mengunduh berkas pembaruan...');
+
+    let totalBytes: number | null = null;
+    let downloadedBytes = 0;
+
+    try {
+      await update.downloadAndInstall((event) => {
+        if (event.event === 'Started') {
+          totalBytes = event.data.contentLength ?? null;
+          downloadedBytes = 0;
+          setDownloadPercent(totalBytes ? 0 : null);
+          setDownloadPhaseText('Mengunduh pembaruan aplikasi...');
+        } else if (event.event === 'Progress') {
+          downloadedBytes += event.data.chunkLength;
+          setDownloadPercent(calcDownloadProgressPercent(downloadedBytes, totalBytes));
+        } else if (event.event === 'Finished') {
+          setDownloadPercent(100);
+          setDownloadPhaseText('Memasang pembaruan aplikasi...');
+        }
+      });
+
+      pendingUpdateRef.current = null;
+      setUpdateStage('relaunching');
+      setDownloadPhaseText('Pembaruan selesai dipasang. Memulai ulang aplikasi...');
+      notify('success', 'Pembaruan berhasil dipasang. Aplikasi sedang dimulai ulang.');
+      await relaunch();
+    } catch (err) {
+      const friendly = formatUpdaterErrorMessage(err);
+      setUpdateStage('available');
+      setUpdateNotice(friendly);
+      setDownloadPhaseText('');
+      notify('error', friendly);
+    }
+  }
+
+  function formatPublishDate(rawDate?: string): string | null {
+    if (!rawDate) return null;
+    const parsed = new Date(rawDate);
+    if (Number.isNaN(parsed.getTime())) return null;
+    return parsed.toLocaleDateString('id-ID', {
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    });
+  }
 
   async function handleQuickBackupBeforeUpdate() {
     if (!tauriMode) {
@@ -122,6 +252,162 @@ export function AboutPage({
           </button>
         }
       />
+
+      {/* Pembaruan Aplikasi Otomatis */}
+      <Card className="p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#CCFBF1] text-[#0F766E] dark:bg-[#0F766E]/20 dark:text-[#5EEAD4]">
+              <Sparkles className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-[#0F172A]">Pembaruan Aplikasi</h2>
+              <p className="text-xs text-[#475569]">
+                Periksa dan pasang pembaruan resmi SI Guru BK langsung dari aplikasi tanpa menghapus data siswa.
+              </p>
+            </div>
+          </div>
+
+          {updateStage === 'checking' && <StatusBadge tone="teal">Memeriksa Pembaruan...</StatusBadge>}
+          {updateStage === 'up_to_date' && <StatusBadge tone="success">Sudah Terbaru</StatusBadge>}
+          {updateStage === 'available' && availableUpdateInfo && (
+            <StatusBadge tone="teal">Tersedia v{availableUpdateInfo.version}</StatusBadge>
+          )}
+          {updateStage === 'downloading' && <StatusBadge tone="teal">Mengunduh Pembaruan...</StatusBadge>}
+          {updateStage === 'relaunching' && <StatusBadge tone="success">Memulai Ulang...</StatusBadge>}
+          {(updateStage === 'idle' || updateStage === 'notice') && (
+            <StatusBadge tone="neutral">Versi Terpasang v{appVersion}</StatusBadge>
+          )}
+        </div>
+
+        <div className="mt-4 space-y-3">
+          {updateStage === 'idle' && (
+            <p className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3 text-xs leading-relaxed text-[#475569]">
+              Saat tersedia internet, Anda dapat memeriksa pembaruan resmi melalui tombol di bawah. Seluruh data siswa, hasil asesmen, dan catatan layanan tetap tersimpan aman.
+            </p>
+          )}
+
+          {updateStage === 'up_to_date' && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-[#059669]/25 bg-[#ECFDF5] px-4 py-3 text-xs text-[#065F46] dark:bg-[#059669]/15 dark:text-[#6EE7B7]">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">Aplikasi sudah menggunakan versi terbaru (v{appVersion}).</p>
+                <p className="mt-0.5 opacity-90">Tidak ada pembaruan tambahan yang perlu dipasang saat ini.</p>
+              </div>
+            </div>
+          )}
+
+          {updateNotice && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3 text-xs text-[#334155]"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" aria-hidden="true" />
+              <div className="leading-relaxed">
+                <p className="font-medium text-[#0F172A]">{updateNotice}</p>
+              </div>
+            </div>
+          )}
+
+          {(updateStage === 'available' || updateStage === 'downloading' || updateStage === 'relaunching') &&
+            availableUpdateInfo && (
+              <div className="rounded-xl border border-[#0F766E]/25 bg-[#F8FAFC] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-bold text-[#0F172A]">
+                      Versi Baru Tersedia: v{availableUpdateInfo.version}
+                    </p>
+                    {formatPublishDate(availableUpdateInfo.date) && (
+                      <p className="text-[11px] text-[#64748B]">
+                        Dirilis pada {formatPublishDate(availableUpdateInfo.date)}
+                      </p>
+                    )}
+                  </div>
+                  <span className="rounded-full bg-[#CCFBF1] px-2.5 py-0.5 text-[11px] font-semibold text-[#0F766E] dark:bg-[#0F766E]/25 dark:text-[#5EEAD4]">
+                    Versi saat ini: v{appVersion}
+                  </span>
+                </div>
+
+                <div className="mt-3 rounded-lg border border-[#E2E8F0] bg-white p-3">
+                  <p className="text-[11px] font-semibold tracking-wide text-[#475569] uppercase">
+                    Ringkasan Pembaruan
+                  </p>
+                  <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-[#334155]">
+                    {availableUpdateInfo.body}
+                  </p>
+                </div>
+
+                {(updateStage === 'downloading' || updateStage === 'relaunching') && (
+                  <div className="mt-3 space-y-1.5">
+                    <div className="flex items-center justify-between text-xs font-medium text-[#0F172A]">
+                      <span>{downloadPhaseText || 'Memproses pembaruan...'}</span>
+                      <span className="tabular-nums text-[#0F766E]">
+                        {downloadPercent !== null ? `${downloadPercent}%` : 'Mengunduh...'}
+                      </span>
+                    </div>
+                    <div
+                      className="h-2.5 w-full overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-slate-700"
+                      role="progressbar"
+                      aria-label="Progres unduhan pembaruan aplikasi"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={downloadPercent ?? undefined}
+                    >
+                      <div
+                        className={`h-full rounded-full bg-[#0F766E] transition-all duration-200 ${
+                          downloadPercent === null ? 'w-full animate-pulse opacity-80' : ''
+                        }`}
+                        style={downloadPercent !== null ? { width: `${downloadPercent}%` } : undefined}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            {(updateStage === 'available' || updateStage === 'downloading' || updateStage === 'relaunching') &&
+              availableUpdateInfo && (
+                <button
+                  type="button"
+                  disabled={updateStage === 'downloading' || updateStage === 'relaunching'}
+                  onClick={() => void handleDownloadAndInstallUpdate()}
+                  className={btnPrimary}
+                >
+                  <Download className="h-4 w-4" aria-hidden="true" />
+                  <span>
+                    {updateStage === 'downloading'
+                      ? 'Mengunduh & Memasang...'
+                      : updateStage === 'relaunching'
+                        ? 'Memulai Ulang Aplikasi...'
+                        : 'Unduh & Pasang Pembaruan'}
+                  </span>
+                </button>
+              )}
+
+            <button
+              type="button"
+              disabled={
+                updateStage === 'checking' ||
+                updateStage === 'downloading' ||
+                updateStage === 'relaunching'
+              }
+              onClick={() => void handleCheckForUpdate()}
+              className={
+                updateStage === 'available' || updateStage === 'downloading' || updateStage === 'relaunching'
+                  ? btnSecondary
+                  : btnPrimary
+              }
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${updateStage === 'checking' ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{updateStage === 'checking' ? 'Memeriksa Pembaruan...' : 'Periksa Pembaruan'}</span>
+            </button>
+          </div>
+        </div>
+      </Card>
 
       {/* Info Aplikasi & Pengembang */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
