@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  ExternalLink,
   FolderLock,
   Heart,
   Info,
@@ -27,6 +28,7 @@ import {
 import { isTauriRuntime, type DbStatus, type SqlExecutor } from '../db/client';
 import { updateHideDonationPref } from '../db/queries';
 import { exportLocalBackup } from '../lib/backup';
+import { openExternalUrl } from '../lib/files';
 import {
   calcDownloadProgressPercent,
   formatReleaseSummary,
@@ -34,6 +36,8 @@ import {
 } from '../lib/updater';
 import type { AppTheme } from '../lib/theme';
 import type { NavKey, SchoolSettings } from '../types/models';
+
+const SAWERIA_URL = 'https://saweria.co/bimantaraisf';
 
 export function AboutPage({
   db,
@@ -64,6 +68,7 @@ export function AboutPage({
 
   const [backingUp, setBackingUp] = useState(false);
   const [copiedNote, setCopiedNote] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [togglingHide, setTogglingHide] = useState(false);
 
   const pendingUpdateRef = useRef<Update | null>(null);
@@ -241,6 +246,22 @@ export function AboutPage({
       notify('success', 'Informasi referensi dukungan berhasil disalin.');
       setTimeout(() => setCopiedNote(false), 1800);
     });
+  }
+
+  function handleCopySaweriaLink() {
+    void navigator.clipboard.writeText(SAWERIA_URL).then(() => {
+      setCopiedLink(true);
+      notify('success', 'Tautan Saweria berhasil disalin.');
+      setTimeout(() => setCopiedLink(false), 1800);
+    });
+  }
+
+  async function handleOpenSaweria() {
+    try {
+      await openExternalUrl(SAWERIA_URL);
+    } catch {
+      notify('error', 'Tidak dapat membuka halaman Saweria secara otomatis. Silakan salin tautan lalu buka di peramban.');
+    }
   }
 
   return (
@@ -443,7 +464,7 @@ export function AboutPage({
             </div>
             <div className="flex flex-wrap justify-between gap-2">
               <dt className="text-[#64748B]">Pengembang:</dt>
-              <dd className="font-semibold text-[#0F172A]">Tim Pengembang SI Guru BK</dd>
+              <dd className="font-semibold text-[#0F172A]">bimantaraisf</dd>
             </div>
             <div className="flex flex-wrap justify-between gap-2">
               <dt className="text-[#64748B]">Sistem Keamanan:</dt>
@@ -537,7 +558,7 @@ export function AboutPage({
               </div>
             </div>
 
-            <div className="flex shrink-0 flex-col items-center rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 md:w-56">
+            <div className="flex shrink-0 flex-col items-center rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 md:w-72">
               <div className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] dark:!bg-[#FFFFFF] p-3 shadow-xs">
                 <img
                   src="/qr-saweria.jpg"
@@ -551,6 +572,35 @@ export function AboutPage({
               <p className="mt-0.5 text-center text-[11px] leading-snug text-[#64748B]">
                 Pindai dengan aplikasi pembayaran atau kamera ponsel Anda.
               </p>
+
+              <div className="mt-2.5 w-full rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-center">
+                <span className="select-all break-all text-[11px] font-medium text-[#0F766E]">
+                  {SAWERIA_URL}
+                </span>
+              </div>
+
+              <div className="mt-2.5 flex w-full flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopySaweriaLink}
+                  className={`${btnSecondary} flex-1 justify-center px-2.5 py-1.5 text-xs`}
+                >
+                  {copiedLink ? (
+                    <Check className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{copiedLink ? 'Tautan disalin' : 'Salin Tautan'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenSaweria()}
+                  className={`${btnPrimary} flex-1 justify-center px-2.5 py-1.5 text-xs`}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Buka di Peramban</span>
+                </button>
+              </div>
             </div>
           </div>
 
