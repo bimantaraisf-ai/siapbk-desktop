@@ -27,6 +27,7 @@ import {
   Modal,
   SectionHeader,
   StatusBadge,
+  SyncedNewBadge,
   btnDanger,
   btnPrimary,
   btnSecondary,
@@ -697,6 +698,7 @@ export function StudentsPage({
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="font-semibold text-[#0F172A]">{s.full_name}</p>
+                          <SyncedNewBadge syncedAt={s.synced_at} />
                           {isDupTwin && (
                             <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
                               Nama kembar
@@ -1284,8 +1286,9 @@ export function StudentsPage({
                         return (
                           <div key={r.id} className="space-y-3 rounded-lg border border-slate-200 bg-[#F8FAFC] p-3">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-semibold text-[#0F766E]">
-                                Tahun Ajaran {r.academic_year} {r.package_key ? `(${r.package_key})` : ''}
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F766E]">
+                                <span>Tahun Ajaran {r.academic_year} {r.package_key ? `(${r.package_key})` : ''}</span>
+                                <SyncedNewBadge syncedAt={r.synced_at} />
                               </span>
                               <span className="text-[#64748B] tabular-nums">
                                 Total {summary.totalScore} butir • {r.submitted_at.slice(0, 10)}
@@ -1379,7 +1382,10 @@ export function StudentsPage({
                         {detail360.otherAssessments.map((a) => (
                           <li key={a.id} className="rounded-lg bg-[#F8FAFC] p-2.5">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-semibold text-[#0F766E]">{a.assessment_type}</span>
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F766E]">
+                                <span>{a.assessment_type}</span>
+                                <SyncedNewBadge syncedAt={a.synced_at} />
+                              </span>
                               <span className="text-[11px] text-[#64748B]">{a.taken_at.slice(0, 10)}</span>
                             </div>
                             <p className="mt-1 text-[#0F172A]">{a.result_summary}</p>
@@ -1428,8 +1434,9 @@ export function StudentsPage({
                     {detail360.counselingRecords.map((rec) => (
                       <div key={`c-${rec.id}`} className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-semibold text-[#0F766E]">
-                            Konseling {rec.service_type} — Sesi #{rec.session_number} ({rec.session_date})
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F766E]">
+                            <span>Konseling {rec.service_type} — Sesi #{rec.session_number} ({rec.session_date})</span>
+                            <SyncedNewBadge syncedAt={rec.synced_at} />
                           </span>
                           <span className="text-[11px] text-[#64748B]">
                             Rujukan: {rec.referral_source || 'Mandiri'}

@@ -1,5 +1,10 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
+import {
+  isSyncedRecently,
+  parseSyncTimestampMs,
+  SYNC_NEW_BADGE_MAX_AGE_MS,
+} from '../lib/sync';
 
 export function Card({
   children,
@@ -57,6 +62,51 @@ export function StatusBadge({
     >
       {icon && <span aria-hidden="true">{icon}</span>}
       <span>{children}</span>
+    </span>
+  );
+}
+
+export function SyncedNewBadge({ syncedAt }: { syncedAt?: string | null }) {
+  const [visible, setVisible] = useState(() => isSyncedRecently(syncedAt));
+
+  useEffect(() => {
+    const active = isSyncedRecently(syncedAt);
+    setVisible(active);
+    if (!active) return;
+
+    const syncedMs = parseSyncTimestampMs(syncedAt);
+    if (syncedMs === null) return;
+
+    const refresh = () => {
+      if (!isSyncedRecently(syncedAt)) {
+        setVisible(false);
+      }
+    };
+
+    const remainingMs = Math.max(0, syncedMs + SYNC_NEW_BADGE_MAX_AGE_MS - Date.now());
+    const timer = setTimeout(refresh, Math.min(remainingMs + 100, 2_147_483_647));
+    const periodic = setInterval(refresh, 60_000);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', refresh);
+    }
+
+    return () => {
+      clearTimeout(timer);
+      clearInterval(periodic);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', refresh);
+      }
+    };
+  }, [syncedAt]);
+
+  if (!visible) return null;
+
+  return (
+    <span
+      title="Data baru diterima melalui sinkronisasi Wi-Fi"
+      className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:border-emerald-700/60 dark:bg-emerald-950/60 dark:text-emerald-300"
+    >
+      Baru
     </span>
   );
 }

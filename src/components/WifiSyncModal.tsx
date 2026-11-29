@@ -1,19 +1,32 @@
-import { useEffect, useMemo, useState } from 'react';
-import QRCode from 'qrcode';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Check, Copy, Power, RefreshCw, ShieldCheck, Trash2, Wifi } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  KeyRound,
+  Laptop,
+  Power,
+  Radar,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  Wifi,
+} from 'lucide-react';
 import type { SqlExecutor } from '../db/client';
 import { isTauriRuntime } from '../db/client';
 import {
   clearWifiSyncLogs,
+  connectWifiSyncByCode,
+  discoverWifiSyncHosts,
   loadWifiSyncState,
   runWifiSyncExchange,
   SYNC_LOG_MAX_ENTRIES,
+  type DiscoveredWifiHost,
   type SyncExchangeSummary,
   type WifiSyncLocalState,
 } from '../lib/sync';
 import type { LanSessionStatus } from './LanQrModal';
-import { listLanIps, stopLanServer } from './LanQrModal';
+import { stopLanServer } from './LanQrModal';
 import { Modal, StatusBadge, btnDanger, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
 
 export function WifiSyncModal({
@@ -38,58 +51,27 @@ export function WifiSyncModal({
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [tab, setTab] = useState<'host' | 'peer' | 'logs'>('host');
-  const [selectedIp, setSelectedIp] = useState('');
-  const [qrDataUrl, setQrDataUrl] = useState('');
-  const [copied, setCopied] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
   const [startingHost, setStartingHost] = useState(false);
-  const [peerUrl, setPeerUrl] = useState('');
+  const [hostError, setHostError] = useState('');
+  const manualStopRef = useRef(false);
+
+  const [scanningHosts, setScanningHosts] = useState(false);
+  const [discoveredHosts, setDiscoveredHosts] = useState<DiscoveredWifiHost[]>([]);
+  const [scanDoneOnce, setScanDoneOnce] = useState(false);
+  const [pairingCodeInput, setPairingCodeInput] = useState('');
   const [syncingPeer, setSyncingPeer] = useState(false);
   const [lastSummary, setLastSummary] = useState<SyncExchangeSummary | null>(null);
   const [syncState, setSyncState] = useState<WifiSyncLocalState>(() => loadWifiSyncState());
 
   const hostRunningSync = lanStatus.running && lanStatus.assessmentType === 'SYNC';
-  const ipOptions = lanStatus.ips;
+  const activePairingCode = lanStatus.pairingCode || '';
+  const activeDeviceLabel = lanStatus.deviceName || 'Perangkat Ini';
 
-  useEffect(() => {
-    if (!open) return;
-    setSyncState(loadWifiSyncState());
-    if (isTauriRuntime()) {
-      void listLanIps().then((ips) => {
-        if (!selectedIp && ips.length > 0) {
-          const rec = ips.find((x) => x.recommended) ?? ips[0];
-          setSelectedIp(rec.ip);
-        }
-      });
-    }
-  }, [open, selectedIp]);
-
-  const activeIp = useMemo(() => {
-    if (selectedIp && ipOptions.some((o) => o.ip === selectedIp)) return selectedIp;
-    const rec = ipOptions.find((o) => o.recommended) ?? ipOptions[0];
-    return rec?.ip ?? '';
-  }, [selectedIp, ipOptions]);
-
-  const hostShareUrl = useMemo(() => {
-    if (!hostRunningSync || !activeIp || !lanStatus.port || !lanStatus.serverPk) return '';
-    return `http://${activeIp}:${lanStatus.port}/#pk=${lanStatus.serverPk}&mode=sync`;
-  }, [hostRunningSync, activeIp, lanStatus.port, lanStatus.serverPk]);
-
-  useEffect(() => {
-    if (!hostShareUrl) {
-      setQrDataUrl('');
-      return;
-    }
-    void QRCode.toDataURL(hostShareUrl, { width: 220, margin: 1 })
-      .then(setQrDataUrl)
-      .catch(() => setQrDataUrl(''));
-  }, [hostShareUrl]);
-
-  async function handleStartHost() {
-    if (!isTauriRuntime()) {
-      notify('error', 'Host Sinkronisasi Wi-Fi hanya aktif pada aplikasi desktop SI Guru BK.');
-      return;
-    }
+  const startHostSession = useCallback(async () => {
+    if (!isTauriRuntime()) return;
     setStartingHost(true);
+    setHostError('');
     try {
       const next = await invoke<LanSessionStatus>('lan_start_server', {
         input: {
@@ -101,40 +83,109 @@ export function WifiSyncModal({
         },
       });
       onLanStatusChange(next);
-      const rec = next.ips.find((x) => x.recommended) ?? next.ips[0];
-      if (rec) setSelectedIp(rec.ip);
-      notify('success', 'Layanan Utama Sinkronisasi Wi-Fi aktif dengan jalur pengamanan.');
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setHostError(msg);
+      notify('error', 'Layanan berbagi Wi-Fi belum dapat dinyalakan saat ini.');
     } finally {
       setStartingHost(false);
     }
-  }
+  }, [academicYear, notify, onLanStatusChange, schoolName]);
+
+  useEffect(() => {
+    if (!open) {
+      manualStopRef.current = false;
+      setHostError('');
+      return;
+    }
+    setSyncState(loadWifiSyncState());
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || tab !== 'host') return;
+    if (!isTauriRuntime() || hostRunningSync || startingHost || manualStopRef.current) return;
+    void startHostSession();
+  }, [open, tab, hostRunningSync, startingHost, startHostSession]);
 
   async function handleStopHost() {
+    manualStopRef.current = true;
     try {
       await stopLanServer();
-      onLanStatusChange({ ...lanStatus, running: false, serverPk: '', port: 0, submissionCount: 0 });
-      notify('info', 'Server Host Sinkronisasi Wi-Fi dimatikan.');
+      onLanStatusChange({
+        ...lanStatus,
+        running: false,
+        serverPk: '',
+        port: 0,
+        pairingCode: '',
+        submissionCount: 0,
+      });
+      notify('info', 'Mode berbagi Wi-Fi dihentikan.');
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     }
   }
 
-  async function handlePeerSync() {
-    if (!peerUrl.trim()) {
-      notify('error', 'Tempel tautan Host Wi-Fi (http://.../#pk=...) terlebih dahulu.');
+  async function handleScanWifiHosts() {
+    if (!isTauriRuntime()) {
+      notify('error', 'Pemindaian perangkat Wi-Fi hanya tersedia di aplikasi desktop SI Guru BK.');
       return;
     }
+    setScanningHosts(true);
+    setScanDoneOnce(false);
+    try {
+      const list = await discoverWifiSyncHosts();
+      setDiscoveredHosts(list);
+      setScanDoneOnce(true);
+      if (list.length === 0) {
+        notify('info', 'Belum ada perangkat lain yang aktif berbagi di Wi-Fi yang sama.');
+      } else {
+        notify('success', `Ditemukan ${list.length} perangkat SI Guru BK di jaringan Wi-Fi.`);
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanningHosts(false);
+    }
+  }
+
+  async function handleSyncWithDiscoveredHost(host: DiscoveredWifiHost) {
     setSyncingPeer(true);
     try {
-      const { summary, nextState } = await runWifiSyncExchange(db, peerUrl.trim(), syncState);
+      const label = host.schoolName
+        ? `${host.deviceName} (${host.schoolName})`
+        : host.deviceName;
+      const { summary, nextState } = await runWifiSyncExchange(db, host.peerUrl, syncState, label);
       setSyncState(nextState);
       setLastSummary(summary);
       await onReload();
       notify(
         'success',
-        `Sinkronisasi selesai: ${summary.pushedCount} data dikirim, +${summary.pulledInserted} baru & ${summary.pulledUpdated} diperbarui (data sementara dibersihkan).`,
+        `Sinkronisasi selesai: ${summary.pushedCount} data dikirim, +${summary.pulledInserted} baru & ${summary.pulledUpdated} diperbarui.`,
+      );
+    } catch {
+      notify('error', 'Tidak dapat terhubung ke perangkat tersebut. Pastikan mode berbagi di perangkat tujuan masih aktif.');
+    } finally {
+      setSyncingPeer(false);
+    }
+  }
+
+  async function handleSyncByPairingCode(e: React.FormEvent) {
+    e.preventDefault();
+    const digits = pairingCodeInput.replace(/\D/g, '');
+    if (digits.length !== 6) {
+      notify('error', 'Masukkan tepat 6 angka kode pasangan dari perangkat utama.');
+      return;
+    }
+    setSyncingPeer(true);
+    try {
+      const { summary, nextState } = await connectWifiSyncByCode(db, digits, syncState);
+      setSyncState(nextState);
+      setLastSummary(summary);
+      setPairingCodeInput('');
+      await onReload();
+      notify(
+        'success',
+        `Sinkronisasi selesai: ${summary.pushedCount} data dikirim, +${summary.pulledInserted} baru & ${summary.pulledUpdated} diperbarui.`,
       );
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -143,11 +194,12 @@ export function WifiSyncModal({
     }
   }
 
-  function handleCopyLink() {
-    if (!hostShareUrl) return;
-    void navigator.clipboard.writeText(hostShareUrl).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+  function handleCopyPairingCode() {
+    if (!activePairingCode) return;
+    void navigator.clipboard.writeText(activePairingCode).then(() => {
+      setCopiedCode(true);
+      notify('success', 'Kode 6 digit berhasil disalin.');
+      setTimeout(() => setCopiedCode(false), 1800);
     });
   }
 
@@ -156,12 +208,12 @@ export function WifiSyncModal({
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 text-xs text-[#0F172A]">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-[#0F766E]" />
+            <ShieldCheck className="h-4 w-4 shrink-0 text-[#0F766E]" aria-hidden="true" />
             <span>
-              Mode <strong>Pertukaran Data Bertahap & Aman</strong> — hanya data baru atau yang berubah yang dikirim, lalu salinan sementara otomatis dibersihkan.
+              Pastikan kedua laptop terhubung pada jaringan Wi-Fi yang sama. Data baru atau berubah bertukar otomatis tanpa menggandakan baris.
             </span>
           </div>
-          <StatusBadge tone="teal">Log: {syncState.logs.length}/{SYNC_LOG_MAX_ENTRIES}</StatusBadge>
+          <StatusBadge tone="teal">Riwayat: {syncState.logs.length}/{SYNC_LOG_MAX_ENTRIES}</StatusBadge>
         </div>
 
         <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2.5">
@@ -172,7 +224,7 @@ export function WifiSyncModal({
               tab === 'host' ? 'bg-[#0F766E] text-white' : 'bg-slate-100 text-[#475569] hover:bg-slate-200'
             }`}
           >
-            1. Jadikan Perangkat Host
+            Bagikan / Host Sinkronisasi
           </button>
           <button
             type="button"
@@ -181,7 +233,7 @@ export function WifiSyncModal({
               tab === 'peer' ? 'bg-[#0F766E] text-white' : 'bg-slate-100 text-[#475569] hover:bg-slate-200'
             }`}
           >
-            2. Hubungkan ke Laptop Utama (Host)
+            Gabung / Terima Sinkronisasi
           </button>
           <button
             type="button"
@@ -190,78 +242,94 @@ export function WifiSyncModal({
               tab === 'logs' ? 'bg-[#0F766E] text-white' : 'bg-slate-100 text-[#475569] hover:bg-slate-200'
             }`}
           >
-            3. Riwayat & Pembersihan Memori ({syncState.logs.length})
+            Riwayat ({syncState.logs.length})
           </button>
         </div>
 
         {tab === 'host' && (
           <div className="space-y-4">
-            {!hostRunningSync ? (
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-[#475569]">
+            {!isTauriRuntime() ? (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-[#475569]">
+                Mode berbagi Wi-Fi hanya berjalan pada aplikasi desktop SI Guru BK terpasang.
+              </div>
+            ) : startingHost && !hostRunningSync ? (
+              <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-5 text-sm text-[#334155]">
+                <RefreshCw className="h-4 w-4 animate-spin text-[#0F766E]" aria-hidden="true" />
+                <span>Menyiapkan sambungan Wi-Fi otomatis dan membuat kode 6 digit...</span>
+              </div>
+            ) : !hostRunningSync ? (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-[#475569]">
                 <p>
-                  Nyalakan Server Host agar laptop Guru BK lain di jaringan Wi-Fi yang sama dapat bertukar data siswa, asesmen, konseling, dan persuratan secara dua arah tanpa duplikasi.
+                  {hostError
+                    ? 'Sambungan berbagi belum aktif. Klik tombol di bawah untuk mengaktifkan kembali mode berbagi di Wi-Fi.'
+                    : 'Mode berbagi sedang dihentikan. Aktifkan kembali agar perangkat Guru BK rekan di Wi-Fi yang sama dapat terhubung dengan satu klik.'}
                 </p>
                 <div className="mt-3">
-                  <button type="button" onClick={handleStartHost} disabled={startingHost} className={btnPrimary}>
-                    <Wifi className="h-4 w-4" />
-                    <span>{startingHost ? 'Menyalakan Server...' : 'Nyalakan Server Host Sinkronisasi'}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      manualStopRef.current = false;
+                      void startHostSession();
+                    }}
+                    className={btnPrimary}
+                  >
+                    <Wifi className="h-4 w-4" aria-hidden="true" />
+                    <span>Aktifkan Mode Berbagi</span>
                   </button>
                 </div>
               </div>
             ) : (
-              <div className="grid gap-4 md:grid-cols-[230px_1fr]">
-                <div className="flex flex-col items-center rounded-xl border border-slate-200 bg-white p-3">
-                  {qrDataUrl ? (
-                    <img src={qrDataUrl} alt="QR Sinkronisasi Wi-Fi" className="h-48 w-48 rounded" />
-                  ) : (
-                    <div className="flex h-48 w-48 items-center justify-center rounded bg-slate-100 text-xs text-slate-500">
-                      Memuat QR...
+              <div className="space-y-4 rounded-xl border border-slate-200 bg-[#F8FAFC] p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#CCFBF1] text-[#0F766E]">
+                      <Laptop className="h-4 w-4" aria-hidden="true" />
                     </div>
-                  )}
-                  <span className="mt-2 text-[11px] font-medium text-[#0F766E]">
-                    Pertukaran diterima: {lanStatus.submissionCount} sesi
-                  </span>
+                    <div>
+                      <p className="text-sm font-bold text-[#0F172A]">{activeDeviceLabel}</p>
+                      <p className="text-xs text-[#475569]">{schoolName}</p>
+                    </div>
+                  </div>
+                  <StatusBadge tone="success">Aktif • Siap Terhubung</StatusBadge>
                 </div>
 
-                <div className="space-y-3">
-                  <div>
-                    <label className={labelCls}>Pilih Adaptor Wi-Fi LAN</label>
-                    <select
-                      className={inputCls}
-                      value={activeIp}
-                      onChange={(e) => setSelectedIp(e.target.value)}
-                    >
-                      {ipOptions.map((opt) => (
-                        <option key={opt.ip} value={opt.ip}>
-                          {opt.ip} — {opt.name} {opt.recommended ? '(Disarankan)' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className={labelCls}>Tautan Host Terenkripsi (Salin ke Laptop Rekan)</label>
-                    <div className="flex gap-2">
-                      <input readOnly className={`${inputCls} font-mono text-xs`} value={hostShareUrl} />
-                      <button type="button" onClick={handleCopyLink} className={btnSecondary}>
-                        {copied ? <Check className="h-4 w-4 text-[#0F766E]" /> : <Copy className="h-4 w-4" />}
-                        <span>{copied ? 'Disalin' : 'Salin'}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => void onReload()}
-                      className={btnSecondary}
-                    >
-                      <RefreshCw className="h-4 w-4" />
-                      <span>Muat Ulang Data Lokal</span>
+                <div className="rounded-xl border border-[#0F766E]/25 bg-white p-4 text-center">
+                  <p className="text-xs font-semibold text-[#475569]">
+                    Kode Pasangan 6 Digit (Sesi Sementara)
+                  </p>
+                  <p
+                    aria-label="Kode pasangan 6 digit"
+                    className="mt-2 font-mono text-3xl font-extrabold tracking-[0.28em] text-[#0F766E] tabular-nums select-all"
+                  >
+                    {activePairingCode || '------'}
+                  </p>
+                  <p className="mt-2 text-xs text-[#64748B]">
+                    Perangkat penerima cukup memindai Wi-Fi atau mengetik kode 6 digit ini untuk bertukar data.
+                  </p>
+                  <div className="mt-3 flex flex-wrap justify-center gap-2">
+                    <button type="button" onClick={handleCopyPairingCode} className={btnSecondary}>
+                      {copiedCode ? (
+                        <Check className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+                      ) : (
+                        <Copy className="h-4 w-4" aria-hidden="true" />
+                      )}
+                      <span>{copiedCode ? 'Kode Disalin' : 'Salin Kode 6 Digit'}</span>
                     </button>
-                    <button type="button" onClick={handleStopHost} className={btnDanger}>
-                      <Power className="h-4 w-4" />
-                      <span>Matikan Server Host</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#475569]">
+                  <span>
+                    Pertukaran diterima pada sesi ini: <strong>{lanStatus.submissionCount} sesi</strong>
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => void onReload()} className={btnSecondary}>
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Muat Ulang Data</span>
+                    </button>
+                    <button type="button" onClick={() => void handleStopHost()} className={btnDanger}>
+                      <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Hentikan Berbagi</span>
                     </button>
                   </div>
                 </div>
@@ -271,43 +339,106 @@ export function WifiSyncModal({
         )}
 
         {tab === 'peer' && (
-          <div className="space-y-3">
-            <div>
-              <label htmlFor="wifi-sync-peer-url" className={labelCls}>
-                Tautan Host Wi-Fi Tujuan (contoh: http://192.168.1.10:43780/#pk=...)
+          <div className="space-y-4">
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-[#0F172A]">
+                    1. Pilih Perangkat Terdeteksi di Wi-Fi
+                  </h3>
+                  <p className="text-xs text-[#475569]">
+                    Tekan pindai untuk menemukan perangkat utama SI Guru BK yang sedang berbagi.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={scanningHosts || syncingPeer}
+                  onClick={() => void handleScanWifiHosts()}
+                  className={btnPrimary}
+                >
+                  <Radar className={`h-4 w-4 ${scanningHosts ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  <span>{scanningHosts ? 'Memindai Wi-Fi...' : 'Pindai Perangkat di Wi-Fi'}</span>
+                </button>
+              </div>
+
+              {discoveredHosts.length > 0 ? (
+                <ul className="space-y-2">
+                  {discoveredHosts.map((host) => (
+                    <li
+                      key={host.peerUrl}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <Laptop className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+                        <div>
+                          <p className="text-xs font-bold text-[#0F172A]">{host.deviceName}</p>
+                          <p className="text-[11px] text-[#475569]">
+                            {host.schoolName || 'SI Guru BK Aktif'}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={syncingPeer}
+                        onClick={() => void handleSyncWithDiscoveredHost(host)}
+                        className={btnPrimary}
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${syncingPeer ? 'animate-spin' : ''}`} aria-hidden="true" />
+                        <span>{syncingPeer ? 'Menyinkronkan...' : 'Hubungkan & Sinkronkan'}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : scanDoneOnce ? (
+                <p className="rounded-lg border border-dashed border-slate-300 bg-white px-3 py-2.5 text-xs text-[#64748B]">
+                  Belum ditemukan perangkat berbagi di Wi-Fi ini. Pastikan tab <strong>Bagikan / Host Sinkronisasi</strong> sudah terbuka di perangkat utama.
+                </p>
+              ) : null}
+            </div>
+
+            <form
+              onSubmit={(e) => void handleSyncByPairingCode(e)}
+              className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-2.5"
+            >
+              <label htmlFor="wifi-sync-pairing-code" className={labelCls}>
+                2. Atau Masukkan Kode 6 Digit dari Perangkat Utama
               </label>
-              <input
-                id="wifi-sync-peer-url"
-                className={`${inputCls} font-mono text-xs`}
-                value={peerUrl}
-                onChange={(e) => setPeerUrl(e.target.value)}
-                placeholder="Tempel tautan dari Mode Host perangkat rekan..."
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-[#475569]">
-              <span>
-                Waktu Sinkronisasi Terakhir: <strong>{syncState.lastSyncAt || 'Belum pernah (sinkron penuh pertama)'}</strong>
-              </span>
-              <span>ID Perangkat: <code className="font-mono">{syncState.deviceId}</code></span>
-            </div>
-
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={handlePeerSync}
-                disabled={syncingPeer}
-                className={btnPrimary}
-              >
-                <RefreshCw className={`h-4 w-4 ${syncingPeer ? 'animate-spin' : ''}`} />
-                <span>{syncingPeer ? 'Menyinkronkan...' : 'Sinkronkan Data Sekarang'}</span>
-              </button>
-            </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="relative min-w-[180px] flex-1">
+                  <KeyRound
+                    className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#64748B]"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="wifi-sync-pairing-code"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={pairingCodeInput}
+                    onChange={(e) => setPairingCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="Contoh: 482913"
+                    className={`${inputCls} pl-9 font-mono text-base tracking-[0.2em] tabular-nums`}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={syncingPeer || pairingCodeInput.length !== 6}
+                  className={btnPrimary}
+                >
+                  <RefreshCw className={`h-4 w-4 ${syncingPeer ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  <span>{syncingPeer ? 'Menyinkronkan...' : 'Hubungkan dengan Kode'}</span>
+                </button>
+              </div>
+              <p className="text-[11px] text-[#64748B]">
+                Sinkronisasi terakhir: <strong>{syncState.lastSyncAt || 'Belum pernah'}</strong>
+              </p>
+            </form>
 
             {lastSummary && (
               <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
-                Sinkronisasi berhasil pada <strong>{lastSummary.syncedAt}</strong>: {lastSummary.pushedCount} data dikirim,{' '}
-                +{lastSummary.pulledInserted} entri baru, {lastSummary.pulledUpdated} diperbarui, {lastSummary.pulledSkipped} duplikat dilewati. Data sementara telah dibersihkan.
+                Sinkronisasi selesai ({lastSummary.syncedAt}): <strong>{lastSummary.pushedCount}</strong> data dikirim,{' '}
+                <strong>+{lastSummary.pulledInserted}</strong> data baru, <strong>{lastSummary.pulledUpdated}</strong> diperbarui,{' '}
+                <strong>{lastSummary.pulledSkipped}</strong> sama dilewati. Item baru ditandai lencana <strong>Baru</strong> selama 1 jam.
               </div>
             )}
           </div>
@@ -317,29 +448,29 @@ export function WifiSyncModal({
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs text-[#475569]">
-                Riwayat dibatasi maksimal <strong>{SYNC_LOG_MAX_ENTRIES} entri terbaru</strong> dan data sementara di memori selalu dihapus setelah pertukaran.
+                Riwayat menyimpan maksimal <strong>{SYNC_LOG_MAX_ENTRIES} catatan terbaru</strong> secara lokal.
               </p>
               <div className="flex gap-2">
                 <button
                   type="button"
                   onClick={() => {
                     setSyncState(clearWifiSyncLogs(syncState, false));
-                    notify('info', 'Riwayat sinkronisasi dan data sementara lokal dibersihkan.');
+                    notify('info', 'Riwayat sinkronisasi lokal dibersihkan.');
                   }}
                   className={btnSecondary}
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Bersihkan Riwayat</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     setSyncState(clearWifiSyncLogs(syncState, true));
-                    notify('info', 'Riwayat waktu sinkron diatur ulang untuk sinkronisasi penuh berikutnya.');
+                    notify('info', 'Penanda sinkronisasi diatur ulang untuk sinkron penuh berikutnya.');
                   }}
                   className={btnSecondary}
                 >
-                  <span>Atur Ulang Riwayat Sinkron</span>
+                  <span>Sinkron Penuh Ulang</span>
                 </button>
               </div>
             </div>
@@ -349,29 +480,27 @@ export function WifiSyncModal({
                 Belum ada riwayat sinkronisasi Wi-Fi.
               </div>
             ) : (
-              <div className="max-h-64 overflow-y-auto rounded-lg border border-slate-200">
+              <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-200">
                 <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 text-[11px] uppercase text-[#64748B]">
+                  <thead className="sticky top-0 bg-slate-50 text-[#475569]">
                     <tr>
                       <th className="px-3 py-2">Waktu</th>
-                      <th className="px-3 py-2">Peran</th>
-                      <th className="px-3 py-2">Perubahan</th>
-                      <th className="px-3 py-2">Catatan</th>
+                      <th className="px-3 py-2">Perangkat Rekan</th>
+                      <th className="px-3 py-2">Ringkasan</th>
+                      <th className="px-3 py-2">Status</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {syncState.logs.map((log) => (
-                      <tr key={log.id} className="bg-white">
-                        <td className="px-3 py-2 font-mono text-[11px] text-[#475569]">{log.timestamp}</td>
+                  <tbody className="divide-y divide-slate-200">
+                    {syncState.logs.map((l) => (
+                      <tr key={l.id}>
+                        <td className="px-3 py-2 font-mono text-[11px]">{l.timestamp}</td>
+                        <td className="px-3 py-2">{l.peerLabel}</td>
                         <td className="px-3 py-2">
-                          <StatusBadge tone={log.status === 'Sukses' ? 'success' : 'danger'}>
-                            {log.direction}
-                          </StatusBadge>
+                          +{l.pulledInserted} baru, {l.pulledUpdated} ubah, {l.skipped} sama (kirim {l.pushed})
                         </td>
-                        <td className="px-3 py-2 text-[#0F172A]">
-                          +{log.pulledInserted} baru • {log.pulledUpdated} ubah • {log.pushed} kirim
+                        <td className="px-3 py-2">
+                          <StatusBadge tone={l.status === 'Sukses' ? 'success' : 'danger'}>{l.status}</StatusBadge>
                         </td>
-                        <td className="px-3 py-2 text-[#475569]">{log.note}</td>
                       </tr>
                     ))}
                   </tbody>

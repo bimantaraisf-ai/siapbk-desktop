@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import {
   BarChart3,
   BookOpenCheck,
+  CalendarDays,
   ClipboardCheck,
   Heart,
   Home,
@@ -62,10 +63,11 @@ import { computeEarlyWarnings } from './lib/bkLogic';
 import { AboutPage } from './pages/AboutPage';
 import { AssessmentsPage } from './pages/AssessmentsPage';
 import { BerandaPage } from './pages/BerandaPage';
+import { CalendarPage } from './pages/CalendarPage';
 import { LettersPage } from './pages/LettersPage';
 import { ProgramRplPage, type PrefillRplRequest } from './pages/ProgramRplPage';
 import { ReportsPage } from './pages/ReportsPage';
-import { ServicesCasesPage } from './pages/ServicesCasesPage';
+import { ServicesCasesPage, type PrefillCounselingRequest } from './pages/ServicesCasesPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { StudentsPage } from './pages/StudentsPage';
 import type {
@@ -96,6 +98,7 @@ const SIDEBAR_ITEMS: Array<{
   { key: 'siswa', label: 'Data Siswa', icon: Users },
   { key: 'asesmen', label: 'Asesmen', icon: ClipboardCheck },
   { key: 'program', label: 'Program & RPL', icon: BookOpenCheck },
+  { key: 'kalender', label: 'Kalender & Agenda', icon: CalendarDays },
   { key: 'layanan', label: 'Layanan & Kasus', icon: MessageSquareHeart },
   { key: 'persuratan', label: 'Persuratan', icon: Mail },
   { key: 'laporan', label: 'Laporan & e-Kinerja', icon: BarChart3 },
@@ -144,6 +147,7 @@ export function App() {
 
   const [selectedStudentId, setSelectedStudentId] = useState<number | null>(null);
   const [prefillRpl, setPrefillRpl] = useState<PrefillRplRequest | null>(null);
+  const [prefillCounseling, setPrefillCounseling] = useState<PrefillCounselingRequest | null>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const toastTimer = useRef<number | null>(null);
 
@@ -609,6 +613,14 @@ export function App() {
                 });
                 setActiveTab('program');
               }}
+              onOpenStudent={(stId) => {
+                setSelectedStudentId(stId);
+                setActiveTab('siswa');
+              }}
+              onScheduleCounseling={(req) => {
+                setPrefillCounseling(req);
+                setActiveTab('layanan');
+              }}
               notify={notify}
             />
           )}
@@ -624,6 +636,18 @@ export function App() {
               academicYear={academicYear}
               prefillRpl={prefillRpl}
               onClearPrefill={() => setPrefillRpl(null)}
+              onOpenCalendar={() => setActiveTab('kalender')}
+              onReload={reloadAll}
+              notify={notify}
+            />
+          )}
+
+          {activeTab === 'kalender' && (
+            <CalendarPage
+              db={db}
+              settings={settings}
+              rplDocuments={rplDocuments}
+              onNavigate={(t) => setActiveTab(t)}
               onReload={reloadAll}
               notify={notify}
             />
@@ -641,6 +665,8 @@ export function App() {
               guestBook={guestBook}
               sensitiveUnlocked={sensitiveUnlocked}
               onSetSensitiveUnlocked={setSensitiveUnlocked}
+              prefillCounseling={prefillCounseling}
+              onClearPrefillCounseling={() => setPrefillCounseling(null)}
               onNavigate={setActiveTab}
               onReload={reloadAll}
               notify={notify}

@@ -26,6 +26,7 @@ import {
   labelCls,
 } from '../components/ui';
 import { aggregateLapelprog, calculateWorkload24Jp } from '../lib/bkLogic';
+import { formatPercentId, getEffectiveRplStatus } from '../lib/calendar';
 import { buildLapelprogDocxBytes, buildLapelprogPdfBytes } from '../lib/exporters';
 import { saveBinaryFile } from '../lib/files';
 import type {
@@ -147,6 +148,18 @@ export function ReportsPage({
       if (saved) notify('success', 'Laporan Pelaksanaan Program (.pdf) berhasil diekspor.');
     }
   }
+
+  const realizedRplCount = useMemo(
+    () => rplDocuments.filter((doc) => getEffectiveRplStatus(doc) === 'terlaksana').length,
+    [rplDocuments],
+  );
+  const realizedRplPct = useMemo(
+    () =>
+      rplDocuments.length > 0
+        ? formatPercentId(Math.round((realizedRplCount / rplDocuments.length) * 1000) / 10)
+        : '0%',
+    [realizedRplCount, rplDocuments.length],
+  );
 
   return (
     <div className="space-y-6">
@@ -273,8 +286,10 @@ export function ReportsPage({
               <strong className="text-[#0F766E] tabular-nums">{weeklyGuests}</strong>
             </li>
             <li className="flex items-center justify-between rounded-lg bg-[#F8FAFC] px-3.5 py-2.5">
-              <span className="text-[#334155]">Total RPL Terprogram</span>
-              <strong className="text-[#0F766E] tabular-nums">{rplDocuments.length}</strong>
+              <span className="text-[#334155]">RPL Terlaksana / Terprogram</span>
+              <strong className="text-[#0F766E] tabular-nums">
+                {realizedRplCount} / {rplDocuments.length} ({realizedRplPct})
+              </strong>
             </li>
           </ul>
         </Card>

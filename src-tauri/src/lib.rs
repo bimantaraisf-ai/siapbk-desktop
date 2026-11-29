@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod calendar;
 pub mod db;
 pub mod gdrive;
 pub mod lan_server;
@@ -16,6 +17,16 @@ mod commands {
     use crate::backup::{
         BackupManifest, create_backup_archive, inspect_backup_archive, restore_backup_archive,
     };
+    use crate::calendar::{
+        CalendarIntegrationStatus, CalendarScheduleItem, CalendarSyncResult, RplTrackerFilter,
+        RplTrackerRow, RplTrackerStats, SaveCalendarIntegrationInput, UpdateRplTrackerInput,
+        UpsertCalendarEventInput, connect_google_calendar, delete_calendar_event_and_remote,
+        disconnect_google_calendar, export_calendar_ics_on_conn,
+        fetch_credential_json_from_url, get_calendar_integration_status_on_conn,
+        get_rpl_tracker_stats_on_conn, list_unified_calendar_events_on_conn,
+        save_calendar_integration, sync_google_calendar_now, sync_ical_feed,
+        update_rpl_tracker_on_conn, upsert_calendar_event_on_conn,
+    };
     use crate::db::{
         DbPaths, DbState, DbStatusResponse, ExecuteResult, change_pin_with_paths,
         execute_on_conn, inspect_status_with_paths, lock_slot, select_on_conn,
@@ -27,8 +38,8 @@ mod commands {
         restore_staging_path, run_google_drive_backup,
     };
     use crate::lan_server::{
-        LanIpOption, LanServerState, LanSessionStatus, StartLanSessionInput, SubmitCallback,
-        detect_lan_ips, exchange_wifi_sync_with_peer,
+        DiscoveredSyncHost, LanIpOption, LanServerState, LanSessionStatus, StartLanSessionInput,
+        SubmitCallback, detect_lan_ips, discover_sync_hosts, exchange_wifi_sync_with_peer,
     };
 
     pub fn resolve_db_paths(app: &AppHandle) -> Result<DbPaths, String> {
@@ -336,6 +347,198 @@ mod commands {
         app.state::<GdriveState>().mark_dirty();
         Ok(result)
     }
+
+    #[tauri::command]
+    pub async fn lan_discover_sync_hosts(
+        pairing_code: Option<String>,
+    ) -> Result<Vec<DiscoveredSyncHost>, String> {
+        tauri::async_runtime::spawn_blocking(move || discover_sync_hosts(pairing_code.as_deref()))
+            .await
+            .map_err(|_| "Gagal menjalankan pemindaian perangkat Wi-Fi.".to_string())?
+    }
+
+    #[tauri::command]
+    pub fn rpl_get_tracker_stats(
+        state: State<'_, DbState>,
+        filter: Option<RplTrackerFilter>,
+    ) -> Result<RplTrackerStats, String> {
+        let guard = state.lock_conn()?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| "Database masih terkunci. Masukkan PIN untuk mengakses data.".to_string())?;
+        get_rpl_tracker_stats_on_conn(conn, &filter.unwrap_or_default())
+    }
+
+    #[tauri::command]
+    pub fn rpl_update_tracker_status(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: UpdateRplTrackerInput,
+    ) -> Result<RplTrackerRow, String> {
+        let guard = state.lock_conn()?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| "Database masih terkunci. Masukkan PIN untuk menyimpan perubahan.".to_string())?;
+        let row = update_rpl_tracker_on_conn(conn, input)?;
+        gdrive_state.mark_dirty();
+        Ok(row)
+    }
+
+    #[tauri::command]
+    pub fn calendar_list_unified_events(
+        state: State<'_, DbState>,
+        start_date: Option<String>,
+        end_date: Option<String>,
+    ) -> Result<Vec<CalendarScheduleItem>, String> {
+        let guard = state.lock_conn()?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| "Database masih terkunci.".to_string())?;
+        list_unified_calendar_events_on_conn(conn, start_date.as_deref(), end_date.as_deref())
+    }
+
+    #[tauri::command]
+    pub fn calendar_upsert_event(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: UpsertCalendarEventInput,
+    ) -> Result<CalendarScheduleItem, String> {
+        let guard = state.lock_conn()?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| "Database masih terkunci.".to_string())?;
+        let item = upsert_calendar_event_on_conn(conn, input)?;
+        gdrive_state.mark_dirty();
+        Ok(item)
+    }
+
+    #[tauri::command]
+    pub async fn calendar_delete_event(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        id: i64,
+        also_delete_remote: Option<bool>,
+    ) -> Result<(), String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        delete_calendar_event_and_remote(&state, &app_dir, id, also_delete_remote.unwrap_or(true)).await?;
+        gdrive_state.mark_dirty();
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn calendar_export_ics(
+        state: State<'_, DbState>,
+        start_date: Option<String>,
+        end_date: Option<String>,
+        uid_key: Option<String>,
+    ) -> Result<String, String> {
+        let guard = state.lock_conn()?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| "Database masih terkunci.".to_string())?;
+        export_calendar_ics_on_conn(
+            conn,
+            start_date.as_deref(),
+            end_date.as_deref(),
+            uid_key.as_deref(),
+        )
+    }
+
+    #[tauri::command]
+    pub async fn calendar_sync_ical_feed(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        ical_url: Option<String>,
+        tz_offset_minutes: Option<i32>,
+    ) -> Result<CalendarSyncResult, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        let res = sync_ical_feed(&state, &app_dir, ical_url, tz_offset_minutes).await?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn calendar_get_integration_status(
+        app: AppHandle,
+        state: State<'_, DbState>,
+    ) -> Result<CalendarIntegrationStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        let guard = state.lock_conn()?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| "Database masih terkunci.".to_string())?;
+        get_calendar_integration_status_on_conn(conn, &app_dir)
+    }
+
+    #[tauri::command]
+    pub async fn calendar_save_integration(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: SaveCalendarIntegrationInput,
+    ) -> Result<CalendarIntegrationStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        let status = save_calendar_integration(&state, &app_dir, input).await?;
+        gdrive_state.mark_dirty();
+        Ok(status)
+    }
+
+    #[tauri::command]
+    pub async fn calendar_fetch_credential_url(url: String) -> Result<String, String> {
+        let (raw, _parsed) = fetch_credential_json_from_url(&url).await?;
+        Ok(raw)
+    }
+
+    #[tauri::command]
+    pub async fn calendar_google_connect(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+    ) -> Result<CalendarIntegrationStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        let app_for_browser = app.clone();
+        let res = connect_google_calendar(
+            &state,
+            &app_dir,
+            Arc::clone(&gdrive_state.stop_flag),
+            move |url| {
+                app_for_browser
+                    .opener()
+                    .open_url(url, None::<&str>)
+                    .map_err(|_| "Gagal membuka browser sistem untuk otorisasi Google Calendar.".to_string())
+            },
+        )
+        .await?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub async fn calendar_google_disconnect(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+    ) -> Result<CalendarIntegrationStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        let res = disconnect_google_calendar(&state, &app_dir).await?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub async fn calendar_google_sync_now(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        tz_offset_minutes: Option<i32>,
+    ) -> Result<CalendarSyncResult, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        let res = sync_google_calendar_now(&state, &app_dir, tz_offset_minutes).await?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
 }
 
 #[cfg(not(test))]
@@ -469,6 +672,20 @@ pub fn run() {
             commands::lan_start_server,
             commands::lan_stop_server,
             commands::lan_sync_exchange,
+            commands::lan_discover_sync_hosts,
+            commands::rpl_get_tracker_stats,
+            commands::rpl_update_tracker_status,
+            commands::calendar_list_unified_events,
+            commands::calendar_upsert_event,
+            commands::calendar_delete_event,
+            commands::calendar_export_ics,
+            commands::calendar_sync_ical_feed,
+            commands::calendar_get_integration_status,
+            commands::calendar_save_integration,
+            commands::calendar_fetch_credential_url,
+            commands::calendar_google_connect,
+            commands::calendar_google_disconnect,
+            commands::calendar_google_sync_now,
         ])
         .build(tauri::generate_context!())
     {

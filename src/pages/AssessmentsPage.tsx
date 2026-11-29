@@ -1,14 +1,5 @@
 import { useMemo, useState } from 'react';
 import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
-import {
   AlertTriangle,
   BookOpenCheck,
   ClipboardCheck,
@@ -32,6 +23,7 @@ import {
   inferAkpdPackageKey,
   type AkpdPackageKey,
 } from '../data/bkInstruments';
+import { AkpdDiagramsPanel } from '../components/AkpdDiagramsPanel';
 import { AkpdKioskView } from '../components/AkpdKioskView';
 import { ByoiInstrumentPanel } from '../components/ByoiInstrumentPanel';
 import { LanQrModal, type LanAssessmentType, type LanSessionStatus } from '../components/LanQrModal';
@@ -41,6 +33,7 @@ import {
   EmptyState,
   SectionHeader,
   StatusBadge,
+  SyncedNewBadge,
   btnDanger,
   btnPrimary,
   btnSecondary,
@@ -52,15 +45,20 @@ import {
   createSociometrySession,
   deleteSociometrySession,
   saveAkpdResponse,
+  saveStudent,
   updateSociometryChoices,
   updateSociometrySessionConfig,
+  updateStudentInterventionStatus,
 } from '../db/queries';
 import {
-  analyzeAkpdClass,
+  analyzeAkpdDashboard,
   analyzeSociometry,
   buildDuplicateNameClassSet,
+  formatAkpdAffectedLabel,
+  formatAkpdPopWeightLabel,
   formatStudentOptionLabel,
   normalizeClassToken,
+  normalizeInterventionStatus,
   normalizeStudentNameToken,
   validateSociometryChoice,
   type AkpdTopicRank,
@@ -70,6 +68,7 @@ import { pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import type {
   AkpdQuestionRow,
   AkpdResponse,
+  CounselingServiceType,
   CustomInstrumentItemRow,
   CustomInstrumentRow,
   OtherAssessment,
@@ -97,6 +96,8 @@ export function AssessmentsPage({
   onLanStatusChange,
   onReload,
   onCreateRplFromTopic,
+  onOpenStudent,
+  onScheduleCounseling,
   notify,
 }: {
   db: SqlExecutor;
@@ -114,6 +115,13 @@ export function AssessmentsPage({
   onLanStatusChange: (next: LanSessionStatus) => void;
   onReload: () => Promise<void>;
   onCreateRplFromTopic: (topic: AkpdTopicRank, targetClass: string) => void;
+  onOpenStudent?: (studentId: number) => void;
+  onScheduleCounseling?: (req: {
+    studentId: number;
+    serviceType?: CounselingServiceType;
+    referral?: string;
+    symptoms?: string;
+  }) => void;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [tab, setTab] = useState<AssessmentTab>('akpd');
@@ -121,9 +129,12 @@ export function AssessmentsPage({
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [qrDefaultInstrument, setQrDefaultInstrument] = useState<LanAssessmentType>('AKPD');
 
-  // AKPD filters & manual entry
+  // AKPD filters, dashboard config & manual entry
   const [akpdPackageMode, setAkpdPackageMode] = useState<'AUTO' | AkpdPackageKey>('AUTO');
+  const [gradeFilter, setGradeFilter] = useState('ALL');
   const [classFilter, setClassFilter] = useState('ALL');
+  const [targetRplCount, setTargetRplCount] = useState(24);
+  const [busyStudentId, setBusyStudentId] = useState<number | null>(null);
   const [manualStudentId, setManualStudentId] = useState<number>(0);
   const [manualChecked, setManualChecked] = useState<string[]>([]);
   const [savingAkpd, setSavingAkpd] = useState(false);
@@ -153,20 +164,39 @@ export function AssessmentsPage({
     () => buildDuplicateNameClassSet(activeStudents),
     [activeStudents],
   );
+  const gradeLevels = useMemo(() => {
+    const set = new Set(
+      activeStudents
+        .map((s) => (s.grade_level || s.class_name.split('-')[0] || '').trim())
+        .filter(Boolean),
+    );
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'id', { numeric: true }));
+  }, [activeStudents]);
+  const scopedByGradeStudents = useMemo(() => {
+    if (gradeFilter === 'ALL') return activeStudents;
+    return activeStudents.filter(
+      (s) => (s.grade_level || s.class_name.split('-')[0] || '').trim() === gradeFilter,
+    );
+  }, [activeStudents, gradeFilter]);
   const classes = useMemo(
-    () => Array.from(new Set(activeStudents.map((s) => s.class_name))).sort((a, b) => a.localeCompare(b)),
-    [activeStudents],
+    () =>
+      Array.from(new Set(scopedByGradeStudents.map((s) => s.class_name))).sort((a, b) =>
+        a.localeCompare(b, 'id', { numeric: true }),
+      ),
+    [scopedByGradeStudents],
   );
 
   const autoPackageKey = useMemo(() => {
     const classSample =
       classFilter !== 'ALL'
         ? classFilter
-        : activeStudents.find((s) => s.grade_level || s.class_name)?.grade_level ||
-          classes[0] ||
-          '';
+        : gradeFilter !== 'ALL'
+          ? gradeFilter
+          : activeStudents.find((s) => s.grade_level || s.class_name)?.grade_level ||
+            classes[0] ||
+            '';
     return inferAkpdPackageKey(settings.education_level, classSample);
-  }, [settings.education_level, classFilter, activeStudents, classes]);
+  }, [settings.education_level, classFilter, gradeFilter, activeStudents, classes]);
 
   const activePackageKey: AkpdPackageKey =
     akpdPackageMode === 'AUTO' ? autoPackageKey : akpdPackageMode;
@@ -185,19 +215,41 @@ export function AssessmentsPage({
   }, [questions, activePackageKey, settings.education_level]);
 
   const filteredResponses = useMemo(() => {
-    const classStudentIds = new Set(
-      (classFilter === 'ALL' ? activeStudents : activeStudents.filter((s) => s.class_name === classFilter)).map(
-        (s) => s.id,
-      ),
-    );
-    return responses.filter(
-      (r) => r.academic_year === academicYear && classStudentIds.has(r.student_id),
-    );
-  }, [responses, academicYear, classFilter, activeStudents]);
+    const targetStudents =
+      classFilter === 'ALL'
+        ? scopedByGradeStudents
+        : scopedByGradeStudents.filter((s) => s.class_name === classFilter);
+    const targetIds = new Set(targetStudents.map((s) => s.id));
+    return responses.filter((r) => r.academic_year === academicYear && targetIds.has(r.student_id));
+  }, [responses, academicYear, classFilter, scopedByGradeStudents]);
 
-  const akpdAnalysis = useMemo(
-    () => analyzeAkpdClass(visibleQuestions, filteredResponses),
-    [visibleQuestions, filteredResponses],
+  const akpdDashboard = useMemo(
+    () =>
+      analyzeAkpdDashboard({
+        questions: visibleQuestions,
+        responses: filteredResponses,
+        students: scopedByGradeStudents,
+        targetRplCount,
+      }),
+    [visibleQuestions, filteredResponses, scopedByGradeStudents, targetRplCount],
+  );
+  const akpdAnalysis = akpdDashboard.base;
+
+  const akpdScopeLabel =
+    classFilter !== 'ALL'
+      ? `Kelas ${classFilter}`
+      : gradeFilter !== 'ALL'
+        ? `Tingkat ${gradeFilter}`
+        : 'Semua Kelas';
+
+  const latestSyncedAkpdAt = useMemo(
+    () =>
+      filteredResponses
+        .map((r) => r.synced_at ?? '')
+        .filter(Boolean)
+        .sort()
+        .pop() ?? '',
+    [filteredResponses],
   );
 
   // Sesi sosiometri aktif (terkunci satu kelas)
@@ -246,6 +298,28 @@ export function AssessmentsPage({
   function openQrFor(type: LanAssessmentType) {
     setQrDefaultInstrument(type);
     setQrModalOpen(true);
+  }
+
+  async function handleToggleStudentPriority(student: Student) {
+    setBusyStudentId(student.id);
+    try {
+      const nextFlag = student.risk_flag === 1 ? 0 : 1;
+      await saveStudent(db, { ...student, risk_flag: nextFlag });
+      if (nextFlag === 1 && normalizeInterventionStatus(student.intervention_status) === 'none') {
+        await updateStudentInterventionStatus(db, student.id, 'in_progress');
+      }
+      await onReload();
+      notify(
+        'success',
+        nextFlag === 1
+          ? `${student.full_name} ditandai prioritas EWS & status Sedang Intervensi.`
+          : `Tanda prioritas EWS untuk ${student.full_name} telah dicabut.`,
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal memperbarui status prioritas siswa.');
+    } finally {
+      setBusyStudentId(null);
+    }
   }
 
   function loadStudentManualAkpd(stId: number) {
@@ -644,14 +718,32 @@ export function AssessmentsPage({
           )}
           <Card className="p-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {gradeLevels.length > 1 && (
+                  <select
+                    aria-label="Filter tingkat kelas analisis AKPD"
+                    className={`${inputCls} w-auto`}
+                    value={gradeFilter}
+                    onChange={(e) => {
+                      setGradeFilter(e.target.value);
+                      setClassFilter('ALL');
+                    }}
+                  >
+                    <option value="ALL">Semua Tingkat ({activeStudents.length} siswa)</option>
+                    {gradeLevels.map((g) => (
+                      <option key={g} value={g}>
+                        Tingkat {g}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <select
                   aria-label="Filter kelas analisis AKPD"
                   className={`${inputCls} w-auto`}
                   value={classFilter}
                   onChange={(e) => setClassFilter(e.target.value)}
                 >
-                  <option value="ALL">Semua Kelas ({activeStudents.length} siswa)</option>
+                  <option value="ALL">Semua Kelas ({scopedByGradeStudents.length} siswa)</option>
                   {classes.map((c) => (
                     <option key={c} value={c}>
                       Kelas {c}
@@ -672,10 +764,15 @@ export function AssessmentsPage({
                   ))}
                 </select>
                 <StatusBadge tone="teal">
-                  Responden: <strong className="tabular-nums">{akpdAnalysis.respondentCount}</strong> siswa
+                  Responden:{' '}
+                  <strong className="tabular-nums">
+                    {akpdAnalysis.respondentCount} / {scopedByGradeStudents.length}
+                  </strong>{' '}
+                  siswa
                 </StatusBadge>
+                <SyncedNewBadge syncedAt={latestSyncedAkpdAt} />
                 <StatusBadge tone="neutral">
-                  Total &lsquo;Ya&rsquo;: <strong className="tabular-nums">{akpdAnalysis.totalYesCount}</strong>
+                  Total &lsquo;Ya&rsquo;: <strong className="tabular-nums">{akpdAnalysis.totalYesCount}</strong> pilihan
                 </StatusBadge>
               </div>
 
@@ -700,37 +797,42 @@ export function AssessmentsPage({
             </div>
           </Card>
 
+          <AkpdDiagramsPanel
+            dashboard={akpdDashboard}
+            packageLabel={activePackageMeta.label}
+            scopeLabel={akpdScopeLabel}
+            targetRplCount={targetRplCount}
+            onChangeTargetRplCount={setTargetRplCount}
+            selectedClassForRpl={
+              classFilter === 'ALL' ? (classes[0] ?? 'Semua Kelas') : classFilter
+            }
+            busyStudentId={busyStudentId}
+            onCreateRplFromTopic={onCreateRplFromTopic}
+            onOpenStudent={(stId) => onOpenStudent?.(stId)}
+            onToggleStudentPriority={handleToggleStudentPriority}
+            onScheduleCounseling={(student, note) => {
+              if (onScheduleCounseling) {
+                onScheduleCounseling({
+                  studentId: student.id,
+                  serviceType: 'Individu',
+                  referral: 'Hasil Asesmen AKPD',
+                  symptoms: note,
+                });
+              } else {
+                onOpenStudent?.(student.id);
+              }
+            }}
+          />
+
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-5">
             <Card className="p-5 xl:col-span-3">
               <h2 className="text-base font-semibold text-[#0F172A]">
-                Analisis Kebutuhan Bidang Layanan — {activePackageMeta.label}
+                Urutan Prioritas 50 Butir AKPD ({activePackageKey})
               </h2>
               <p className="mt-0.5 text-xs text-[#475569]">
-                Menampilkan <strong>Bobot Relatif POP BK</strong> (dasar alokasi Prota/Promes) berdampingan dengan <strong>Proporsi Siswa Terdampak</strong>.
+                Setiap baris menampilkan angka pasti beserta persentase untuk Bobot Relatif POP BK maupun Proporsi Siswa Terdampak.
               </p>
-
-              <div className="mt-4 h-56 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={akpdAnalysis.domainStats}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                    <XAxis dataKey="domain" tick={{ fontSize: 12, fill: '#334155' }} />
-                    <YAxis unit="%" domain={[0, 100]} tick={{ fontSize: 11, fill: '#475569' }} />
-                    <Tooltip
-                      formatter={(v, name) => [
-                        `${v}%`,
-                        name === 'relativeWeight' ? 'Bobot Relatif POP BK' : 'Intensitas Bidang',
-                      ]}
-                    />
-                    <Bar dataKey="relativeWeight" name="relativeWeight" fill="#0F766E" radius={[6, 6, 0, 0]} />
-                    <Bar dataKey="percentage" name="percentage" fill="#94A3B8" radius={[6, 6, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-
-              <h3 className="mt-6 mb-3 text-sm font-semibold text-[#0F172A]">
-                Urutan Prioritas 50 Butir AKPD ({activePackageKey})
-              </h3>
-              <div className="max-h-96 overflow-y-auto rounded-lg border border-[#E2E8F0]">
+              <div className="mt-4 max-h-[30rem] overflow-y-auto rounded-lg border border-[#E2E8F0]">
                 <table className="w-full border-collapse text-left text-xs">
                   <thead className="sticky top-0 border-b border-[#E2E8F0] bg-[#F8FAFC] text-[#475569]">
                     <tr>
@@ -765,13 +867,16 @@ export function AssessmentsPage({
                         </td>
                         <td className="px-2 py-2.5 text-[#334155]">{item.domain}</td>
                         <td className="px-2 py-2.5 text-right font-semibold text-[#0F766E] tabular-nums">
-                          {item.relativeWeight}%
+                          {formatAkpdPopWeightLabel(item.count, akpdAnalysis.totalYesCount, {
+                            relativeWeight: item.relativeWeight,
+                          })}
                         </td>
                         <td className="px-2 py-2.5 text-right font-semibold text-[#334155] tabular-nums">
-                          {item.percentage}%
-                          <span className="block text-[10px] font-normal text-[#64748B]">
-                            ({item.count} siswa)
-                          </span>
+                          {formatAkpdAffectedLabel(
+                            item.count,
+                            akpdAnalysis.respondentCount,
+                            item.percentage,
+                          )}
                         </td>
                         <td className="px-3 py-2.5 text-right">
                           <button
@@ -1026,6 +1131,7 @@ export function AssessmentsPage({
                         </option>
                       ))}
                     </select>
+                    <SyncedNewBadge syncedAt={activeSession?.synced_at} />
                   </div>
 
                   {activeSession && (

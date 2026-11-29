@@ -81,4 +81,6 @@ export async function seedDatabase(db: SqlExecutor): Promise<void> {
       await db.execute(`DELETE FROM akpd_questions WHERE package_key = '';`);
     }
   }
+
+  await db.execute(`INSERT OR IGNORE INTO calendar_integrations (id) VALUES (1);`);
 }

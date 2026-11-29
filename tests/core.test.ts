@@ -79,7 +79,18 @@ import {
   scoreVakAssessment,
   summarizeStudentAkpdResponse,
   validateSociometryChoice,
+  analyzeAkpdDashboard,
+  computePopBkRplAllocations,
+  formatAkpdAffectedLabel,
+  formatAkpdPopWeightLabel,
 } from '../src/lib/bkLogic.ts';
+import {
+  computeRplTrackerStats,
+  exportCalendarIcs,
+  listUnifiedCalendarEvents,
+  updateRplTrackerStatus,
+  upsertCalendarEvent,
+} from '../src/lib/calendar.ts';
 import {
   calcDownloadProgressPercent,
   formatReleaseSummary,
@@ -114,9 +125,12 @@ import {
   appendWifiSyncLog,
   buildSyncDelta,
   clearWifiSyncLogs,
+  isSyncedRecently,
   loadWifiSyncState,
   mergeSyncDelta,
+  parseSyncTimestampMs,
   SYNC_LOG_MAX_ENTRIES,
+  SYNC_NEW_BADGE_MAX_AGE_MS,
 } from '../src/lib/sync.ts';
 import {
   decryptBackupPayload,
@@ -567,7 +581,7 @@ test('Fondasi SQLite + Modul 1-4 end-to-end verification (SQLite)', async () => 
     const tables = await db.select<{ name: string }[]>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
     );
-    assert.equal(tables.length, 15);
+    assert.equal(tables.length, 17);
     await runEndToEndVerification(db);
   } finally {
     raw.close();
@@ -1886,4 +1900,402 @@ test('Helper pembaruan aplikasi memformat error non-teknis, progres, dan catatan
 
   assert.match(formatReleaseSummary(''), /Penyempurnaan fitur/);
   assert.equal(formatReleaseSummary('  - Perbaikan laporan PDF\r\n- Optimasi performa  '), '- Perbaikan laporan PDF\n- Optimasi performa');
+});
+
+test('Deduplikasi multi-entitas sinkronisasi Wi-Fi & lencana Baru (< 1 jam vs >= 1 jam)', async () => {
+  const dbA = createBrowserLocalDb();
+  const dbB = createBrowserLocalDb();
+  try {
+    await dbA.execute(
+      `INSERT INTO students (nisn, full_name, gender, class_name, grade_level, cohort_year, status, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8);`,
+      ['9900112233', 'Citra Kirana', 'P', 'X-A', 'X', '2026', 'Aktif', '2026-11-29 03:00:00'],
+    );
+    await dbA.execute(
+      `INSERT INTO students (nisn, full_name, gender, class_name, grade_level, cohort_year, status, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8);`,
+      ['9900112244', 'Doni Pratama', 'L', 'X-A', 'X', '2026', 'Aktif', '2026-11-29 03:00:00'],
+    );
+    const studentsA = await listStudents(dbA);
+    const s1Id = studentsA[0].id;
+    const s2Id = studentsA[1].id;
+
+    await createSociometrySession(dbA, {
+      academic_year: '2026/2027',
+      class_name: 'X-A',
+      criteria_question: 'Teman diskusi terbaik',
+      max_choices: 2,
+      choices: [{ studentId: s1Id, chosenIds: [s2Id], rejectedIds: [] }],
+    });
+    await createStudentInboxItem(dbA, {
+      student_name: 'Citra Kirana',
+      class_name: 'X-A',
+      nisn: '9900112233',
+      category: 'Sosial',
+      message: 'Kesulitan kerja kelompok',
+      urgency: 'Sedang',
+      reported_at: '2026-11-29 03:05:00',
+      preferred_time: 'Istirahat',
+    });
+    await saveGuestBookEntry(dbA, {
+      visit_date: '2026-11-29',
+      visitor_name: 'Ibu Citra',
+      visitor_role: 'Orang Tua',
+      related_student_id: s1Id,
+      purpose: 'Diskusi perkembangan belajar',
+      follow_up: 'Monitoring mingguan',
+    });
+    await saveOtherAssessment(dbA, {
+      student_id: s1Id,
+      assessment_type: 'VAK',
+      result_summary: 'Visual (V:6 A:3 K:2)',
+      detail: { mode: 'ABC' },
+      taken_at: '2026-11-29 03:05:00',
+    });
+
+    const delta1 = await buildSyncDelta(dbA, '', 'dev-a');
+    const firstMerge = await mergeSyncDelta(dbB, delta1);
+    assert.ok(firstMerge.inserted >= 6);
+
+    // Sinkronisasi ulang identik: tidak boleh menumpuk atau meng-update baris sama
+    const secondMerge = await mergeSyncDelta(dbB, delta1);
+    assert.equal(secondMerge.inserted, 0);
+    assert.equal(secondMerge.updated, 0);
+    assert.ok(secondMerge.skipped >= 6);
+
+    const studentsB = await listStudents(dbB);
+    assert.equal(studentsB.length, 2);
+    assert.ok(isSyncedRecently(studentsB[0].synced_at));
+    assert.equal((await listSociometrySessions(dbB)).length, 1);
+    assert.equal((await listStudentInbox(dbB)).length, 1);
+    assert.equal((await listGuestBook(dbB)).length, 1);
+
+    // Pembaruan entitas dengan waktu lebih baru harus meng-update tanpa menggandakan baris
+    await dbA.execute(
+      `UPDATE students SET parent_phone = '08123456789', updated_at = '2026-11-29 04:00:00' WHERE id = $1;`,
+      [s1Id],
+    );
+    const delta2 = await buildSyncDelta(dbA, '', 'dev-a');
+    const thirdMerge = await mergeSyncDelta(dbB, delta2);
+    assert.equal(thirdMerge.inserted, 0);
+    assert.equal(thirdMerge.updated, 1);
+    assert.equal((await listStudents(dbB)).length, 2);
+
+    // Uji batas tepat 1 jam (60 menit) untuk lencana "Baru" dengan format UTC SQLite tanpa suffix Z
+    const fixedNow = Date.parse('2026-11-29T10:00:00Z');
+    assert.equal(parseSyncTimestampMs('2026-11-29 09:55:00'), Date.parse('2026-11-29T09:55:00Z'));
+    assert.equal(isSyncedRecently('', fixedNow), false);
+    assert.equal(isSyncedRecently('2026-11-29 09:55:00', fixedNow), true);
+    assert.equal(isSyncedRecently('2026-11-29 09:00:01', fixedNow), true);
+    assert.equal(
+      isSyncedRecently(new Date(fixedNow - SYNC_NEW_BADGE_MAX_AGE_MS).toISOString(), fixedNow),
+      false,
+    );
+    assert.equal(isSyncedRecently('2026-11-29 08:59:59', fixedNow), false);
+  } finally {
+    if (typeof localStorage !== 'undefined') localStorage.clear();
+  }
+});
+
+test('Phase 2: Tracker Progres RPL menghitung komponen POP BK, alokasi bidang, dan Lapelprog realisasi', async () => {
+  const db = createBrowserLocalDb();
+  try {
+    await seedDatabase(db);
+    const rpl1Id = await saveRplDocument(db, {
+      academic_year: '2026/2027',
+      semester: 'Ganjil',
+      target_class: 'X-A',
+      service_component: 'Layanan Dasar',
+      komponen_pop: 'Layanan Dasar',
+      service_domain: 'Pribadi',
+      topic: 'Kepercayaan Diri',
+      skkpd_aspect: 'Kematangan Emosi',
+      purpose: 'Meningkatkan kepercayaan diri',
+      method: 'Diskusi',
+      media: 'Slide',
+      steps: { durasi: '1x45', apersepsi: 'A', inti: 'B', penutup: 'C' },
+      lkpd_text: 'LKPD',
+      evaluation: { proses: '', hasil: '', status: 'Direncanakan', revisionNote: '' },
+      status: 'draft',
+    });
+    await saveRplDocument(db, {
+      academic_year: '2026/2027',
+      semester: 'Ganjil',
+      target_class: 'X-B',
+      service_component: 'Perencanaan Individual',
+      komponen_pop: 'Peminatan & Perencanaan Individual',
+      service_domain: 'Karier',
+      topic: 'Perencanaan Karier',
+      skkpd_aspect: 'Wawasan Kesiapan Karier',
+      purpose: 'Memetakan minat karier',
+      method: 'Workshop',
+      media: 'Kartu Minat',
+      steps: { durasi: '1x45', apersepsi: 'A', inti: 'B', penutup: 'C' },
+      lkpd_text: 'LKPD',
+      evaluation: { proses: '', hasil: '', status: 'Terjadwal', revisionNote: '' },
+      status: 'terjadwal',
+      tanggal_rencana: '2026-10-14',
+    });
+
+    await updateRplTrackerStatus(db, {
+      id: rpl1Id,
+      status: 'terlaksana',
+      tanggalRealisasi: '2026-10-18',
+      catatanEvaluasi: 'Siswa antusias berdiskusi.',
+    });
+
+    const rpls = await listRplDocuments(db);
+    const stats = computeRplTrackerStats(rpls, { academicYear: '2026/2027' });
+    assert.equal(stats.total, 2);
+    assert.equal(stats.terlaksana, 1);
+    assert.equal(stats.terjadwal, 1);
+    assert.equal(stats.completionPercent, 50);
+    assert.equal(stats.byComponent.find((c) => c.key === 'Layanan Dasar')?.terlaksana, 1);
+    assert.equal(
+      stats.byComponent.find((c) => c.key === 'Peminatan & Perencanaan Individual')?.terjadwal,
+      1,
+    );
+    const lapelprog = aggregateLapelprog({
+      mode: 'Bulanan',
+      monthKey: '2026-10',
+      academicYear: '2026/2027',
+      semester: 'Ganjil',
+      rplDocuments: rpls,
+      counselingRecords: [],
+      homeVisits: [],
+      behaviorLogs: [],
+      guestBook: [],
+    });
+    assert.equal(lapelprog.rplCount, 1);
+    assert.equal(lapelprog.categories[0].count, 1);
+  } finally {
+    if (typeof localStorage !== 'undefined') localStorage.clear();
+  }
+});
+
+test('Phase 3: Kalender Internal menyatukan RPL, tindak lanjut konseling, agenda umum, dan ekspor .ics', async () => {
+  const db = createBrowserLocalDb();
+  try {
+    await seedDatabase(db);
+    const stId = await saveStudent(db, {
+      nisn: '0099112233',
+      nis: '101',
+      full_name: 'Nadia Kartika',
+      gender: 'P',
+      class_name: 'X-A',
+      grade_level: 'X',
+      birth_place_date: '',
+      address: '',
+      parent_name: '',
+      parent_phone: '',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif',
+    });
+
+    await saveRplDocument(db, {
+      academic_year: '2026/2027',
+      semester: 'Ganjil',
+      target_class: 'X-A',
+      service_component: 'Layanan Dasar',
+      komponen_pop: 'Layanan Dasar',
+      service_domain: 'Belajar',
+      topic: 'Manajemen Waktu Ujian',
+      skkpd_aspect: 'Kematangan Intelektual',
+      purpose: 'Strategi belajar',
+      method: 'Ceramah interaktif',
+      media: 'Infografis',
+      steps: { durasi: '1x45', apersepsi: 'A', inti: 'B', penutup: 'C' },
+      lkpd_text: 'LKPD',
+      evaluation: { proses: '', hasil: '', status: 'Terjadwal', revisionNote: '' },
+      status: 'terjadwal',
+      tanggal_rencana: '2026-10-12',
+      waktu_mulai: '08:00',
+      waktu_selesai: '08:45',
+    });
+
+    await saveCounselingRecord(db, {
+      student_id: stId,
+      session_date: '2026-10-10',
+      session_number: 1,
+      service_type: 'Individu',
+      referral_source: 'Datang Sendiri',
+      symptoms: 'Cemas menghadapi ujian',
+      diagnosis: '',
+      counseling_approach: 'SFBC',
+      summary: 'Sesi awal',
+      follow_up_plan: 'Evaluasi jadwal belajar',
+      next_session_date: '2026-10-15',
+    });
+
+    await upsertCalendarEvent(db, {
+      title: 'Rapat Pleno Kenaikan Kelas',
+      category: 'umum',
+      startAt: '2026-10-20T09:00',
+      endAt: '2026-10-20T11:00',
+      allDay: false,
+      location: 'Aula Sekolah',
+    });
+
+    const items = await listUnifiedCalendarEvents(db);
+    assert.ok(items.some((e) => e.category === 'rpl' && e.title.includes('Manajemen Waktu Ujian')));
+    assert.ok(items.some((e) => e.category === 'layanan' && e.title.includes('Nadia Kartika')));
+    assert.ok(items.some((e) => e.category === 'umum' && e.title.includes('Rapat Pleno')));
+
+    const ics = await exportCalendarIcs(db, { startDate: '2026-10-01', endDate: '2026-10-31' });
+    assert.ok(ics.includes('BEGIN:VCALENDAR'));
+    assert.ok(ics.includes('VERSION:2.0'));
+    assert.ok(ics.includes('SUMMARY:'));
+    assert.ok(ics.includes('END:VCALENDAR'));
+  } finally {
+    if (typeof localStorage !== 'undefined') localStorage.clear();
+  }
+});
+
+test('Phase 4: Analisis AKPD menghasilkan label dual metrik, alokasi POP BK persis sama target, & profil kelas', () => {
+  const sampleStudents = [
+    {
+      id: 1,
+      nisn: '1001',
+      full_name: 'Aldi Pratama',
+      gender: 'L' as const,
+      class_name: 'X-A',
+      grade_level: 'X',
+      birth_place_date: '',
+      address: '',
+      parent_name: '',
+      parent_phone: '',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif' as const,
+    },
+    {
+      id: 2,
+      nisn: '1002',
+      full_name: 'Bima Sakti',
+      gender: 'L' as const,
+      class_name: 'X-A',
+      grade_level: 'X',
+      birth_place_date: '',
+      address: '',
+      parent_name: '',
+      parent_phone: '',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif' as const,
+    },
+    {
+      id: 3,
+      nisn: '1003',
+      full_name: 'Citra Dewi',
+      gender: 'P' as const,
+      class_name: 'X-B',
+      grade_level: 'X',
+      birth_place_date: '',
+      address: '',
+      parent_name: '',
+      parent_phone: '',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'Aktif' as const,
+    },
+  ];
+
+  const questions = AKPD_BANK_SOAL.slice(0, 8).map((q, idx) => ({
+    id: q.id,
+    package_key: 'SMA_10',
+    level: 'SMA' as const,
+    grade_level: 'X',
+    domain: (['Pribadi', 'Sosial', 'Belajar', 'Karier'] as const)[idx % 4],
+    item_number: q.itemNumber,
+    statement: q.statement,
+    skkpd_aspect: q.skkpdAspect,
+    default_rpl_topic: q.defaultRplTopic,
+    recommended_component: q.recommendedComponent,
+    is_critical: idx === 0 ? 1 : 0,
+  }));
+
+  const responses = [
+    {
+      id: 1,
+      academic_year: '2026/2027',
+      student_id: 1,
+      package_key: 'SMA_X',
+      answers_json: JSON.stringify([questions[0].id, questions[1].id, questions[2].id, questions[4].id]),
+      score_pribadi: 2,
+      score_sosial: 1,
+      score_belajar: 1,
+      score_karier: 0,
+      submitted_at: '2026-10-01 08:00:00',
+    },
+    {
+      id: 2,
+      academic_year: '2026/2027',
+      student_id: 2,
+      package_key: 'SMA_X',
+      answers_json: JSON.stringify([questions[2].id, questions[3].id]),
+      score_pribadi: 0,
+      score_sosial: 0,
+      score_belajar: 1,
+      score_karier: 1,
+      submitted_at: '2026-10-01 08:05:00',
+    },
+    {
+      id: 3,
+      academic_year: '2026/2027',
+      student_id: 3,
+      package_key: 'SMA_X',
+      answers_json: JSON.stringify([questions[1].id]),
+      score_pribadi: 0,
+      score_sosial: 1,
+      score_belajar: 0,
+      score_karier: 0,
+      submitted_at: '2026-10-01 08:10:00',
+    },
+  ];
+
+  const dashboard = analyzeAkpdDashboard({
+    questions,
+    responses,
+    students: sampleStudents,
+    targetRplCount: 24,
+  });
+
+  assert.equal(dashboard.respondentCount, 3);
+  assert.equal(dashboard.totalYesCount, 7);
+
+  const allocSum = dashboard.domainBreakdown.reduce((s, d) => s + d.suggestedRpl, 0);
+  assert.equal(allocSum, 24);
+
+  const customAlloc = computePopBkRplAllocations(
+    [
+      { domain: 'Pribadi', totalChecked: 90 },
+      { domain: 'Sosial', totalChecked: 60 },
+      { domain: 'Belajar', totalChecked: 55 },
+      { domain: 'Karier', totalChecked: 35 },
+    ],
+    18,
+  );
+  assert.equal(
+    customAlloc.Pribadi + customAlloc.Sosial + customAlloc.Belajar + customAlloc.Karier,
+    18,
+  );
+
+  assert.equal(formatAkpdAffectedLabel(27, 30, 90), '27 / 30 siswa (90%)');
+  const popLabel = formatAkpdPopWeightLabel(90, 240, {
+    relativeWeight: 37.5,
+    suggestedRpl: 7,
+    targetRplCount: 18,
+  });
+  assert.equal(popLabel, '90 / 240 pilihan (37,5%) • Saran alokasi: 7 dari 18 RPL');
+
+  assert.equal(dashboard.classProfiles.length, 2);
+  assert.equal(dashboard.classProfiles[0].className, 'X-A');
+  assert.equal(dashboard.classProfiles[0].respondentCount, 2);
+  assert.equal(dashboard.studentRankings[0].student.full_name, 'Aldi Pratama');
+  assert.equal(dashboard.studentRankings[0].priorityLevel, 'Tinggi');
 });

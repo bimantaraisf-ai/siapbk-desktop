@@ -34,6 +34,8 @@ const ALL_TABLES = [
   'home_visits',
   'guest_book',
   'generated_letters',
+  'calendar_events',
+  'calendar_integrations',
 ] as const;
 
 type RowRecord = Record<string, unknown>;
@@ -188,12 +190,13 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       cohort_year: '',
       intervention_status: 'none',
       intervention_updated_at: '',
+      synced_at: '',
       created_at: ts,
       updated_at: ts,
       ...row,
     };
   }
-  if (table === 'akpd_responses') return { submitted_at: ts, package_key: '', ...row };
+  if (table === 'akpd_responses') return { submitted_at: ts, package_key: '', synced_at: '', ...row };
   if (table === 'akpd_questions') return { package_key: '', grade_level: '', ...row };
   if (table === 'sociometry_sessions') {
     return {
@@ -202,11 +205,62 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       negative_enabled: 0,
       negative_criteria: '',
       max_negative: 1,
+      synced_at: '',
       ...row,
     };
   }
   if (table === 'rpl_documents') {
-    return { created_at: ts, ...row };
+    return {
+      komponen_pop: 'Layanan Dasar',
+      status: 'draft',
+      tanggal_rencana: null,
+      waktu_mulai: null,
+      waktu_selesai: null,
+      tanggal_realisasi: null,
+      catatan_evaluasi: null,
+      google_event_id: null,
+      last_synced_at: null,
+      created_at: ts,
+      ...row,
+    };
+  }
+  if (table === 'calendar_events') {
+    return {
+      description: '',
+      category: 'umum',
+      source_table: 'calendar_events',
+      source_id: null,
+      end_at: '',
+      all_day: 0,
+      location: '',
+      status: 'terjadwal',
+      google_event_id: null,
+      external_uid: '',
+      sync_status: 'local_only',
+      updated_at: ts,
+      ...row,
+    };
+  }
+  if (table === 'calendar_integrations') {
+    return {
+      id: 1,
+      mode: 'none',
+      credential_source: 'env',
+      credential_url: '',
+      credential_json: '',
+      client_id: '',
+      client_secret: '',
+      calendar_id: 'primary',
+      ical_url: '',
+      oauth_tokens_enc: '',
+      account_email: '',
+      connected: 0,
+      auto_sync_enabled: 0,
+      last_sync_at: '',
+      last_sync_error: '',
+      updated_at: ts,
+      ...row,
+    };
   }
   if (table === 'student_inbox') {
     return {
@@ -215,12 +269,22 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       urgency: 'Sedang',
       contact: '',
       reported_at: ts,
+      synced_at: '',
       created_at: ts,
       ...row,
     };
   }
   if (table === 'custom_instruments') return { updated_at: ts, open_questions_json: '[]', ...row };
-  if (table === 'other_assessments') return { taken_at: ts, ...row };
+  if (table === 'other_assessments') return { taken_at: ts, synced_at: '', ...row };
+  if (
+    table === 'counseling_records' ||
+    table === 'behavior_logs' ||
+    table === 'home_visits' ||
+    table === 'guest_book' ||
+    table === 'generated_letters'
+  ) {
+    return { synced_at: '', ...row };
+  }
   return row;
 }
 

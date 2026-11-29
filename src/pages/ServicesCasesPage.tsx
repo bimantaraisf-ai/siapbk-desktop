@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -25,6 +25,7 @@ import {
   EmptyState,
   SectionHeader,
   StatusBadge,
+  SyncedNewBadge,
   btnDanger,
   btnPrimary,
   btnSecondary,
@@ -73,6 +74,14 @@ type ServiceTab = 'konseling' | 'inbox' | 'perilaku' | 'homevisit' | 'bukutamu' 
 
 const todayIso = () => new Date().toISOString().slice(0, 10);
 
+export interface PrefillCounselingRequest {
+  studentId: number;
+  serviceType?: CounselingServiceType;
+  referral?: string;
+  symptoms?: string;
+  nextDate?: string;
+}
+
 export function ServicesCasesPage({
   db,
   settings,
@@ -84,6 +93,8 @@ export function ServicesCasesPage({
   guestBook,
   sensitiveUnlocked,
   onSetSensitiveUnlocked,
+  prefillCounseling,
+  onClearPrefillCounseling,
   onNavigate,
   onReload,
   notify,
@@ -98,6 +109,8 @@ export function ServicesCasesPage({
   guestBook: GuestBookEntry[];
   sensitiveUnlocked: boolean;
   onSetSensitiveUnlocked: (unlocked: boolean) => void;
+  prefillCounseling?: PrefillCounselingRequest | null;
+  onClearPrefillCounseling?: () => void;
   onNavigate: (tab: NavKey) => void;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
@@ -231,6 +244,22 @@ export function ServicesCasesPage({
       setCSessionNum(prevCount + 1);
     }
   }
+
+  useEffect(() => {
+    if (!prefillCounseling) return;
+    setTab('konseling');
+    setEditingCounselingId(undefined);
+    setCStudentId(prefillCounseling.studentId);
+    const prevCount = counselingRecords.filter(
+      (r) => r.student_id === prefillCounseling.studentId,
+    ).length;
+    setCSessionNum(prevCount + 1);
+    setCServiceType(prefillCounseling.serviceType ?? 'Individu');
+    setCReferral(prefillCounseling.referral ?? 'Hasil Asesmen AKPD');
+    setCSymptoms(prefillCounseling.symptoms ?? '');
+    setCNextDate(prefillCounseling.nextDate ?? todayIso());
+    onClearPrefillCounseling?.();
+  }, [prefillCounseling, counselingRecords, onClearPrefillCounseling]);
 
   async function handleSaveCounseling(e: React.FormEvent) {
     e.preventDefault();
@@ -803,6 +832,7 @@ export function ServicesCasesPage({
                             <span className="font-semibold text-[#0F172A]">
                               {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
                             </span>
+                            <SyncedNewBadge syncedAt={rec.synced_at} />
                             <StatusBadge tone="teal">
                               {rec.service_type} • Pertemuan #{rec.session_number}
                             </StatusBadge>
@@ -968,6 +998,7 @@ export function ServicesCasesPage({
                             {item.student_name}{' '}
                             <span className="text-xs font-normal text-[#475569]">({item.class_name})</span>
                           </p>
+                          <SyncedNewBadge syncedAt={item.synced_at} />
                           {isAmbiguous ? (
                             <StatusBadge tone="warning">Nama kembar — verifikasi NISN/NIS</StatusBadge>
                           ) : !matchedStudent ? (
@@ -1181,9 +1212,12 @@ export function ServicesCasesPage({
                       return (
                         <tr key={log.id} className="hover:bg-slate-50">
                           <td className="px-3 py-2.5">
-                            <p className="font-semibold text-[#0F172A]">
-                              {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
-                            </p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="font-semibold text-[#0F172A]">
+                                {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
+                              </p>
+                              <SyncedNewBadge syncedAt={log.synced_at} />
+                            </div>
                             <p className="text-[11px] text-[#64748B] tabular-nums">{log.log_date}</p>
                             {isEwsTriggered && (
                               <span className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-semibold text-[#DC2626]">
@@ -1360,9 +1394,12 @@ export function ServicesCasesPage({
                     <li key={hv.id} className="rounded-xl border border-[#E2E8F0] p-4">
                       <div className="flex items-start justify-between gap-2">
                         <div>
-                          <p className="font-semibold text-[#0F172A]">
-                            {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-semibold text-[#0F172A]">
+                              {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
+                            </p>
+                            <SyncedNewBadge syncedAt={hv.synced_at} />
+                          </div>
                           <p className="text-xs text-[#64748B] tabular-nums">
                             {hv.visit_date} • Ditemui: {hv.attendees || '-'}
                           </p>
@@ -1507,6 +1544,7 @@ export function ServicesCasesPage({
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-semibold text-[#0F172A]">{g.visitor_name}</span>
+                          <SyncedNewBadge syncedAt={g.synced_at} />
                           <StatusBadge tone="teal">{g.visitor_role}</StatusBadge>
                           <span className="text-[#64748B] tabular-nums">{g.visit_date}</span>
                         </div>
@@ -1564,10 +1602,11 @@ export function ServicesCasesPage({
                   return (
                     <li key={rec.id} className="flex items-center justify-between gap-3 rounded-xl border border-[#E2E8F0] p-3.5 text-xs">
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-semibold text-[#0F172A]">
                             {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : 'Siswa (-)'}
                           </span>
+                          <SyncedNewBadge syncedAt={rec.synced_at} />
                           <StatusBadge tone={isDueOrOverdue ? 'danger' : 'teal'}>
                             {rec.next_session_date}
                           </StatusBadge>

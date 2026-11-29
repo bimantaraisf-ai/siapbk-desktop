@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,7 +14,7 @@ use hkdf::Hkdf;
 use rightkit_db::rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
@@ -22,6 +23,8 @@ const STUDENT_PORTAL_HTML: &str = include_str!("student_portal.html");
 const ASSESSMENT_HKDF_INFO: &[u8] = b"sigurubk-assessment-v1";
 const SYNC_RESP_HKDF_INFO: &[u8] = b"sigurubk-sync-resp-v1";
 const PREFERRED_PORT: u16 = 43780;
+const SYNC_DISCOVERY_PORT: u16 = 43781;
+const SYNC_DISCOVERY_MAGIC: &str = "SIGURUBK_DISCOVER_V1";
 const MAX_SUBMIT_BODY_BYTES: usize = 256 * 1024;
 const MAX_SYNC_BODY_BYTES: usize = 8 * 1024 * 1024;
 
@@ -125,6 +128,28 @@ pub struct LanSessionStatus {
     pub target_class: String,
     pub ips: Vec<LanIpOption>,
     pub submission_count: usize,
+    pub pairing_code: String,
+    pub device_name: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredSyncHost {
+    pub peer_url: String,
+    pub device_name: String,
+    pub school_name: String,
+    pub matches_code: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncDiscoveryBeacon {
+    proto: String,
+    device_name: String,
+    school_name: String,
+    port: u16,
+    server_pk: String,
+    code_hash: String,
 }
 
 #[derive(Deserialize)]
@@ -210,12 +235,15 @@ pub type SubmitCallback = Arc<dyn Fn(LanSubmissionEvent) + Send + Sync>;
 struct RunningServer {
     port: u16,
     server_pk: String,
+    pairing_code: String,
+    device_name: String,
     session_meta: StartLanSessionInput,
     ips: Vec<LanIpOption>,
     stop_flag: Arc<AtomicBool>,
     submission_count: Arc<AtomicUsize>,
     server: Arc<Server>,
     worker: Option<JoinHandle<()>>,
+    discovery_worker: Option<JoinHandle<()>>,
 }
 
 impl RunningServer {
@@ -223,6 +251,9 @@ impl RunningServer {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.server.unblock();
         if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.discovery_worker.take() {
             let _ = handle.join();
         }
     }
@@ -238,6 +269,8 @@ impl RunningServer {
             target_class: self.session_meta.target_class.clone(),
             ips: self.ips.clone(),
             submission_count: self.submission_count.load(Ordering::SeqCst),
+            pairing_code: self.pairing_code.clone(),
+            device_name: self.device_name.clone(),
         }
     }
 }
@@ -270,6 +303,8 @@ impl LanServerState {
                 target_class: String::new(),
                 ips: detect_lan_ips(),
                 submission_count: 0,
+                pairing_code: String::new(),
+                device_name: resolve_device_name(),
             })
         }
     }
@@ -618,6 +653,89 @@ struct SyncGeneratedLetterDto {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+struct SyncSociometryChoiceDto {
+    student_key: String,
+    #[serde(default)]
+    chosen_keys: Vec<String>,
+    #[serde(default)]
+    rejected_keys: Vec<String>,
+    #[serde(default)]
+    positive_reason: String,
+    #[serde(default)]
+    negative_reason: String,
+    #[serde(default)]
+    submitted_at: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SyncSociometryDto {
+    academic_year: String,
+    class_name: String,
+    criteria_question: String,
+    max_choices: i64,
+    #[serde(default = "default_equal_weighting")]
+    weighting_mode: String,
+    #[serde(default)]
+    negative_enabled: i64,
+    #[serde(default)]
+    negative_criteria: String,
+    #[serde(default = "default_one_i64")]
+    max_negative: i64,
+    #[serde(default)]
+    choices: Vec<SyncSociometryChoiceDto>,
+    #[serde(default)]
+    created_at: String,
+}
+
+fn default_equal_weighting() -> String {
+    "equal".to_string()
+}
+
+fn default_one_i64() -> i64 {
+    1
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SyncStudentInboxDto {
+    student_name: String,
+    class_name: String,
+    #[serde(default)]
+    nisn: String,
+    #[serde(default)]
+    nis: String,
+    category: String,
+    message: String,
+    #[serde(default = "default_medium_urgency")]
+    urgency: String,
+    #[serde(default)]
+    contact: String,
+    #[serde(default)]
+    reported_at: String,
+    #[serde(default)]
+    preferred_time: String,
+    status: String,
+    #[serde(default)]
+    created_at: String,
+}
+
+fn default_medium_urgency() -> String {
+    "Sedang".to_string()
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SyncGuestBookDto {
+    visit_date: String,
+    visitor_name: String,
+    visitor_role: String,
+    #[serde(default)]
+    related_student_key: Option<String>,
+    #[serde(default)]
+    purpose: String,
+    #[serde(default)]
+    follow_up: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SyncDeltaPayload {
     #[serde(default)]
@@ -631,13 +749,19 @@ struct SyncDeltaPayload {
     #[serde(default)]
     akpd_responses: Vec<SyncAkpdDto>,
     #[serde(default)]
+    sociometry_sessions: Vec<SyncSociometryDto>,
+    #[serde(default)]
     counseling_records: Vec<SyncCounselingDto>,
+    #[serde(default)]
+    student_inbox: Vec<SyncStudentInboxDto>,
     #[serde(default)]
     behavior_logs: Vec<SyncBehaviorDto>,
     #[serde(default)]
     home_visits: Vec<SyncHomeVisitDto>,
     #[serde(default)]
     other_assessments: Vec<SyncOtherAssessmentDto>,
+    #[serde(default)]
+    guest_book: Vec<SyncGuestBookDto>,
     #[serde(default)]
     generated_letters: Vec<SyncGeneratedLetterDto>,
 }
@@ -650,7 +774,22 @@ pub struct SyncResponseEnvelope {
     pub ciphertext: String,
 }
 
-fn sync_student_key(nisn: &str, nis: &str, full_name: &str, class_name: &str) -> String {
+fn sync_student_bio_key(full_name: &str, class_name: &str, cohort_year: &str) -> String {
+    format!(
+        "bio:{}|{}|{}",
+        full_name.trim().to_ascii_lowercase(),
+        class_name.trim().to_ascii_lowercase(),
+        cohort_year.trim().to_ascii_lowercase()
+    )
+}
+
+fn sync_student_key(
+    nisn: &str,
+    nis: &str,
+    full_name: &str,
+    class_name: &str,
+    cohort_year: &str,
+) -> String {
     let clean_nisn = nisn.trim();
     if !clean_nisn.is_empty() {
         return format!("nisn:{clean_nisn}");
@@ -659,12 +798,173 @@ fn sync_student_key(nisn: &str, nis: &str, full_name: &str, class_name: &str) ->
     if !clean_nis.is_empty() {
         format!("nis:{clean_nis}")
     } else {
-        format!(
-            "bio:{}|{}",
-            full_name.trim().to_ascii_lowercase(),
-            class_name.trim().to_ascii_lowercase()
-        )
+        sync_student_bio_key(full_name, class_name, cohort_year)
     }
+}
+
+pub fn resolve_device_name() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "Perangkat SI Guru BK".to_string()
+}
+
+pub fn generate_pairing_code_6() -> Result<String, String> {
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).map_err(|_| "Gagal membuat kode pasangan acak.".to_string())?;
+    let val = u32::from_le_bytes(bytes) % 1_000_000;
+    Ok(format!("{val:06}"))
+}
+
+pub fn hash_pairing_code(code: &str) -> String {
+    let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    let digest = Sha256::digest(format!("sigurubk-pair-v1:{clean}").as_bytes());
+    let mut out = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn directed_broadcast_targets(ips: &[LanIpOption]) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for item in ips {
+        if item.is_virtual {
+            continue;
+        }
+        if let Ok(ip) = item.ip.parse::<Ipv4Addr>() {
+            let octets = ip.octets();
+            let bcast = Ipv4Addr::new(octets[0], octets[1], octets[2], 255);
+            let addr = SocketAddr::new(IpAddr::V4(bcast), SYNC_DISCOVERY_PORT);
+            if seen.insert(addr) {
+                targets.push(addr);
+            }
+        }
+    }
+    for fixed in [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), SYNC_DISCOVERY_PORT),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), SYNC_DISCOVERY_PORT),
+    ] {
+        if seen.insert(fixed) {
+            targets.push(fixed);
+        }
+    }
+    targets
+}
+
+pub fn discover_sync_hosts(code_filter: Option<&str>) -> Result<Vec<DiscoveredSyncHost>, String> {
+    let clean_code: Option<String> = code_filter
+        .map(|s| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>())
+        .filter(|s| !s.is_empty());
+    let expected_hash = clean_code.as_deref().map(hash_pairing_code);
+
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|_| "Gagal menyiapkan pemindai jaringan Wi-Fi lokal.".to_string())?;
+    let _ = socket.set_broadcast(true);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(180)));
+
+    let ips = detect_lan_ips();
+    let targets = directed_broadcast_targets(&ips);
+    for addr in &targets {
+        let _ = socket.send_to(SYNC_DISCOVERY_MAGIC.as_bytes(), addr);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    let mut rebroadcasted = false;
+    let mut by_pk: HashMap<String, (bool, DiscoveredSyncHost)> = HashMap::new();
+    let mut buf = [0u8; 2048];
+
+    while Instant::now() < deadline {
+        if !rebroadcasted && deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(750) {
+            rebroadcasted = true;
+            for addr in &targets {
+                let _ = socket.send_to(SYNC_DISCOVERY_MAGIC.as_bytes(), addr);
+            }
+        }
+        match socket.recv_from(&mut buf) {
+            Ok((len, src_addr)) => {
+                let Ok(beacon) = serde_json::from_slice::<SyncDiscoveryBeacon>(&buf[..len]) else {
+                    continue;
+                };
+                if beacon.proto != "SIGURUBK_SYNC_V1" || beacon.server_pk.trim().is_empty() || beacon.port == 0 {
+                    continue;
+                }
+                let matches_code = expected_hash
+                    .as_ref()
+                    .is_some_and(|h| *h == beacon.code_hash);
+                let is_loopback = src_addr.ip().is_loopback();
+                let peer_url = format!(
+                    "http://{}:{}/#pk={}&mode=sync",
+                    src_addr.ip(),
+                    beacon.port,
+                    beacon.server_pk.trim()
+                );
+                let entry = DiscoveredSyncHost {
+                    peer_url,
+                    device_name: beacon.device_name,
+                    school_name: beacon.school_name,
+                    matches_code,
+                };
+                let replace = match by_pk.get(&beacon.server_pk) {
+                    None => true,
+                    Some((was_loopback, _)) => *was_loopback && !is_loopback,
+                };
+                if replace {
+                    by_pk.insert(beacon.server_pk, (is_loopback, entry));
+                }
+                if matches_code {
+                    break;
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+
+    let mut list: Vec<DiscoveredSyncHost> = by_pk.into_values().map(|(_, h)| h).collect();
+    list.sort_by(|a, b| {
+        b.matches_code
+            .cmp(&a.matches_code)
+            .then_with(|| a.school_name.cmp(&b.school_name))
+            .then_with(|| a.device_name.cmp(&b.device_name))
+    });
+    Ok(list)
+}
+
+fn spawn_sync_discovery_worker(
+    beacon_json: Vec<u8>,
+    ips: Vec<LanIpOption>,
+    stop_flag: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    let socket = UdpSocket::bind(("0.0.0.0", SYNC_DISCOVERY_PORT)).ok()?;
+    let _ = socket.set_broadcast(true);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(220)));
+    let targets = directed_broadcast_targets(&ips);
+
+    Some(thread::spawn(move || {
+        let mut last_beacon = Instant::now() - Duration::from_secs(5);
+        let mut buf = [0u8; 512];
+        while !stop_flag.load(Ordering::SeqCst) {
+            if last_beacon.elapsed() >= Duration::from_millis(1400) {
+                for target in &targets {
+                    let _ = socket.send_to(&beacon_json, target);
+                }
+                last_beacon = Instant::now();
+            }
+            if let Ok((len, src)) = socket.recv_from(&mut buf)
+                && let Ok(text) = std::str::from_utf8(&buf[..len])
+                && text.starts_with(SYNC_DISCOVERY_MAGIC)
+            {
+                let _ = socket.send_to(&beacon_json, src);
+            }
+        }
+    }))
 }
 
 fn norm_sync_ts(raw: &str) -> String {
@@ -733,7 +1033,13 @@ fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDe
 
         for row in rows {
             let (id, dto) = row.map_err(|_| "Gagal membaca data siswa.".to_string())?;
-            let skey = sync_student_key(&dto.nisn, &dto.nis, &dto.full_name, &dto.class_name);
+            let skey = sync_student_key(
+                &dto.nisn,
+                &dto.nis,
+                &dto.full_name,
+                &dto.class_name,
+                &dto.cohort_year,
+            );
             let stamp = if dto.updated_at.trim().is_empty() {
                 &dto.created_at
             } else {
@@ -980,16 +1286,195 @@ fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDe
         }
     }
 
+    let mut sociometry_sessions = Vec::new();
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LocalSocChoice {
+            student_id: i64,
+            #[serde(default)]
+            chosen_ids: Vec<i64>,
+            #[serde(default)]
+            rejected_ids: Vec<i64>,
+            #[serde(default)]
+            positive_reason: String,
+            #[serde(default)]
+            negative_reason: String,
+            #[serde(default)]
+            submitted_at: String,
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT academic_year, class_name, criteria_question, max_choices,
+                        weighting_mode, negative_enabled, negative_criteria, max_negative,
+                        choices_json, created_at
+                 FROM sociometry_sessions;",
+            )
+            .map_err(|_| "Gagal membaca sesi sosiometri.".to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                ))
+            })
+            .map_err(|_| "Gagal memuat sosiometri.".to_string())?;
+        for row in rows {
+            let (ay, cls, cq, mc, wm, ne, nc, mn, choices_raw, created_at) =
+                row.map_err(|_| "Gagal membaca baris sosiometri.".to_string())?;
+            if !sync_ts_matches(&created_at, since, false) {
+                continue;
+            }
+            let local_choices: Vec<LocalSocChoice> = serde_json::from_str(&choices_raw).unwrap_or_default();
+            let mut choices = Vec::new();
+            for ch in local_choices {
+                let Some(skey) = id_to_key.get(&ch.student_id) else {
+                    continue;
+                };
+                include_student(ch.student_id, &mut selected_students);
+                let chosen_keys = ch
+                    .chosen_ids
+                    .iter()
+                    .filter_map(|cid| {
+                        include_student(*cid, &mut selected_students);
+                        id_to_key.get(cid).cloned()
+                    })
+                    .collect();
+                let rejected_keys = ch
+                    .rejected_ids
+                    .iter()
+                    .filter_map(|rid| {
+                        include_student(*rid, &mut selected_students);
+                        id_to_key.get(rid).cloned()
+                    })
+                    .collect();
+                choices.push(SyncSociometryChoiceDto {
+                    student_key: skey.clone(),
+                    chosen_keys,
+                    rejected_keys,
+                    positive_reason: ch.positive_reason,
+                    negative_reason: ch.negative_reason,
+                    submitted_at: ch.submitted_at,
+                });
+            }
+            sociometry_sessions.push(SyncSociometryDto {
+                academic_year: ay,
+                class_name: cls,
+                criteria_question: cq,
+                max_choices: mc,
+                weighting_mode: wm,
+                negative_enabled: ne,
+                negative_criteria: nc,
+                max_negative: mn,
+                choices,
+                created_at,
+            });
+        }
+    }
+
+    let mut student_inbox = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT student_name, class_name, nisn, nis, category, message, urgency,
+                        contact, reported_at, preferred_time, status, created_at
+                 FROM student_inbox;",
+            )
+            .map_err(|_| "Gagal membaca kotak masalah.".to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SyncStudentInboxDto {
+                    student_name: r.get(0)?,
+                    class_name: r.get(1)?,
+                    nisn: r.get(2)?,
+                    nis: r.get(3)?,
+                    category: r.get(4)?,
+                    message: r.get(5)?,
+                    urgency: r.get(6)?,
+                    contact: r.get(7)?,
+                    reported_at: r.get(8)?,
+                    preferred_time: r.get(9)?,
+                    status: r.get(10)?,
+                    created_at: r.get(11)?,
+                })
+            })
+            .map_err(|_| "Gagal memuat kotak masalah.".to_string())?;
+        for row in rows {
+            let item = row.map_err(|_| "Gagal membaca baris kotak masalah.".to_string())?;
+            let stamp = if item.reported_at.trim().is_empty() {
+                &item.created_at
+            } else {
+                &item.reported_at
+            };
+            if sync_ts_matches(stamp, since, true) {
+                student_inbox.push(item);
+            }
+        }
+    }
+
+    let mut guest_book = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT visit_date, visitor_name, visitor_role, related_student_id, purpose, follow_up
+                 FROM guest_book;",
+            )
+            .map_err(|_| "Gagal membaca buku tamu.".to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|_| "Gagal memuat buku tamu.".to_string())?;
+        for row in rows {
+            let (visit_date, visitor_name, visitor_role, sid_opt, purpose, follow_up) =
+                row.map_err(|_| "Gagal membaca baris buku tamu.".to_string())?;
+            if !sync_ts_matches(&visit_date, since, true) {
+                continue;
+            }
+            let related_student_key = sid_opt.and_then(|sid| {
+                include_student(sid, &mut selected_students);
+                id_to_key.get(&sid).cloned()
+            });
+            guest_book.push(SyncGuestBookDto {
+                visit_date,
+                visitor_name,
+                visitor_role,
+                related_student_key,
+                purpose,
+                follow_up,
+            });
+        }
+    }
+
     Ok(SyncDeltaPayload {
         device_id: "host".to_string(),
         since: since.to_string(),
         sent_at: crate::backup::now_unix_secs().to_string(),
         students: selected_students.into_values().collect(),
         akpd_responses,
+        sociometry_sessions,
         counseling_records,
+        student_inbox,
         behavior_logs,
         home_visits,
         other_assessments,
+        guest_book,
         generated_letters,
     })
 }
@@ -1001,6 +1486,7 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
     let result: Result<usize, String> = (|| {
         let mut merged_count = 0usize;
         let mut key_to_id: HashMap<String, i64> = HashMap::new();
+        let mut bio_to_key: HashMap<String, String> = HashMap::new();
         let mut cur_ts_by_key: HashMap<String, (i64, String, SyncStudentDto)> = HashMap::new();
 
         {
@@ -1043,19 +1529,51 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
                 .map_err(|_| "Gagal memuat indeks siswa.".to_string())?;
             for row in rows {
                 let (id, dto) = row.map_err(|_| "Gagal membaca siswa tujuan.".to_string())?;
-                let k = sync_student_key(&dto.nisn, &dto.nis, &dto.full_name, &dto.class_name);
+                let k = sync_student_key(
+                    &dto.nisn,
+                    &dto.nis,
+                    &dto.full_name,
+                    &dto.class_name,
+                    &dto.cohort_year,
+                );
+                let bio = sync_student_bio_key(&dto.full_name, &dto.class_name, &dto.cohort_year);
                 let ts = norm_sync_ts(if dto.updated_at.trim().is_empty() {
                     &dto.created_at
                 } else {
                     &dto.updated_at
                 });
+                bio_to_key.entry(bio).or_insert_with(|| k.clone());
                 key_to_id.insert(k.clone(), id);
                 cur_ts_by_key.insert(k, (id, ts, dto));
             }
         }
 
         for inc in &payload.students {
-            let k = sync_student_key(&inc.nisn, &inc.nis, &inc.full_name, &inc.class_name);
+            let k = sync_student_key(
+                &inc.nisn,
+                &inc.nis,
+                &inc.full_name,
+                &inc.class_name,
+                &inc.cohort_year,
+            );
+            let bio = sync_student_bio_key(&inc.full_name, &inc.class_name, &inc.cohort_year);
+            let matched_key = if cur_ts_by_key.contains_key(&k) {
+                Some(k.clone())
+            } else if inc.nisn.trim().is_empty() && inc.nis.trim().is_empty() {
+                bio_to_key.get(&bio).cloned()
+            } else {
+                // Jangan tabrak siswa kembar dengan NISN/NIS berbeda; cocokkan bio hanya jika data target belum punya NISN/NIS.
+                bio_to_key.get(&bio).and_then(|cand| {
+                    cur_ts_by_key.get(cand).and_then(|(_, _, prev)| {
+                        if prev.nisn.trim().is_empty() && prev.nis.trim().is_empty() {
+                            Some(cand.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+            };
+
             let inc_ts = norm_sync_ts(if inc.updated_at.trim().is_empty() {
                 &inc.created_at
             } else {
@@ -1068,38 +1586,60 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
                     _ => "none",
                 }
             };
-            if let Some((eid, cur_ts, prev)) = cur_ts_by_key.get(&k).cloned() {
-                if inc_ts >= cur_ts {
-                    let pick_nonempty = |a: &str, b: &str| {
-                        let t = a.trim();
-                        if t.is_empty() { b.trim().to_string() } else { t.to_string() }
-                    };
-                    let inc_intv_ts = norm_sync_ts(&inc.intervention_updated_at);
-                    let cur_intv_ts = norm_sync_ts(&prev.intervention_updated_at);
-                    let (next_intv, next_intv_ts) = if !inc.intervention_status.trim().is_empty()
-                        && (cur_intv_ts.is_empty() || inc_intv_ts >= cur_intv_ts)
-                    {
-                        (
-                            norm_intv(&inc.intervention_status).to_string(),
-                            pick_nonempty(&inc_intv_ts, &prev.intervention_updated_at),
-                        )
-                    } else {
-                        (
-                            norm_intv(&prev.intervention_status).to_string(),
-                            prev.intervention_updated_at.trim().to_string(),
-                        )
-                    };
+            if let Some(mk) = matched_key
+                && let Some((eid, cur_ts, prev)) = cur_ts_by_key.get(&mk).cloned()
+            {
+                key_to_id.insert(k.clone(), eid);
+                let pick_nonempty = |a: &str, b: &str| {
+                    let t = a.trim();
+                    if t.is_empty() { b.trim().to_string() } else { t.to_string() }
+                };
+                let next_nisn = pick_nonempty(&inc.nisn, &prev.nisn);
+                let next_nis = pick_nonempty(&inc.nis, &prev.nis);
+                let next_status = if inc.status.trim().is_empty() {
+                    prev.status.trim().to_string()
+                } else {
+                    inc.status.trim().to_string()
+                };
+                let inc_intv_ts = norm_sync_ts(&inc.intervention_updated_at);
+                let cur_intv_ts = norm_sync_ts(&prev.intervention_updated_at);
+                let (next_intv, next_intv_ts) = if !inc.intervention_status.trim().is_empty()
+                    && (cur_intv_ts.is_empty() || inc_intv_ts >= cur_intv_ts)
+                {
+                    (
+                        norm_intv(&inc.intervention_status).to_string(),
+                        pick_nonempty(&inc_intv_ts, &prev.intervention_updated_at),
+                    )
+                } else {
+                    (
+                        norm_intv(&prev.intervention_status).to_string(),
+                        prev.intervention_updated_at.trim().to_string(),
+                    )
+                };
+                let unchanged = inc_ts == cur_ts
+                    && next_nisn == prev.nisn.trim()
+                    && next_nis == prev.nis.trim()
+                    && inc.full_name.trim() == prev.full_name.trim()
+                    && inc.class_name.trim() == prev.class_name.trim()
+                    && pick_nonempty(&inc.cohort_year, &prev.cohort_year) == prev.cohort_year.trim()
+                    && inc.is_kip == prev.is_kip
+                    && inc.risk_flag == prev.risk_flag
+                    && next_status == prev.status.trim()
+                    && next_intv == norm_intv(&prev.intervention_status);
+
+                if inc_ts >= cur_ts && !unchanged {
                     conn.execute(
                         "UPDATE students SET
                            nisn = ?1, nis = ?2, full_name = ?3, gender = ?4, class_name = ?5, grade_level = ?6,
                            cohort_year = ?7, birth_place_date = ?8, address = ?9, parent_name = ?10,
                            parent_phone = ?11, family_condition = ?12, is_kip = ?13, risk_flag = ?14,
                            status = ?15, intervention_status = ?16, intervention_updated_at = ?17,
-                           updated_at = CASE WHEN trim(?18) <> '' THEN ?18 ELSE datetime('now') END
+                           updated_at = CASE WHEN trim(?18) <> '' THEN ?18 ELSE datetime('now') END,
+                           synced_at = datetime('now')
                          WHERE id = ?19;",
                         params![
-                            inc.nisn.trim(),
-                            pick_nonempty(&inc.nis, &prev.nis),
+                            next_nisn,
+                            next_nis,
                             inc.full_name.trim(),
                             inc.gender,
                             inc.class_name.trim(),
@@ -1112,7 +1652,7 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
                             pick_nonempty(&inc.family_condition, &prev.family_condition),
                             inc.is_kip,
                             inc.risk_flag,
-                            if inc.status.trim().is_empty() { "Aktif" } else { inc.status.trim() },
+                            next_status,
                             next_intv,
                             next_intv_ts,
                             inc_ts,
@@ -1127,9 +1667,11 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
                     "INSERT INTO students (
                        nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
                        birth_place_date, address, parent_name, parent_phone, family_condition,
-                       is_kip, risk_flag, status, intervention_status, intervention_updated_at, updated_at
+                       is_kip, risk_flag, status, intervention_status, intervention_updated_at,
+                       updated_at, synced_at
                      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
-                       CASE WHEN trim(?18) <> '' THEN ?18 ELSE datetime('now') END);",
+                       CASE WHEN trim(?18) <> '' THEN ?18 ELSE datetime('now') END,
+                       datetime('now'));",
                     params![
                         inc.nisn.trim(),
                         inc.nis.trim(),
@@ -1152,30 +1694,36 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
                     ],
                 )
                 .map_err(|_| "Gagal menambahkan siswa sinkronisasi.".to_string())?;
-                key_to_id.insert(k, conn.last_insert_rowid());
+                let new_id = conn.last_insert_rowid();
+                key_to_id.insert(k.clone(), new_id);
+                bio_to_key.entry(bio).or_insert(k);
                 merged_count += 1;
             }
         }
 
         for r in &payload.akpd_responses {
             let Some(&sid) = key_to_id.get(&r.student_key) else { continue };
-            let cur_sub: Option<String> = conn
+            let cur_row: Option<(String, String, String)> = conn
                 .query_row(
-                    "SELECT submitted_at FROM akpd_responses WHERE academic_year = ?1 AND student_id = ?2 LIMIT 1;",
+                    "SELECT submitted_at, package_key, answers_json FROM akpd_responses WHERE academic_year = ?1 AND student_id = ?2 LIMIT 1;",
                     params![r.academic_year, sid],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .ok();
-            if let Some(prev_ts) = cur_sub
-                && norm_sync_ts(&prev_ts) > norm_sync_ts(&r.submitted_at)
-            {
-                continue;
+            let inc_sub = norm_sync_ts(&r.submitted_at);
+            if let Some((prev_ts, prev_pkg, prev_ans)) = cur_row {
+                let prev_sub = norm_sync_ts(&prev_ts);
+                if prev_sub > inc_sub
+                    || (prev_sub == inc_sub && prev_pkg == r.package_key && prev_ans == r.answers_json)
+                {
+                    continue;
+                }
             }
             conn.execute(
                 "INSERT INTO akpd_responses (
                    academic_year, student_id, package_key, answers_json,
-                   score_pribadi, score_sosial, score_belajar, score_karier, submitted_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                   score_pribadi, score_sosial, score_belajar, score_karier, submitted_at, synced_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,datetime('now'))
                  ON CONFLICT(academic_year, student_id) DO UPDATE SET
                    package_key = excluded.package_key,
                    answers_json = excluded.answers_json,
@@ -1183,7 +1731,8 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
                    score_sosial = excluded.score_sosial,
                    score_belajar = excluded.score_belajar,
                    score_karier = excluded.score_karier,
-                   submitted_at = excluded.submitted_at;",
+                   submitted_at = excluded.submitted_at,
+                   synced_at = datetime('now');",
                 params![
                     r.academic_year,
                     sid,
@@ -1193,125 +1742,365 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
                     r.score_sosial,
                     r.score_belajar,
                     r.score_karier,
-                    norm_sync_ts(&r.submitted_at),
+                    inc_sub,
                 ],
             )
             .map_err(|_| "Gagal menyimpan AKPD sinkronisasi.".to_string())?;
             merged_count += 1;
         }
 
+        for soc in &payload.sociometry_sessions {
+            let mapped_choices: Vec<JsonValue> = soc
+                .choices
+                .iter()
+                .filter_map(|ch| {
+                    let &sid = key_to_id.get(&ch.student_key)?;
+                    let chosen_ids: Vec<i64> = ch
+                        .chosen_keys
+                        .iter()
+                        .filter_map(|k| key_to_id.get(k).copied())
+                        .collect();
+                    let rejected_ids: Vec<i64> = ch
+                        .rejected_keys
+                        .iter()
+                        .filter_map(|k| key_to_id.get(k).copied())
+                        .collect();
+                    Some(json!({
+                        "studentId": sid,
+                        "chosenIds": chosen_ids,
+                        "rejectedIds": rejected_ids,
+                        "positiveReason": ch.positive_reason,
+                        "negativeReason": ch.negative_reason,
+                        "submittedAt": ch.submitted_at,
+                    }))
+                })
+                .collect();
+            let next_choices_json = serde_json::to_string(&mapped_choices).unwrap_or_else(|_| "[]".to_string());
+            let cur_row: Option<(i64, String, String)> = conn
+                .query_row(
+                    "SELECT id, created_at, choices_json FROM sociometry_sessions
+                     WHERE trim(academic_year) = trim(?1)
+                       AND lower(trim(class_name)) = lower(trim(?2))
+                       AND lower(trim(criteria_question)) = lower(trim(?3))
+                     LIMIT 1;",
+                    params![soc.academic_year, soc.class_name, soc.criteria_question],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .ok();
+            let inc_ts = norm_sync_ts(&soc.created_at);
+            if let Some((sid_row, prev_ts, prev_choices)) = cur_row {
+                let prev_norm = norm_sync_ts(&prev_ts);
+                if prev_norm > inc_ts || (prev_norm == inc_ts && prev_choices == next_choices_json) {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE sociometry_sessions SET
+                       max_choices = ?1, weighting_mode = ?2, negative_enabled = ?3,
+                       negative_criteria = ?4, max_negative = ?5, choices_json = ?6,
+                       synced_at = datetime('now')
+                     WHERE id = ?7;",
+                    params![
+                        soc.max_choices,
+                        soc.weighting_mode,
+                        soc.negative_enabled,
+                        soc.negative_criteria,
+                        soc.max_negative,
+                        next_choices_json,
+                        sid_row,
+                    ],
+                )
+                .map_err(|_| "Gagal memperbarui sesi sosiometri sinkronisasi.".to_string())?;
+                merged_count += 1;
+            } else {
+                conn.execute(
+                    "INSERT INTO sociometry_sessions (
+                       academic_year, class_name, criteria_question, max_choices,
+                       weighting_mode, negative_enabled, negative_criteria, max_negative,
+                       choices_json, created_at, synced_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,
+                       CASE WHEN trim(?10) <> '' THEN ?10 ELSE datetime('now') END,
+                       datetime('now'));",
+                    params![
+                        soc.academic_year.trim(),
+                        soc.class_name.trim(),
+                        soc.criteria_question.trim(),
+                        soc.max_choices,
+                        soc.weighting_mode,
+                        soc.negative_enabled,
+                        soc.negative_criteria,
+                        soc.max_negative,
+                        next_choices_json,
+                        inc_ts,
+                    ],
+                )
+                .map_err(|_| "Gagal menambahkan sesi sosiometri sinkronisasi.".to_string())?;
+                merged_count += 1;
+            }
+        }
+
         for c in &payload.counseling_records {
             let Some(&sid) = key_to_id.get(&c.student_key) else { continue };
-            let exists: i64 = conn
+            let cur_row: Option<(i64, String, String, String)> = conn
                 .query_row(
-                    "SELECT count(*) FROM counseling_records
-                     WHERE student_id = ?1 AND session_date = ?2 AND session_number = ?3 AND service_type = ?4;",
+                    "SELECT id, summary, follow_up_plan, next_session_date FROM counseling_records
+                     WHERE student_id = ?1 AND session_date = ?2 AND session_number = ?3 AND service_type = ?4
+                     LIMIT 1;",
                     params![sid, c.session_date, c.session_number, c.service_type],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
-                .unwrap_or(0);
-            if exists > 0 {
-                continue;
+                .ok();
+            if let Some((cid, prev_sum, prev_plan, prev_next)) = cur_row {
+                if prev_sum == c.summary
+                    && prev_plan == c.follow_up_plan
+                    && prev_next == c.next_session_date
+                {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE counseling_records SET
+                       referral_source = ?1, symptoms = ?2, diagnosis = ?3, counseling_approach = ?4,
+                       summary = ?5, follow_up_plan = ?6, next_session_date = ?7, synced_at = datetime('now')
+                     WHERE id = ?8;",
+                    params![
+                        c.referral_source, c.symptoms, c.diagnosis, c.counseling_approach,
+                        c.summary, c.follow_up_plan, c.next_session_date, cid,
+                    ],
+                )
+                .map_err(|_| "Gagal memperbarui konseling sinkronisasi.".to_string())?;
+                merged_count += 1;
+            } else {
+                conn.execute(
+                    "INSERT INTO counseling_records (
+                       student_id, session_date, session_number, service_type, referral_source,
+                       symptoms, diagnosis, counseling_approach, summary, follow_up_plan, next_session_date, synced_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,datetime('now'));",
+                    params![
+                        sid, c.session_date, c.session_number, c.service_type, c.referral_source,
+                        c.symptoms, c.diagnosis, c.counseling_approach, c.summary, c.follow_up_plan, c.next_session_date,
+                    ],
+                )
+                .map_err(|_| "Gagal menyalin konseling sinkronisasi.".to_string())?;
+                merged_count += 1;
             }
-            conn.execute(
-                "INSERT INTO counseling_records (
-                   student_id, session_date, session_number, service_type, referral_source,
-                   symptoms, diagnosis, counseling_approach, summary, follow_up_plan, next_session_date
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11);",
-                params![
-                    sid, c.session_date, c.session_number, c.service_type, c.referral_source,
-                    c.symptoms, c.diagnosis, c.counseling_approach, c.summary, c.follow_up_plan, c.next_session_date,
-                ],
-            )
-            .map_err(|_| "Gagal menyalin konseling sinkronisasi.".to_string())?;
-            merged_count += 1;
+        }
+
+        for ib in &payload.student_inbox {
+            let stamp_date: String = if !ib.reported_at.trim().is_empty() {
+                ib.reported_at.trim().chars().take(10).collect()
+            } else {
+                ib.created_at.trim().chars().take(10).collect()
+            };
+            let cur_row: Option<(i64, String, String)> = conn
+                .query_row(
+                    "SELECT id, status, contact FROM student_inbox
+                     WHERE lower(trim(student_name)) = lower(trim(?1))
+                       AND lower(trim(class_name)) = lower(trim(?2))
+                       AND lower(trim(category)) = lower(trim(?3))
+                       AND lower(trim(message)) = lower(trim(?4))
+                       AND substr(CASE WHEN trim(reported_at) <> '' THEN reported_at ELSE created_at END, 1, 10) = ?5
+                     LIMIT 1;",
+                    params![ib.student_name, ib.class_name, ib.category, ib.message, stamp_date],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .ok();
+            if let Some((iid, prev_status, prev_contact)) = cur_row {
+                if prev_status == ib.status && prev_contact == ib.contact {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE student_inbox SET
+                       nisn = CASE WHEN trim(?1) <> '' THEN trim(?1) ELSE nisn END,
+                       nis = CASE WHEN trim(?2) <> '' THEN trim(?2) ELSE nis END,
+                       urgency = ?3, contact = ?4, preferred_time = ?5, status = ?6,
+                       synced_at = datetime('now')
+                     WHERE id = ?7;",
+                    params![ib.nisn, ib.nis, ib.urgency, ib.contact, ib.preferred_time, ib.status, iid],
+                )
+                .map_err(|_| "Gagal memperbarui kotak masalah sinkronisasi.".to_string())?;
+                merged_count += 1;
+            } else {
+                conn.execute(
+                    "INSERT INTO student_inbox (
+                       student_name, class_name, nisn, nis, category, message,
+                       urgency, contact, reported_at, preferred_time, status, created_at, synced_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,
+                       CASE WHEN trim(?12) <> '' THEN ?12 ELSE datetime('now') END,
+                       datetime('now'));",
+                    params![
+                        ib.student_name.trim(), ib.class_name.trim(), ib.nisn.trim(), ib.nis.trim(),
+                        ib.category.trim(), ib.message.trim(), ib.urgency, ib.contact, ib.reported_at,
+                        ib.preferred_time, ib.status, norm_sync_ts(&ib.created_at),
+                    ],
+                )
+                .map_err(|_| "Gagal menyalin kotak masalah sinkronisasi.".to_string())?;
+                merged_count += 1;
+            }
         }
 
         for b in &payload.behavior_logs {
             let Some(&sid) = key_to_id.get(&b.student_key) else { continue };
-            let exists: i64 = conn
+            let cur_row: Option<(i64, i64, String)> = conn
                 .query_row(
-                    "SELECT count(*) FROM behavior_logs
-                     WHERE student_id = ?1 AND log_date = ?2 AND category = ?3 AND lower(trim(description)) = lower(trim(?4));",
+                    "SELECT id, points, action_taken FROM behavior_logs
+                     WHERE student_id = ?1 AND log_date = ?2 AND category = ?3 AND lower(trim(description)) = lower(trim(?4))
+                     LIMIT 1;",
                     params![sid, b.log_date, b.category, b.description],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
-                .unwrap_or(0);
-            if exists > 0 {
-                continue;
+                .ok();
+            if let Some((bid, prev_pts, prev_act)) = cur_row {
+                if prev_pts == b.points && prev_act == b.action_taken {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE behavior_logs SET points = ?1, action_taken = ?2, synced_at = datetime('now') WHERE id = ?3;",
+                    params![b.points, b.action_taken, bid],
+                )
+                .map_err(|_| "Gagal memperbarui perilaku sinkronisasi.".to_string())?;
+                merged_count += 1;
+            } else {
+                conn.execute(
+                    "INSERT INTO behavior_logs (student_id, log_date, category, description, points, action_taken, synced_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,datetime('now'));",
+                    params![sid, b.log_date, b.category, b.description, b.points, b.action_taken],
+                )
+                .map_err(|_| "Gagal menyalin perilaku sinkronisasi.".to_string())?;
+                merged_count += 1;
             }
-            conn.execute(
-                "INSERT INTO behavior_logs (student_id, log_date, category, description, points, action_taken)
-                 VALUES (?1,?2,?3,?4,?5,?6);",
-                params![sid, b.log_date, b.category, b.description, b.points, b.action_taken],
-            )
-            .map_err(|_| "Gagal menyalin perilaku sinkronisasi.".to_string())?;
-            merged_count += 1;
         }
 
         for h in &payload.home_visits {
             let Some(&sid) = key_to_id.get(&h.student_key) else { continue };
-            let exists: i64 = conn
+            let cur_row: Option<(i64, String, String, String)> = conn
                 .query_row(
-                    "SELECT count(*) FROM home_visits
-                     WHERE student_id = ?1 AND visit_date = ?2 AND lower(trim(attendees)) = lower(trim(?3));",
+                    "SELECT id, family_condition, findings, agreement FROM home_visits
+                     WHERE student_id = ?1 AND visit_date = ?2 AND lower(trim(attendees)) = lower(trim(?3))
+                     LIMIT 1;",
                     params![sid, h.visit_date, h.attendees],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
-                .unwrap_or(0);
-            if exists > 0 {
-                continue;
+                .ok();
+            if let Some((hid, prev_fc, prev_f, prev_ag)) = cur_row {
+                if prev_fc == h.family_condition && prev_f == h.findings && prev_ag == h.agreement {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE home_visits SET family_condition = ?1, findings = ?2, agreement = ?3, photo_path = ?4, synced_at = datetime('now')
+                     WHERE id = ?5;",
+                    params![h.family_condition, h.findings, h.agreement, h.photo_path, hid],
+                )
+                .map_err(|_| "Gagal memperbarui home visit sinkronisasi.".to_string())?;
+                merged_count += 1;
+            } else {
+                conn.execute(
+                    "INSERT INTO home_visits (student_id, visit_date, attendees, family_condition, findings, agreement, photo_path, synced_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,datetime('now'));",
+                    params![sid, h.visit_date, h.attendees, h.family_condition, h.findings, h.agreement, h.photo_path],
+                )
+                .map_err(|_| "Gagal menyalin home visit sinkronisasi.".to_string())?;
+                merged_count += 1;
             }
-            conn.execute(
-                "INSERT INTO home_visits (student_id, visit_date, attendees, family_condition, findings, agreement, photo_path)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7);",
-                params![sid, h.visit_date, h.attendees, h.family_condition, h.findings, h.agreement, h.photo_path],
-            )
-            .map_err(|_| "Gagal menyalin home visit sinkronisasi.".to_string())?;
-            merged_count += 1;
         }
 
         for o in &payload.other_assessments {
             let Some(&sid) = key_to_id.get(&o.student_key) else { continue };
-            let exists: i64 = conn
+            let date_part: String = o.taken_at.trim().chars().take(10).collect();
+            let cur_row: Option<(i64, String, String, String)> = conn
                 .query_row(
-                    "SELECT count(*) FROM other_assessments
-                     WHERE student_id = ?1 AND assessment_type = ?2 AND taken_at = ?3;",
-                    params![sid, o.assessment_type, o.taken_at],
-                    |row| row.get(0),
+                    "SELECT id, taken_at, result_summary, detail_json FROM other_assessments
+                     WHERE student_id = ?1 AND assessment_type = ?2 AND substr(taken_at, 1, 10) = ?3
+                     ORDER BY taken_at DESC LIMIT 1;",
+                    params![sid, o.assessment_type, date_part],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
-                .unwrap_or(0);
-            if exists > 0 {
-                continue;
+                .ok();
+            let inc_ts = norm_sync_ts(&o.taken_at);
+            if let Some((oid, prev_ts, prev_sum, prev_det)) = cur_row {
+                let prev_norm = norm_sync_ts(&prev_ts);
+                if prev_norm > inc_ts || (prev_norm == inc_ts && prev_sum == o.result_summary && prev_det == o.detail_json) {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE other_assessments SET result_summary = ?1, detail_json = ?2, taken_at = ?3, synced_at = datetime('now')
+                     WHERE id = ?4;",
+                    params![o.result_summary, o.detail_json, o.taken_at, oid],
+                )
+                .map_err(|_| "Gagal memperbarui asesmen sinkronisasi.".to_string())?;
+                merged_count += 1;
+            } else {
+                conn.execute(
+                    "INSERT INTO other_assessments (student_id, assessment_type, result_summary, detail_json, taken_at, synced_at)
+                     VALUES (?1,?2,?3,?4,?5,datetime('now'));",
+                    params![sid, o.assessment_type, o.result_summary, o.detail_json, o.taken_at],
+                )
+                .map_err(|_| "Gagal menyalin asesmen sinkronisasi.".to_string())?;
+                merged_count += 1;
             }
-            conn.execute(
-                "INSERT INTO other_assessments (student_id, assessment_type, result_summary, detail_json, taken_at)
-                 VALUES (?1,?2,?3,?4,?5);",
-                params![sid, o.assessment_type, o.result_summary, o.detail_json, o.taken_at],
-            )
-            .map_err(|_| "Gagal menyalin asesmen sinkronisasi.".to_string())?;
-            merged_count += 1;
+        }
+
+        for g in &payload.guest_book {
+            let sid_opt = g.related_student_key.as_ref().and_then(|k| key_to_id.get(k).copied());
+            let cur_row: Option<(i64, String, String)> = conn
+                .query_row(
+                    "SELECT id, purpose, follow_up FROM guest_book
+                     WHERE visit_date = ?1
+                       AND lower(trim(visitor_name)) = lower(trim(?2))
+                       AND visitor_role = ?3
+                       AND COALESCE(related_student_id, 0) = COALESCE(?4, 0)
+                     LIMIT 1;",
+                    params![g.visit_date, g.visitor_name, g.visitor_role, sid_opt],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .ok();
+            if let Some((gid, prev_p, prev_fu)) = cur_row {
+                if prev_p == g.purpose && prev_fu == g.follow_up {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE guest_book SET purpose = ?1, follow_up = ?2, synced_at = datetime('now') WHERE id = ?3;",
+                    params![g.purpose, g.follow_up, gid],
+                )
+                .map_err(|_| "Gagal memperbarui buku tamu sinkronisasi.".to_string())?;
+                merged_count += 1;
+            } else {
+                conn.execute(
+                    "INSERT INTO guest_book (visit_date, visitor_name, visitor_role, related_student_id, purpose, follow_up, synced_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,datetime('now'));",
+                    params![g.visit_date, g.visitor_name.trim(), g.visitor_role, sid_opt, g.purpose, g.follow_up],
+                )
+                .map_err(|_| "Gagal menyalin buku tamu sinkronisasi.".to_string())?;
+                merged_count += 1;
+            }
         }
 
         for l in &payload.generated_letters {
-            let exists: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM generated_letters WHERE trim(letter_number) = trim(?1) AND issue_date = ?2;",
-                    params![l.letter_number, l.issue_date],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
-            if exists > 0 {
-                continue;
-            }
             let sid_opt = l.student_key.as_ref().and_then(|k| key_to_id.get(k).copied());
-            conn.execute(
-                "INSERT INTO generated_letters (letter_number, letter_type, student_id, issue_date, content_json)
-                 VALUES (?1,?2,?3,?4,?5);",
-                params![l.letter_number, l.letter_type, sid_opt, l.issue_date, l.content_json],
-            )
-            .map_err(|_| "Gagal menyalin surat sinkronisasi.".to_string())?;
-            merged_count += 1;
+            let cur_row: Option<(i64, String, String)> = conn
+                .query_row(
+                    "SELECT id, letter_type, content_json FROM generated_letters WHERE trim(letter_number) = trim(?1) AND issue_date = ?2 LIMIT 1;",
+                    params![l.letter_number, l.issue_date],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .ok();
+            if let Some((lid, prev_lt, prev_cj)) = cur_row {
+                if prev_lt == l.letter_type && prev_cj == l.content_json {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE generated_letters SET letter_type = ?1, student_id = ?2, content_json = ?3, synced_at = datetime('now') WHERE id = ?4;",
+                    params![l.letter_type, sid_opt, l.content_json, lid],
+                )
+                .map_err(|_| "Gagal memperbarui surat sinkronisasi.".to_string())?;
+                merged_count += 1;
+            } else {
+                conn.execute(
+                    "INSERT INTO generated_letters (letter_number, letter_type, student_id, issue_date, content_json, synced_at)
+                     VALUES (?1,?2,?3,?4,?5,datetime('now'));",
+                    params![l.letter_number, l.letter_type, sid_opt, l.issue_date, l.content_json],
+                )
+                .map_err(|_| "Gagal menyalin surat sinkronisasi.".to_string())?;
+                merged_count += 1;
+            }
         }
 
         Ok(merged_count)
@@ -2368,9 +3157,31 @@ fn spawn_lan_server_inner(
         .ok_or_else(|| "Gagal membaca port server HTTP lokal.".to_string())?;
 
     let ips = detect_lan_ips();
+    let device_name = resolve_device_name();
+    let pairing_code = if session.assessment_type == "SYNC" {
+        generate_pairing_code_6()?
+    } else {
+        String::new()
+    };
     let server = Arc::new(server);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let submission_count = Arc::new(AtomicUsize::new(0));
+
+    let discovery_worker = if session.assessment_type == "SYNC" {
+        let beacon = SyncDiscoveryBeacon {
+            proto: "SIGURUBK_SYNC_V1".to_string(),
+            device_name: device_name.clone(),
+            school_name: session.school_name.clone(),
+            port,
+            server_pk: server_pk_b64.clone(),
+            code_hash: hash_pairing_code(&pairing_code),
+        };
+        serde_json::to_vec(&beacon)
+            .ok()
+            .and_then(|bytes| spawn_sync_discovery_worker(bytes, ips.clone(), Arc::clone(&stop_flag)))
+    } else {
+        None
+    };
 
     let worker_server = Arc::clone(&server);
     let worker_stop = Arc::clone(&stop_flag);
@@ -2398,12 +3209,15 @@ fn spawn_lan_server_inner(
     Ok(RunningServer {
         port,
         server_pk: server_pk_b64,
+        pairing_code,
+        device_name,
         session_meta: session,
         ips,
         stop_flag,
         submission_count,
         server,
         worker: Some(worker),
+        discovery_worker,
     })
 }
 
@@ -3050,5 +3864,86 @@ mod tests {
         assert_eq!(peer_students, 2);
         assert_eq!(host_beh, 1);
         assert_eq!(peer_coun, 1);
+        let peer_coun_synced: String = peer_conn
+            .query_row("SELECT synced_at FROM counseling_records LIMIT 1;", [], |r| r.get(0))
+            .unwrap();
+        assert!(!peer_coun_synced.trim().is_empty());
+    }
+
+    #[test]
+    fn pairing_code_generation_hashing_and_sociometry_inbox_guestbook_upsert_work() {
+        let code = generate_pairing_code_6().unwrap();
+        assert_eq!(code.len(), 6);
+        assert!(code.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(hash_pairing_code(&code), hash_pairing_code(&format!(" {code} ")));
+        assert_ne!(hash_pairing_code("123456"), hash_pairing_code("654321"));
+
+        let host_dir = TempDirGuard::new("sync_multi_host");
+        let peer_dir = TempDirGuard::new("sync_multi_peer");
+        let mut host_slot: Option<Connection> = None;
+        let mut peer_slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut host_slot, &DbPaths::from_dir(&host_dir.0), "123456".to_string()).unwrap();
+        setup_pin_with_paths(&mut peer_slot, &DbPaths::from_dir(&peer_dir.0), "123456".to_string()).unwrap();
+        let host_conn = host_slot.take().unwrap();
+        let peer_conn = peer_slot.take().unwrap();
+
+        peer_conn
+            .execute(
+                "INSERT INTO students (nisn, full_name, gender, class_name, grade_level, cohort_year, status, updated_at)
+                 VALUES ('888001', 'Sinta Satu', 'P', 'X-A', 'X', '2026', 'Aktif', '2026-10-01 08:00:00');",
+                [],
+            )
+            .unwrap();
+        let s1 = peer_conn.last_insert_rowid();
+        peer_conn
+            .execute(
+                "INSERT INTO students (nisn, full_name, gender, class_name, grade_level, cohort_year, status, updated_at)
+                 VALUES ('888002', 'Bima Dua', 'L', 'X-A', 'X', '2026', 'Aktif', '2026-10-01 08:00:00');",
+                [],
+            )
+            .unwrap();
+        let s2 = peer_conn.last_insert_rowid();
+
+        let choices_json = json!([{
+            "studentId": s1,
+            "chosenIds": [s2],
+            "rejectedIds": [],
+            "positiveReason": "Kompak",
+            "negativeReason": "",
+            "submittedAt": "2026-10-02 09:00:00"
+        }])
+        .to_string();
+        peer_conn
+            .execute(
+                "INSERT INTO sociometry_sessions (academic_year, class_name, criteria_question, max_choices, choices_json, created_at)
+                 VALUES ('2026/2027', 'X-A', 'Teman belajar kelompok', 2, ?1, '2026-10-02 09:00:00');",
+                [choices_json],
+            )
+            .unwrap();
+        peer_conn
+            .execute(
+                "INSERT INTO student_inbox (student_name, class_name, nisn, category, message, urgency, reported_at, status, created_at)
+                 VALUES ('Sinta Satu', 'X-A', '888001', 'Akademik', 'Butuh bimbingan belajar', 'Sedang', '2026-10-02 09:10:00', 'Baru', '2026-10-02 09:10:00');",
+                [],
+            )
+            .unwrap();
+        peer_conn
+            .execute(
+                "INSERT INTO guest_book (visit_date, visitor_name, visitor_role, related_student_id, purpose, follow_up)
+                 VALUES ('2026-10-03', 'Ibu Sinta', 'Orang Tua', ?1, 'Konsultasi nilai', 'Sudah dijelaskan');",
+                [s1],
+            )
+            .unwrap();
+
+        let delta = extract_sync_delta_from_conn(&peer_conn, "").unwrap();
+        let first_merged = apply_sync_delta_to_conn(&host_conn, &delta).unwrap();
+        assert!(first_merged >= 5);
+        // Sinkronisasi ulang dengan data persis sama harus skip semua tanpa menambah baris
+        let second_merged = apply_sync_delta_to_conn(&host_conn, &delta).unwrap();
+        assert_eq!(second_merged, 0);
+
+        assert_eq!(host_conn.query_row::<i64, _, _>("SELECT count(*) FROM sociometry_sessions;", [], |r| r.get(0)).unwrap(), 1);
+        assert_eq!(host_conn.query_row::<i64, _, _>("SELECT count(*) FROM student_inbox;", [], |r| r.get(0)).unwrap(), 1);
+        assert_eq!(host_conn.query_row::<i64, _, _>("SELECT count(*) FROM guest_book;", [], |r| r.get(0)).unwrap(), 1);
     }
 }

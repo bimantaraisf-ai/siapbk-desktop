@@ -1417,19 +1417,26 @@ export function aggregateLapelprog(input: {
       ? dateStr.startsWith(input.monthKey)
       : isDateInAcademicSemester(dateStr, input.academicYear, input.semester);
 
-  const filteredRpl = input.rplDocuments.filter((doc) =>
-    input.mode === 'Bulanan'
-      ? doc.created_at.startsWith(input.monthKey)
-      : doc.academic_year === input.academicYear && doc.semester === input.semester,
-  );
+  const filteredRpl = input.rplDocuments.filter((doc) => {
+    const realizedOrCreated = (doc.tanggal_realisasi ?? '').trim() || doc.created_at;
+    if (input.mode === 'Bulanan') {
+      return realizedOrCreated.startsWith(input.monthKey);
+    }
+    return doc.academic_year === input.academicYear && doc.semester === input.semester;
+  });
   const filteredCounseling = input.counselingRecords.filter((c) => matchDate(c.session_date));
   const filteredVisits = input.homeVisits.filter((h) => matchDate(h.visit_date));
   const filteredBehavior = input.behaviorLogs.filter((b) => matchDate(b.log_date));
   const filteredGuests = input.guestBook.filter((g) => matchDate(g.visit_date));
 
-  const klasikalRpl = filteredRpl.filter(
-    (r) => r.service_component === 'Layanan Dasar' || r.service_component === 'Perencanaan Individual',
-  ).length;
+  const klasikalRpl = filteredRpl.filter((r) => {
+    const comp = (r.komponen_pop ?? '').trim() || r.service_component;
+    return (
+      comp === 'Layanan Dasar' ||
+      comp === 'Perencanaan Individual' ||
+      comp === 'Peminatan & Perencanaan Individual'
+    );
+  }).length;
   const responsifDukunganRpl = filteredRpl.length - klasikalRpl;
 
   const countCounseling = (type: CounselingRecord['service_type']) =>
@@ -1730,4 +1737,320 @@ export function resolveStudentMatch(
   }
 
   return { kind: 'unmatched' };
+}
+
+// ---------- FASE 4: AKPD Dual Metrics, POP BK Allocation & 5-Diagram Analytics ----------
+
+export function formatIdPercent(value: number): string {
+  const safe = Number.isFinite(value) ? Math.max(0, Math.round(value * 10) / 10) : 0;
+  return `${String(safe).replace('.', ',')}%`;
+}
+
+export function formatAkpdAffectedLabel(count: number, totalStudents: number, pct?: number): string {
+  const resolvedPct =
+    pct !== undefined
+      ? pct
+      : totalStudents > 0
+        ? Math.round((count / totalStudents) * 1000) / 10
+        : 0;
+  return `${count} / ${totalStudents} siswa (${formatIdPercent(resolvedPct)})`;
+}
+
+export function formatAkpdPopWeightLabel(
+  checkedCount: number,
+  totalYesCount: number,
+  opts?: { relativeWeight?: number; suggestedRpl?: number; targetRplCount?: number },
+): string {
+  const weight =
+    opts?.relativeWeight !== undefined
+      ? opts.relativeWeight
+      : totalYesCount > 0
+        ? Math.round((checkedCount / totalYesCount) * 1000) / 10
+        : 0;
+  const base = `${checkedCount} / ${totalYesCount} pilihan (${formatIdPercent(weight)})`;
+  if (opts?.suggestedRpl !== undefined && opts?.targetRplCount !== undefined) {
+    return `${base} • Saran alokasi: ${opts.suggestedRpl} dari ${opts.targetRplCount} RPL`;
+  }
+  return base;
+}
+
+export interface AkpdPopDomainAllocation {
+  domain: ServiceDomain;
+  totalChecked: number;
+  maxPossible: number;
+  relativeWeight: number;
+  intensityPercent: number;
+  affectedStudentsCount: number;
+  affectedStudentsPercent: number;
+  avgItemsPerStudent: number;
+  suggestedRpl: number;
+}
+
+export function computePopBkRplAllocations(
+  stats: Array<{ domain: ServiceDomain; totalChecked: number }>,
+  targetRplCount: number,
+): Record<ServiceDomain, number> {
+  const safeTarget = Math.max(0, Math.min(200, Math.round(targetRplCount || 0)));
+  const out: Record<ServiceDomain, number> = { Pribadi: 0, Sosial: 0, Belajar: 0, Karier: 0 };
+  const totalYes = stats.reduce((s, d) => s + Math.max(0, d.totalChecked), 0);
+  if (safeTarget === 0 || totalYes === 0) return out;
+
+  const exacts = AKPD_SERVICE_DOMAINS.map((domain) => {
+    const val = Math.max(0, stats.find((d) => d.domain === domain)?.totalChecked ?? 0);
+    const exact = (val / totalYes) * safeTarget;
+    const floorVal = Math.floor(exact);
+    return { domain, floorVal, rem: exact - floorVal, raw: val };
+  });
+
+  let remaining = safeTarget - exacts.reduce((s, x) => s + x.floorVal, 0);
+  for (const x of exacts) out[x.domain] = x.floorVal;
+  exacts
+    .slice()
+    .sort((a, b) => b.rem - a.rem || b.raw - a.raw)
+    .forEach((x) => {
+      if (remaining > 0) {
+        out[x.domain] += 1;
+        remaining -= 1;
+      }
+    });
+  return out;
+}
+
+export interface AkpdClassDomainMetric {
+  totalChecked: number;
+  affectedCount: number;
+  affectedPercent: number;
+  avgItems: number;
+  relativeWeight: number;
+}
+
+export interface AkpdClassProfileRow {
+  className: string;
+  respondentCount: number;
+  totalYesCount: number;
+  domains: Record<ServiceDomain, AkpdClassDomainMetric>;
+  Pribadi_avg: number;
+  Sosial_avg: number;
+  Belajar_avg: number;
+  Karier_avg: number;
+  Pribadi_pct: number;
+  Sosial_pct: number;
+  Belajar_pct: number;
+  Karier_pct: number;
+}
+
+export interface AkpdTopicHeatmapRow {
+  topic: AkpdTopicRank;
+  cells: Record<string, { count: number; total: number; percent: number }>;
+}
+
+export type AkpdStudentPriorityLevel = 'Tinggi' | 'Sedang' | 'Rendah';
+
+export interface AkpdStudentRankingRow {
+  student: Student;
+  checkedCount: number;
+  totalQuestions: number;
+  percentage: number;
+  criticalCount: number;
+  criticalLabels: string[];
+  domainCounts: Record<ServiceDomain, number>;
+  topDomains: ServiceDomain[];
+  priorityLevel: AkpdStudentPriorityLevel;
+}
+
+export interface AkpdDashboardAnalysis {
+  base: AkpdClassAnalysis;
+  respondentCount: number;
+  totalYesCount: number;
+  questionCount: number;
+  targetRplCount: number;
+  domainBreakdown: AkpdPopDomainAllocation[];
+  top10Topics: AkpdTopicRank[];
+  classProfiles: AkpdClassProfileRow[];
+  heatmapTopTopics: AkpdTopicHeatmapRow[];
+  studentRankings: AkpdStudentRankingRow[];
+}
+
+export function analyzeAkpdDashboard(input: {
+  questions: AkpdQuestionRow[];
+  responses: AkpdResponse[];
+  students: Student[];
+  targetRplCount?: number;
+}): AkpdDashboardAnalysis {
+  const { questions, responses, students } = input;
+  const targetRplCount = Math.max(1, Math.min(200, Math.round(input.targetRplCount ?? 24)));
+  const base = analyzeAkpdClass(questions, responses);
+  const questionById = new Map(questions.map((q) => [q.id, q]));
+  const studentById = new Map(students.map((s) => [s.id, s]));
+
+  // Parse each response once for domain-affected counts, class aggregation, and student rankings
+  const domainAffectedTotal: Record<ServiceDomain, number> = {
+    Pribadi: 0,
+    Sosial: 0,
+    Belajar: 0,
+    Karier: 0,
+  };
+  const parsedByResp = responses.map((resp) => {
+    let checkedSet = new Set<string>();
+    try {
+      const arr = JSON.parse(resp.answers_json);
+      if (Array.isArray(arr)) {
+        checkedSet = new Set(arr.map(String).filter((id) => questionById.has(id)));
+      }
+    } catch {
+      checkedSet = new Set<string>();
+    }
+    const domainCounts: Record<ServiceDomain, number> = {
+      Pribadi: 0,
+      Sosial: 0,
+      Belajar: 0,
+      Karier: 0,
+    };
+    const criticalLabels: string[] = [];
+    for (const qid of checkedSet) {
+      const q = questionById.get(qid);
+      if (!q) continue;
+      domainCounts[q.domain] += 1;
+      if (q.is_critical === 1) {
+        criticalLabels.push(`#${q.item_number} ${q.default_rpl_topic}`);
+      }
+    }
+    for (const d of AKPD_SERVICE_DOMAINS) {
+      if (domainCounts[d] > 0) domainAffectedTotal[d] += 1;
+    }
+    return {
+      resp,
+      student: studentById.get(resp.student_id),
+      checkedSet,
+      domainCounts,
+      criticalLabels,
+    };
+  });
+
+  const allocations = computePopBkRplAllocations(base.domainStats, targetRplCount);
+  const respondentCount = base.respondentCount;
+  const domainBreakdown: AkpdPopDomainAllocation[] = base.domainStats.map((d) => {
+    const affectedStudentsCount = domainAffectedTotal[d.domain];
+    return {
+      domain: d.domain,
+      totalChecked: d.totalChecked,
+      maxPossible: d.maxPossible,
+      relativeWeight: d.relativeWeight,
+      intensityPercent: d.percentage,
+      affectedStudentsCount,
+      affectedStudentsPercent:
+        respondentCount > 0 ? Math.round((affectedStudentsCount / respondentCount) * 1000) / 10 : 0,
+      avgItemsPerStudent:
+        respondentCount > 0 ? Math.round((d.totalChecked / respondentCount) * 10) / 10 : 0,
+      suggestedRpl: allocations[d.domain],
+    };
+  });
+
+  // Per-class profiles (Diagram 3 & Diagram 4)
+  const byClass = new Map<string, typeof parsedByResp>();
+  for (const row of parsedByResp) {
+    const cls = row.student?.class_name?.trim() || 'Tanpa Kelas';
+    const arr = byClass.get(cls) ?? [];
+    arr.push(row);
+    byClass.set(cls, arr);
+  }
+  const sortedClassNames = Array.from(byClass.keys()).sort((a, b) =>
+    a.localeCompare(b, 'id', { numeric: true }),
+  );
+  const classProfiles: AkpdClassProfileRow[] = sortedClassNames.map((className) => {
+    const rows = byClass.get(className) ?? [];
+    const clsN = rows.length;
+    const clsTotalYes = rows.reduce((s, r) => s + r.checkedSet.size, 0);
+    const domains = {} as Record<ServiceDomain, AkpdClassDomainMetric>;
+    for (const d of AKPD_SERVICE_DOMAINS) {
+      const totalChecked = rows.reduce((s, r) => s + r.domainCounts[d], 0);
+      const affectedCount = rows.filter((r) => r.domainCounts[d] > 0).length;
+      domains[d] = {
+        totalChecked,
+        affectedCount,
+        affectedPercent: clsN > 0 ? Math.round((affectedCount / clsN) * 1000) / 10 : 0,
+        avgItems: clsN > 0 ? Math.round((totalChecked / clsN) * 10) / 10 : 0,
+        relativeWeight: clsTotalYes > 0 ? Math.round((totalChecked / clsTotalYes) * 1000) / 10 : 0,
+      };
+    }
+    return {
+      className,
+      respondentCount: clsN,
+      totalYesCount: clsTotalYes,
+      domains,
+      Pribadi_avg: domains.Pribadi.avgItems,
+      Sosial_avg: domains.Sosial.avgItems,
+      Belajar_avg: domains.Belajar.avgItems,
+      Karier_avg: domains.Karier.avgItems,
+      Pribadi_pct: domains.Pribadi.affectedPercent,
+      Sosial_pct: domains.Sosial.affectedPercent,
+      Belajar_pct: domains.Belajar.affectedPercent,
+      Karier_pct: domains.Karier.affectedPercent,
+    };
+  });
+
+  // Diagram 4 alt matrix: Top 8 Topics x Classes
+  const top8 = base.rankedTopics.slice(0, 8);
+  const heatmapTopTopics: AkpdTopicHeatmapRow[] = top8.map((topic) => {
+    const cells: Record<string, { count: number; total: number; percent: number }> = {};
+    for (const clsName of sortedClassNames) {
+      const rows = byClass.get(clsName) ?? [];
+      const total = rows.length;
+      const count = rows.filter((r) => r.checkedSet.has(topic.questionId)).length;
+      cells[clsName] = {
+        count,
+        total,
+        percent: total > 0 ? Math.round((count / total) * 1000) / 10 : 0,
+      };
+    }
+    return { topic, cells };
+  });
+
+  // Diagram 5: Student ranking
+  const qCount = questions.length;
+  const studentRankings: AkpdStudentRankingRow[] = parsedByResp
+    .filter((r): r is typeof r & { student: Student } => Boolean(r.student))
+    .map((r) => {
+      const checkedCount = r.checkedSet.size;
+      const percentage = qCount > 0 ? Math.round((checkedCount / qCount) * 1000) / 10 : 0;
+      const criticalCount = r.criticalLabels.length;
+      const maxD = Math.max(0, ...AKPD_SERVICE_DOMAINS.map((d) => r.domainCounts[d]));
+      const topDomains = maxD > 0 ? AKPD_SERVICE_DOMAINS.filter((d) => r.domainCounts[d] === maxD) : [];
+      const priorityLevel: AkpdStudentPriorityLevel =
+        criticalCount > 0 || percentage >= 36
+          ? 'Tinggi'
+          : percentage >= 20
+            ? 'Sedang'
+            : 'Rendah';
+      return {
+        student: r.student,
+        checkedCount,
+        totalQuestions: qCount,
+        percentage,
+        criticalCount,
+        criticalLabels: r.criticalLabels,
+        domainCounts: r.domainCounts,
+        topDomains,
+        priorityLevel,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.criticalCount - a.criticalCount ||
+        b.checkedCount - a.checkedCount ||
+        a.student.full_name.localeCompare(b.student.full_name, 'id'),
+    );
+
+  return {
+    base,
+    respondentCount,
+    totalYesCount: base.totalYesCount,
+    questionCount: qCount,
+    targetRplCount,
+    domainBreakdown,
+    top10Topics: base.rankedTopics.slice(0, 10),
+    classProfiles,
+    heatmapTopTopics,
+    studentRankings,
+  };
 }

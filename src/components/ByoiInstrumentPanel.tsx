@@ -47,7 +47,7 @@ import type {
   OtherAssessment,
   Student,
 } from '../types/models';
-import { Card, StatusBadge, btnDanger, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
+import { Card, StatusBadge, SyncedNewBadge, btnDanger, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
 
 type SubMode = 'bank' | 'ljd' | 'recap';
 
@@ -1224,9 +1224,12 @@ export function ByoiInstrumentPanel({
                   return (
                     <div key={a.id} className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <strong className="text-[#0F172A]">
-                          {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : `Siswa #${a.student_id}`}
-                        </strong>
+                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                          <strong className="text-[#0F172A]">
+                            {st ? formatStudentOptionLabel(st, duplicateNameClassSet) : `Siswa #${a.student_id}`}
+                          </strong>
+                          <SyncedNewBadge syncedAt={a.synced_at} />
+                        </span>
                         <span className="font-mono text-[10px] text-[#64748B]">{a.taken_at.slice(0, 10)}</span>
                       </div>
                       <p className="mt-1 font-medium text-[#0F766E]">{a.result_summary}</p>

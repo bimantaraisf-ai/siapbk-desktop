@@ -1,0 +1,11 @@
+{
+    "platforms":  {
+                      "windows-x86_64":  {
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYml1NmQ2WTJPUnQ3V1RKS0dkKzlsNW5FTDJDNDRPL2pkREdtUm9Sem50L1VRekV0Y1VDcytqQ0FFcjF3L2x6NnJ2RldUS2lzd1RrbGYrTm9XV0JtN0FnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTM2NTI4CWZpbGU6U0kgR3VydSBCS18wLjEuMl94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjIKbzExNGp4QXh5NXVTRUwzcmpuQjBUSmlCaUh3R1FtNUw0M2NZYWhqUm1OQjV4OGwvQTR0dGpuME52VzRrUHRKYjhqcjY5WGE1VDN4aXdZTU4rZE1XQkE9PQo=",
+                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.1.2/SI.Guru.BK_0.1.2_x64-setup.exe"
+                                         }
+                  },
+    "pub_date":  "2026-11-29T07.17.00Z",
+    "version":  "0.1.2",
+    "notes":  "Uji coba pembaruan otomatis SI Guru BK ke versi 0.1.2."
+}

@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS students (
   status TEXT NOT NULL DEFAULT 'Aktif',
   intervention_status TEXT NOT NULL DEFAULT 'none',
   intervention_updated_at TEXT NOT NULL DEFAULT '',
+  synced_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -75,7 +76,8 @@ CREATE TABLE IF NOT EXISTS akpd_responses (
   score_sosial INTEGER NOT NULL DEFAULT 0,
   score_belajar INTEGER NOT NULL DEFAULT 0,
   score_karier INTEGER NOT NULL DEFAULT 0,
-  submitted_at TEXT NOT NULL DEFAULT (datetime('now'))
+  submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
+  synced_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_akpd_year_student
@@ -92,6 +94,7 @@ CREATE TABLE IF NOT EXISTS sociometry_sessions (
   negative_criteria TEXT NOT NULL DEFAULT '',
   max_negative INTEGER NOT NULL DEFAULT 1,
   choices_json TEXT NOT NULL DEFAULT '[]',
+  synced_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -104,7 +107,8 @@ CREATE TABLE IF NOT EXISTS other_assessments (
   assessment_type TEXT NOT NULL,
   result_summary TEXT NOT NULL,
   detail_json TEXT NOT NULL DEFAULT '{}',
-  taken_at TEXT NOT NULL DEFAULT (datetime('now'))
+  taken_at TEXT NOT NULL DEFAULT (datetime('now')),
+  synced_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_other_assessments_student
@@ -141,9 +145,10 @@ CREATE INDEX IF NOT EXISTS idx_custom_items_inst
 CREATE TABLE IF NOT EXISTS rpl_documents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   academic_year TEXT NOT NULL,
-  semester TEXT NOT NULL,
+  semester TEXT NOT NULL DEFAULT '',
   target_class TEXT NOT NULL,
   service_component TEXT NOT NULL,
+  komponen_pop TEXT NOT NULL DEFAULT 'Layanan Dasar',
   service_domain TEXT NOT NULL,
   topic TEXT NOT NULL,
   skkpd_goal TEXT NOT NULL,
@@ -153,11 +158,21 @@ CREATE TABLE IF NOT EXISTS rpl_documents (
   steps_json TEXT NOT NULL DEFAULT '{}',
   lkpd_text TEXT NOT NULL DEFAULT '',
   evaluation_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'draft',
+  tanggal_rencana TEXT,
+  waktu_mulai TEXT,
+  waktu_selesai TEXT,
+  tanggal_realisasi TEXT,
+  catatan_evaluasi TEXT,
+  google_event_id TEXT,
+  last_synced_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_rpl_period
   ON rpl_documents(academic_year, semester);
+CREATE INDEX IF NOT EXISTS idx_rpl_status
+  ON rpl_documents(status, tanggal_rencana);
 
 CREATE TABLE IF NOT EXISTS counseling_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -171,7 +186,8 @@ CREATE TABLE IF NOT EXISTS counseling_records (
   counseling_approach TEXT NOT NULL DEFAULT '',
   summary TEXT NOT NULL DEFAULT '',
   follow_up_plan TEXT NOT NULL DEFAULT '',
-  next_session_date TEXT NOT NULL DEFAULT ''
+  next_session_date TEXT NOT NULL DEFAULT '',
+  synced_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS student_inbox (
@@ -187,6 +203,7 @@ CREATE TABLE IF NOT EXISTS student_inbox (
   reported_at TEXT NOT NULL DEFAULT '',
   preferred_time TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'Baru',
+  synced_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -197,7 +214,8 @@ CREATE TABLE IF NOT EXISTS behavior_logs (
   category TEXT NOT NULL,
   description TEXT NOT NULL,
   points INTEGER NOT NULL DEFAULT 0,
-  action_taken TEXT NOT NULL DEFAULT ''
+  action_taken TEXT NOT NULL DEFAULT '',
+  synced_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS home_visits (
@@ -208,7 +226,8 @@ CREATE TABLE IF NOT EXISTS home_visits (
   family_condition TEXT NOT NULL DEFAULT '',
   findings TEXT NOT NULL DEFAULT '',
   agreement TEXT NOT NULL DEFAULT '',
-  photo_path TEXT NOT NULL DEFAULT ''
+  photo_path TEXT NOT NULL DEFAULT '',
+  synced_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS guest_book (
@@ -218,7 +237,8 @@ CREATE TABLE IF NOT EXISTS guest_book (
   visitor_role TEXT NOT NULL,
   related_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
   purpose TEXT NOT NULL DEFAULT '',
-  follow_up TEXT NOT NULL DEFAULT ''
+  follow_up TEXT NOT NULL DEFAULT '',
+  synced_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS generated_letters (
@@ -227,5 +247,53 @@ CREATE TABLE IF NOT EXISTS generated_letters (
   letter_type TEXT NOT NULL,
   student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
   issue_date TEXT NOT NULL,
-  content_json TEXT NOT NULL DEFAULT '{}'
+  content_json TEXT NOT NULL DEFAULT '{}',
+  synced_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS calendar_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'umum',
+  source_table TEXT NOT NULL DEFAULT '',
+  source_id INTEGER,
+  start_at TEXT NOT NULL,
+  end_at TEXT NOT NULL DEFAULT '',
+  all_day INTEGER NOT NULL DEFAULT 0,
+  location TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'terjadwal',
+  google_event_id TEXT,
+  external_uid TEXT NOT NULL DEFAULT '',
+  sync_status TEXT NOT NULL DEFAULT 'local_only',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_events_start
+  ON calendar_events(start_at);
+CREATE INDEX IF NOT EXISTS idx_calendar_events_source
+  ON calendar_events(source_table, source_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external_uid
+  ON calendar_events(external_uid)
+  WHERE trim(external_uid) <> '';
+
+CREATE TABLE IF NOT EXISTS calendar_integrations (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  mode TEXT NOT NULL DEFAULT 'none',
+  credential_source TEXT NOT NULL DEFAULT 'env',
+  credential_url TEXT NOT NULL DEFAULT '',
+  credential_json TEXT NOT NULL DEFAULT '',
+  client_id TEXT NOT NULL DEFAULT '',
+  client_secret TEXT NOT NULL DEFAULT '',
+  calendar_id TEXT NOT NULL DEFAULT 'primary',
+  ical_url TEXT NOT NULL DEFAULT '',
+  oauth_tokens_enc TEXT NOT NULL DEFAULT '',
+  account_email TEXT NOT NULL DEFAULT '',
+  connected INTEGER NOT NULL DEFAULT 0,
+  auto_sync_enabled INTEGER NOT NULL DEFAULT 0,
+  last_sync_at TEXT NOT NULL DEFAULT '',
+  last_sync_error TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+INSERT OR IGNORE INTO calendar_integrations (id) VALUES (1);

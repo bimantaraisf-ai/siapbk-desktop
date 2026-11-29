@@ -1,7 +1,7 @@
 [package]
 name = "si-guru-bk"
-version = "0.1.0"
-description = "SI Guru BK — Sistem Informasi Guru BK"
+version = "0.1.2"
+description = "SI Guru BK â€” Sistem Informasi Guru BK"
 authors = ["you"]
 edition = "2024"
 
@@ -52,3 +52,4 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+

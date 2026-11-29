@@ -18,9 +18,11 @@ import type {
   HomeVisit,
   OfficialLetterType,
   OtherAssessment,
+  PopBkComponent,
   RplDocument,
   RplEvaluation,
   RplSteps,
+  RplTrackerStatus,
   SchoolSettings,
   SociometryChoice,
   SociometrySession,
@@ -654,6 +656,22 @@ export async function deleteCustomInstrument(db: SqlExecutor, instrumentId: stri
   await db.execute('DELETE FROM custom_instruments WHERE id = $1;', [instrumentId]);
 }
 
+export function toPopBkComponent(raw: string): PopBkComponent {
+  const lower = raw.trim().toLowerCase();
+  if (lower.includes('perencanaan') || lower.includes('peminatan')) {
+    return 'Peminatan & Perencanaan Individual';
+  }
+  if (lower.includes('responsif')) return 'Layanan Responsif';
+  if (lower.includes('dukungan')) return 'Dukungan Sistem';
+  return 'Layanan Dasar';
+}
+
+function toLegacyEvalStatus(status: RplTrackerStatus): RplEvaluation['status'] {
+  if (status === 'terlaksana') return 'Terlaksana';
+  if (status === 'tertunda') return 'Perlu Perbaikan';
+  return 'Direncanakan';
+}
+
 export async function listRplDocuments(db: SqlExecutor): Promise<RplDocument[]> {
   return db.select<RplDocument[]>('SELECT * FROM rpl_documents ORDER BY created_at DESC, id DESC;');
 }
@@ -666,6 +684,7 @@ export async function saveRplDocument(
     semester: 'Ganjil' | 'Genap';
     target_class: string;
     service_component: ServiceComponent;
+    komponen_pop?: PopBkComponent | string;
     service_domain: ServiceDomain;
     topic: string;
     skkpd_goal: string;
@@ -675,20 +694,53 @@ export async function saveRplDocument(
     steps: RplSteps;
     lkpd_text: string;
     evaluation: RplEvaluation;
+    status?: RplTrackerStatus;
+    tanggal_rencana?: string | null;
+    waktu_mulai?: string | null;
+    waktu_selesai?: string | null;
+    tanggal_realisasi?: string | null;
+    catatan_evaluasi?: string | null;
   },
 ): Promise<number> {
+  const komponenPop = toPopBkComponent(input.komponen_pop || input.service_component);
+  const planDate = (input.tanggal_rencana ?? '').trim() || null;
+  const startTime = (input.waktu_mulai ?? '').trim() || null;
+  const endTime = (input.waktu_selesai ?? '').trim() || null;
+  const realizedDate = (input.tanggal_realisasi ?? '').trim() || null;
+  const status: RplTrackerStatus =
+    input.status ??
+    (input.evaluation.status === 'Terlaksana'
+      ? 'terlaksana'
+      : input.evaluation.status === 'Perlu Perbaikan'
+        ? 'tertunda'
+        : planDate
+          ? 'terjadwal'
+          : 'draft');
+  const catatanEvaluasi =
+    (input.catatan_evaluasi ?? '').trim() ||
+    (input.evaluation.revisionNote ?? '').trim() ||
+    null;
+  const syncedEval: RplEvaluation = {
+    ...input.evaluation,
+    status: toLegacyEvalStatus(status),
+    revisionNote: catatanEvaluasi ?? input.evaluation.revisionNote ?? '',
+  };
+
   if (input.id) {
     await db.execute(
       `UPDATE rpl_documents SET
         academic_year = $1, semester = $2, target_class = $3, service_component = $4,
-        service_domain = $5, topic = $6, skkpd_goal = $7, purpose = $8,
-        method = $9, media = $10, steps_json = $11, lkpd_text = $12, evaluation_json = $13
-      WHERE id = $14;`,
+        komponen_pop = $5, service_domain = $6, topic = $7, skkpd_goal = $8, purpose = $9,
+        method = $10, media = $11, steps_json = $12, lkpd_text = $13, evaluation_json = $14,
+        status = $15, tanggal_rencana = $16, waktu_mulai = $17, waktu_selesai = $18,
+        tanggal_realisasi = $19, catatan_evaluasi = $20, last_synced_at = ''
+      WHERE id = $21;`,
       [
         input.academic_year,
         input.semester,
         input.target_class,
         input.service_component,
+        komponenPop,
         input.service_domain,
         input.topic,
         input.skkpd_goal,
@@ -697,7 +749,13 @@ export async function saveRplDocument(
         input.media,
         JSON.stringify(input.steps),
         input.lkpd_text,
-        JSON.stringify(input.evaluation),
+        JSON.stringify(syncedEval),
+        status,
+        planDate,
+        startTime,
+        endTime,
+        realizedDate,
+        catatanEvaluasi,
         input.id,
       ],
     );
@@ -706,14 +764,16 @@ export async function saveRplDocument(
 
   const res = await db.execute(
     `INSERT INTO rpl_documents (
-      academic_year, semester, target_class, service_component, service_domain,
-      topic, skkpd_goal, purpose, method, media, steps_json, lkpd_text, evaluation_json
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13);`,
+      academic_year, semester, target_class, service_component, komponen_pop, service_domain,
+      topic, skkpd_goal, purpose, method, media, steps_json, lkpd_text, evaluation_json,
+      status, tanggal_rencana, waktu_mulai, waktu_selesai, tanggal_realisasi, catatan_evaluasi
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20);`,
     [
       input.academic_year,
       input.semester,
       input.target_class,
       input.service_component,
+      komponenPop,
       input.service_domain,
       input.topic,
       input.skkpd_goal,
@@ -722,7 +782,13 @@ export async function saveRplDocument(
       input.media,
       JSON.stringify(input.steps),
       input.lkpd_text,
-      JSON.stringify(input.evaluation),
+      JSON.stringify(syncedEval),
+      status,
+      planDate,
+      startTime,
+      endTime,
+      realizedDate,
+      catatanEvaluasi,
     ],
   );
   return res.lastInsertId ?? 0;
@@ -1118,6 +1184,8 @@ const BACKUP_TABLES = [
   'home_visits',
   'guest_book',
   'generated_letters',
+  'calendar_events',
+  'calendar_integrations',
 ] as const;
 
 export type BackupSnapshot = {

@@ -5,6 +5,7 @@ export type NavKey =
   | 'siswa'
   | 'asesmen'
   | 'program'
+  | 'kalender'
   | 'layanan'
   | 'persuratan'
   | 'laporan'
@@ -62,6 +63,7 @@ export interface Student {
   status: 'Aktif' | 'Lulus' | 'Pindah';
   intervention_status?: StudentInterventionStatus;
   intervention_updated_at?: string;
+  synced_at?: string;
   created_at?: string;
   updated_at?: string;
 }
@@ -91,6 +93,7 @@ export interface AkpdResponse {
   score_belajar: number;
   score_karier: number;
   submitted_at: string;
+  synced_at?: string;
 }
 
 export interface SociometryChoice {
@@ -113,6 +116,7 @@ export interface SociometrySession {
   negative_criteria?: string;
   max_negative?: number;
   choices_json: string;
+  synced_at?: string;
   created_at: string;
 }
 
@@ -123,6 +127,7 @@ export interface OtherAssessment {
   result_summary: string;
   detail_json: string;
   taken_at: string;
+  synced_at?: string;
 }
 
 export interface CustomInstrumentRow {
@@ -150,6 +155,14 @@ export interface CustomInstrumentItemRow {
   option_c_label: string;
 }
 
+export type RplTrackerStatus = 'draft' | 'terjadwal' | 'terlaksana' | 'tertunda';
+
+export type PopBkComponent =
+  | 'Layanan Dasar'
+  | 'Peminatan & Perencanaan Individual'
+  | 'Layanan Responsif'
+  | 'Dukungan Sistem';
+
 export interface RplSteps {
   apersepsi: string;
   inti: string;
@@ -170,6 +183,7 @@ export interface RplDocument {
   semester: 'Ganjil' | 'Genap';
   target_class: string;
   service_component: ServiceComponent;
+  komponen_pop?: PopBkComponent | string;
   service_domain: ServiceDomain;
   topic: string;
   skkpd_goal: string;
@@ -179,7 +193,89 @@ export interface RplDocument {
   steps_json: string;
   lkpd_text: string;
   evaluation_json: string;
+  status?: RplTrackerStatus;
+  tanggal_rencana?: string | null;
+  waktu_mulai?: string | null;
+  waktu_selesai?: string | null;
+  tanggal_realisasi?: string | null;
+  catatan_evaluasi?: string | null;
+  google_event_id?: string | null;
+  last_synced_at?: string | null;
   created_at: string;
+}
+
+export interface TrackerBucketStat {
+  key: string;
+  label: string;
+  total: number;
+  terlaksana: number;
+  terjadwal: number;
+  draft: number;
+  tertunda: number;
+  percent: number;
+}
+
+export interface RplTrackerStats {
+  total: number;
+  terlaksana: number;
+  terjadwal: number;
+  draft: number;
+  tertunda: number;
+  completionPercent: number;
+  byComponent: TrackerBucketStat[];
+  byDomain: TrackerBucketStat[];
+}
+
+export type CalendarCategory = 'rpl' | 'layanan' | 'asesmen' | 'umum';
+export type CalendarSyncStatus = 'local_only' | 'synced' | 'pending_push' | 'error' | 'pending_delete';
+export type CalendarIntegrationMode = 'oauth_credential' | 'ical_link' | 'none';
+export type CalendarCredentialSource = 'env' | 'url' | 'json' | 'manual';
+
+export interface CalendarScheduleItem {
+  uidKey: string;
+  id: number | null;
+  title: string;
+  description: string;
+  category: CalendarCategory;
+  sourceTable: string;
+  sourceId: number | null;
+  startAt: string;
+  endAt: string;
+  allDay: boolean;
+  location: string;
+  status: string;
+  googleEventId: string | null;
+  syncStatus: CalendarSyncStatus;
+  updatedAt: string;
+  isExternalGoogle: boolean;
+  metaBadge: string;
+}
+
+export interface CalendarIntegrationStatus {
+  mode: CalendarIntegrationMode;
+  credentialSource: CalendarCredentialSource;
+  credentialUrl: string;
+  hasCredentialJson: boolean;
+  clientId: string;
+  hasClientSecret: boolean;
+  projectOauthAvailable: boolean;
+  calendarId: string;
+  icalUrl: string;
+  accountEmail: string;
+  connected: boolean;
+  autoSyncEnabled: boolean;
+  lastSyncAt: string;
+  lastSyncError: string;
+}
+
+export interface CalendarSyncResult {
+  pushedCount: number;
+  pulledInserted: number;
+  pulledUpdated: number;
+  errorCount: number;
+  syncedAt: string;
+  message: string;
+  status: CalendarIntegrationStatus;
 }
 
 export type CounselingServiceType =
@@ -202,6 +298,7 @@ export interface CounselingRecord {
   summary: string;
   follow_up_plan: string;
   next_session_date: string;
+  synced_at?: string;
 }
 
 export type StudentInboxStatus = 'Baru' | 'Dijadwalkan' | 'Selesai';
@@ -220,6 +317,7 @@ export interface StudentInboxItem {
   reported_at?: string;
   preferred_time: string;
   status: StudentInboxStatus;
+  synced_at?: string;
   created_at: string;
 }
 
@@ -233,6 +331,7 @@ export interface BehaviorLog {
   description: string;
   points: number;
   action_taken: string;
+  synced_at?: string;
 }
 
 export interface HomeVisit {
@@ -244,6 +343,7 @@ export interface HomeVisit {
   findings: string;
   agreement: string;
   photo_path: string;
+  synced_at?: string;
 }
 
 export type VisitorRole = 'Orang Tua' | 'Wali Kelas' | 'Guru Mapel' | 'Tamu';
@@ -256,6 +356,7 @@ export interface GuestBookEntry {
   related_student_id: number | null;
   purpose: string;
   follow_up: string;
+  synced_at?: string;
 }
 
 export type OfficialLetterType =
@@ -286,6 +387,7 @@ export interface GeneratedLetter {
   student_id: number | null;
   issue_date: string;
   content_json: string;
+  synced_at?: string;
 }
 
 export interface EarlyWarningItem {

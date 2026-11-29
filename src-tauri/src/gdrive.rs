@@ -23,7 +23,7 @@ use crate::db::DbPaths;
 
 const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
-const GOOGLE_REVOKE_ENDPOINT: &str = "https://oauth2.googleapis.com/revoke";
+pub(crate) const GOOGLE_REVOKE_ENDPOINT: &str = "https://oauth2.googleapis.com/revoke";
 const GOOGLE_DRIVE_FILES_ENDPOINT: &str = "https://www.googleapis.com/drive/v3/files";
 const GOOGLE_DRIVE_UPLOAD_ENDPOINT: &str = "https://www.googleapis.com/upload/drive/v3/files";
 const GOOGLE_DRIVE_ABOUT_ENDPOINT: &str = "https://www.googleapis.com/drive/v3/about";
@@ -56,10 +56,10 @@ pub struct GdrivePrefs {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredTokens {
-    refresh_token: String,
-    access_token: String,
-    expires_at_epoch: u64,
+pub(crate) struct StoredTokens {
+    pub(crate) refresh_token: String,
+    pub(crate) access_token: String,
+    pub(crate) expires_at_epoch: u64,
 }
 
 impl Drop for StoredTokens {
@@ -107,7 +107,7 @@ pub struct GdriveState {
     backup_in_progress: AtomicBool,
     dirty: AtomicBool,
     last_change_epoch: AtomicU64,
-    stop_flag: Arc<AtomicBool>,
+    pub(crate) stop_flag: Arc<AtomicBool>,
 }
 
 impl Default for GdriveState {
@@ -265,7 +265,7 @@ pub fn read_google_oauth_config(app_dir: &Path) -> Option<GoogleOAuthConfig> {
 }
 
 #[cfg(target_os = "windows")]
-fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, String> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
@@ -303,7 +303,7 @@ fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn unprotect_bytes(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+pub(crate) fn unprotect_bytes(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
@@ -349,12 +349,12 @@ fn unprotect_bytes(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
 
 // shortcut: fallback non-Windows menyimpan byte mentah; target utama aplikasi adalah Windows MSVC (DPAPI).
 #[cfg(not(target_os = "windows"))]
-fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, String> {
     Ok(plain.to_vec())
 }
 
 #[cfg(not(target_os = "windows"))]
-fn unprotect_bytes(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+pub(crate) fn unprotect_bytes(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(Zeroizing::new(cipher.to_vec()))
 }
 
@@ -491,9 +491,10 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn build_google_auth_url(
+pub(crate) fn build_google_auth_url_with_scope(
     client_id: &str,
     redirect_uri: &str,
+    scope: &str,
     code_challenge: &str,
     state: &str,
 ) -> Result<String, String> {
@@ -503,7 +504,7 @@ fn build_google_auth_url(
             ("client_id", client_id),
             ("redirect_uri", redirect_uri),
             ("response_type", "code"),
-            ("scope", DRIVE_FILE_SCOPE),
+            ("scope", scope),
             ("code_challenge", code_challenge),
             ("code_challenge_method", "S256"),
             ("state", state),
@@ -513,6 +514,16 @@ fn build_google_auth_url(
     )
     .map(|u| u.to_string())
     .map_err(|_| "Gagal menyusun URL otentikasi Google.".to_string())
+}
+
+#[cfg(test)]
+fn build_google_auth_url(
+    client_id: &str,
+    redirect_uri: &str,
+    code_challenge: &str,
+    state: &str,
+) -> Result<String, String> {
+    build_google_auth_url_with_scope(client_id, redirect_uri, DRIVE_FILE_SCOPE, code_challenge, state)
 }
 
 fn parse_oauth_callback_request(
@@ -615,7 +626,7 @@ struct DriveFileListRaw {
     files: Vec<DriveFileItemRaw>,
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+pub(crate) fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10))
@@ -688,7 +699,7 @@ async fn exchange_auth_code(
     })
 }
 
-async fn refresh_access_token(
+pub(crate) async fn refresh_access_token(
     client: &reqwest::Client,
     cfg: &GoogleOAuthConfig,
     refresh_token: &str,
@@ -970,20 +981,16 @@ async fn prune_old_drive_backups(
     }
 }
 
-pub async fn connect_google_drive<F>(
-    state: &GdriveState,
-    app_dir: &Path,
+pub(crate) async fn run_google_pkce_login<F>(
+    cfg: &GoogleOAuthConfig,
+    scope: &str,
+    stop_flag: Arc<AtomicBool>,
+    success_message: &'static str,
     open_browser: F,
-) -> Result<GdriveStatus, String>
+) -> Result<(reqwest::Client, StoredTokens), String>
 where
     F: FnOnce(&str) -> Result<(), String>,
 {
-    let cfg = read_google_oauth_config(app_dir).ok_or_else(|| {
-        "GOOGLE_CLIENT_ID belum dikonfigurasi. Tambahkan kredensial Desktop OAuth di berkas .env terlebih dahulu."
-            .to_string()
-    })?;
-
-    let _op = state.op_lock.lock().await;
     let (verifier, challenge, expected_state) = generate_pkce_and_state()?;
 
     let server = Server::http("127.0.0.1:0")
@@ -994,11 +1001,11 @@ where
         .map(|addr| addr.port())
         .ok_or_else(|| "Gagal membaca port loopback OAuth.".to_string())?;
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-    let auth_url = build_google_auth_url(&cfg.client_id, &redirect_uri, &challenge, &expected_state)?;
+    let auth_url =
+        build_google_auth_url_with_scope(&cfg.client_id, &redirect_uri, scope, &challenge, &expected_state)?;
 
     open_browser(&auth_url)?;
 
-    let stop_flag = Arc::clone(&state.stop_flag);
     let expected_state_clone = expected_state.clone();
     let auth_code = spawn_blocking(move || -> Result<Zeroizing<String>, String> {
         let deadline = std::time::Instant::now() + Duration::from_secs(180);
@@ -1011,10 +1018,7 @@ where
                             send_html_response(
                                 req,
                                 200,
-                                callback_html_page(
-                                    true,
-                                    "Akun Google Drive berhasil ditautkan. Anda boleh menutup tab ini dan kembali ke SI Guru BK.",
-                                ),
+                                callback_html_page(true, success_message),
                             );
                             return Ok(code);
                         }
@@ -1031,14 +1035,39 @@ where
                 Err(_) => break,
             }
         }
-        Err("Waktu tunggu otorisasi Google Drive habis atau dibatalkan.".to_string())
+        Err("Waktu tunggu otorisasi Google habis atau dibatalkan.".to_string())
     })
     .await
     .map_err(|_| "Proses listener callback OAuth terhenti.".to_string())??;
 
     let client = build_http_client(30)?;
     let tokens =
-        exchange_auth_code(&client, &cfg, &auth_code, &verifier, &redirect_uri).await?;
+        exchange_auth_code(&client, cfg, &auth_code, &verifier, &redirect_uri).await?;
+    Ok((client, tokens))
+}
+
+pub async fn connect_google_drive<F>(
+    state: &GdriveState,
+    app_dir: &Path,
+    open_browser: F,
+) -> Result<GdriveStatus, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    let cfg = read_google_oauth_config(app_dir).ok_or_else(|| {
+        "GOOGLE_CLIENT_ID belum dikonfigurasi. Tambahkan kredensial Desktop OAuth di berkas .env terlebih dahulu."
+            .to_string()
+    })?;
+
+    let _op = state.op_lock.lock().await;
+    let (client, tokens) = run_google_pkce_login(
+        &cfg,
+        DRIVE_FILE_SCOPE,
+        Arc::clone(&state.stop_flag),
+        "Akun Google Drive berhasil ditautkan. Anda boleh menutup tab ini dan kembali ke SI Guru BK.",
+        open_browser,
+    )
+    .await?;
     let (email, display_name) = fetch_drive_user_info(&client, &tokens.access_token).await;
 
     {

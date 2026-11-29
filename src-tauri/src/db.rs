@@ -15,7 +15,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
-const CURRENT_DB_SCHEMA_VERSION: u32 = 5;
+const CURRENT_DB_SCHEMA_VERSION: u32 = 7;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 
 #[derive(Clone)]
@@ -347,16 +347,151 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("student_inbox", "urgency", "ALTER TABLE student_inbox ADD COLUMN urgency TEXT NOT NULL DEFAULT 'Sedang';"),
         ("student_inbox", "contact", "ALTER TABLE student_inbox ADD COLUMN contact TEXT NOT NULL DEFAULT '';"),
         ("student_inbox", "reported_at", "ALTER TABLE student_inbox ADD COLUMN reported_at TEXT NOT NULL DEFAULT '';"),
+        ("students", "synced_at", "ALTER TABLE students ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("akpd_responses", "synced_at", "ALTER TABLE akpd_responses ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("sociometry_sessions", "synced_at", "ALTER TABLE sociometry_sessions ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("other_assessments", "synced_at", "ALTER TABLE other_assessments ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("counseling_records", "synced_at", "ALTER TABLE counseling_records ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("student_inbox", "synced_at", "ALTER TABLE student_inbox ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("behavior_logs", "synced_at", "ALTER TABLE behavior_logs ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("home_visits", "synced_at", "ALTER TABLE home_visits ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("guest_book", "synced_at", "ALTER TABLE guest_book ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("generated_letters", "synced_at", "ALTER TABLE generated_letters ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "komponen_pop", "ALTER TABLE rpl_documents ADD COLUMN komponen_pop TEXT NOT NULL DEFAULT 'Layanan Dasar';"),
+        ("rpl_documents", "status", "ALTER TABLE rpl_documents ADD COLUMN status TEXT NOT NULL DEFAULT 'draft';"),
+        ("rpl_documents", "tanggal_rencana", "ALTER TABLE rpl_documents ADD COLUMN tanggal_rencana TEXT;"),
+        ("rpl_documents", "waktu_mulai", "ALTER TABLE rpl_documents ADD COLUMN waktu_mulai TEXT;"),
+        ("rpl_documents", "waktu_selesai", "ALTER TABLE rpl_documents ADD COLUMN waktu_selesai TEXT;"),
+        ("rpl_documents", "tanggal_realisasi", "ALTER TABLE rpl_documents ADD COLUMN tanggal_realisasi TEXT;"),
+        ("rpl_documents", "catatan_evaluasi", "ALTER TABLE rpl_documents ADD COLUMN catatan_evaluasi TEXT;"),
+        ("rpl_documents", "google_event_id", "ALTER TABLE rpl_documents ADD COLUMN google_event_id TEXT;"),
+        ("rpl_documents", "last_synced_at", "ALTER TABLE rpl_documents ADD COLUMN last_synced_at TEXT;"),
+        ("calendar_events", "external_uid", "ALTER TABLE calendar_events ADD COLUMN external_uid TEXT NOT NULL DEFAULT '';"),
+        ("calendar_integrations", "credential_url", "ALTER TABLE calendar_integrations ADD COLUMN credential_url TEXT NOT NULL DEFAULT '';"),
+        ("calendar_integrations", "credential_json", "ALTER TABLE calendar_integrations ADD COLUMN credential_json TEXT NOT NULL DEFAULT '';"),
+        ("calendar_integrations", "client_id", "ALTER TABLE calendar_integrations ADD COLUMN client_id TEXT NOT NULL DEFAULT '';"),
+        ("calendar_integrations", "client_secret", "ALTER TABLE calendar_integrations ADD COLUMN client_secret TEXT NOT NULL DEFAULT '';"),
+        ("calendar_integrations", "calendar_id", "ALTER TABLE calendar_integrations ADD COLUMN calendar_id TEXT NOT NULL DEFAULT 'primary';"),
+        ("calendar_integrations", "oauth_tokens_enc", "ALTER TABLE calendar_integrations ADD COLUMN oauth_tokens_enc TEXT NOT NULL DEFAULT '';"),
+        ("calendar_integrations", "account_email", "ALTER TABLE calendar_integrations ADD COLUMN account_email TEXT NOT NULL DEFAULT '';"),
+        ("calendar_integrations", "connected", "ALTER TABLE calendar_integrations ADD COLUMN connected INTEGER NOT NULL DEFAULT 0;"),
     ];
     for (table, col, sql) in migrations {
         ensure_column(conn, table, col, sql)?;
     }
+    let _ = conn.execute("INSERT OR IGNORE INTO calendar_integrations (id) VALUES (1);", []);
+    let _ = conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_rpl_status ON rpl_documents(status, tanggal_rencana);
+         CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start_at);
+         CREATE INDEX IF NOT EXISTS idx_calendar_events_source ON calendar_events(source_table, source_id);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external_uid ON calendar_events(external_uid) WHERE trim(external_uid) <> '';",
+    );
     let current_ver: u32 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap_or(0);
+    if current_ver < 7 {
+        backfill_rpl_v7(conn)?;
+    }
     if current_ver < CURRENT_DB_SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"))
             .map_err(|_| "Gagal memperbarui versi skema database.".to_string())?;
+    }
+    Ok(())
+}
+
+fn map_legacy_pop_component(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("perencanaan") || lower.contains("peminatan") {
+        "Peminatan & Perencanaan Individual"
+    } else if lower.contains("responsif") {
+        "Layanan Responsif"
+    } else if lower.contains("dukungan") {
+        "Dukungan Sistem"
+    } else {
+        "Layanan Dasar"
+    }
+}
+
+fn backfill_rpl_v7(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, service_component, evaluation_json, status, tanggal_rencana, catatan_evaluasi, komponen_pop
+             FROM rpl_documents;",
+        )
+        .map_err(|_| "Gagal memindai data RPL lama untuk migrasi v7.".to_string())?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|_| "Gagal membaca data RPL lama untuk migrasi v7.".to_string())?;
+    let mut updates: Vec<(i64, &'static str, &'static str, Option<String>)> = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|_| "Gagal menelusuri data RPL lama.".to_string())?
+    {
+        let id: i64 = row.get(0).unwrap_or(0);
+        let svc_comp: String = row.get(1).unwrap_or_default();
+        let eval_raw: String = row.get(2).unwrap_or_default();
+        let cur_status: String = row.get(3).unwrap_or_else(|_| "draft".to_string());
+        let plan_date: Option<String> = row.get(4).ok().flatten();
+        let cur_notes: Option<String> = row.get(5).ok().flatten();
+        let cur_pop: String = row.get(6).unwrap_or_default();
+
+        let target_pop = if !cur_pop.trim().is_empty() && cur_pop != "Layanan Dasar" {
+            map_legacy_pop_component(&cur_pop)
+        } else {
+            map_legacy_pop_component(&svc_comp)
+        };
+        let eval_json = serde_json::from_str::<JsonValue>(&eval_raw).ok();
+        let legacy_status = eval_json
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+
+        let target_status = if cur_status != "draft" && !cur_status.trim().is_empty() {
+            match cur_status.trim() {
+                "terjadwal" => "terjadwal",
+                "terlaksana" => "terlaksana",
+                "tertunda" => "tertunda",
+                _ => "draft",
+            }
+        } else if legacy_status.eq_ignore_ascii_case("Terlaksana") {
+            "terlaksana"
+        } else if legacy_status.eq_ignore_ascii_case("Perlu Perbaikan") {
+            "tertunda"
+        } else if plan_date.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+            "terjadwal"
+        } else {
+            "draft"
+        };
+
+        let target_notes = if cur_notes.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+            None
+        } else {
+            eval_json.as_ref().and_then(|v| {
+                let rev = v.get("revisionNote").and_then(JsonValue::as_str).unwrap_or("").trim();
+                if !rev.is_empty() {
+                    Some(rev.to_string())
+                } else {
+                    None
+                }
+            })
+        };
+
+        updates.push((id, target_pop, target_status, target_notes));
+    }
+    drop(rows);
+    drop(stmt);
+
+    for (id, pop, st, notes) in updates {
+        conn.execute(
+            "UPDATE rpl_documents
+             SET komponen_pop = $1,
+                 status = $2,
+                 catatan_evaluasi = COALESCE($3, catatan_evaluasi)
+             WHERE id = $4;",
+            rightkit_db::rusqlite::params![pop, st, notes, id],
+        )
+        .map_err(|_| "Gagal memperbarui metadata RPL pada migrasi v7.".to_string())?;
     }
     Ok(())
 }
@@ -1170,6 +1305,18 @@ mod tests {
                 [],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO rpl_documents (
+                    academic_year, semester, target_class, service_component, service_domain,
+                    topic, skkpd_goal, method, media, evaluation_json
+                 ) VALUES (
+                    '2026/2027', 'Ganjil', 'X-A', 'Perencanaan Individual', 'Karier',
+                    'Perencanaan Karier', 'Wawasan Kesiapan Karir', 'Diskusi', 'PPT',
+                    '{\"status\":\"Terlaksana\",\"revisionNote\":\"Perlu pengayaan alumni\"}'
+                 );",
+                [],
+            )
+            .unwrap();
             // Simulasikan skema lebih lama (user_version = 1) untuk memastikan migrasi idempoten berjalan aman.
             conn.execute_batch("PRAGMA user_version = 1;").unwrap();
         }
@@ -1183,6 +1330,20 @@ mod tests {
         let inbox_count: i64 = conn.query_row("SELECT count(*) FROM student_inbox;", [], |r| r.get(0)).unwrap();
         assert_eq!(st_count, 1);
         assert_eq!(inbox_count, 1);
+        let (rpl_status, rpl_pop, rpl_note): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT status, komponen_pop, catatan_evaluasi FROM rpl_documents WHERE topic = 'Perencanaan Karier';",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(rpl_status, "terlaksana");
+        assert_eq!(rpl_pop, "Peminatan & Perencanaan Individual");
+        assert_eq!(rpl_note.as_deref(), Some("Perlu pengayaan alumni"));
+        let cal_mode: String = conn
+            .query_row("SELECT mode FROM calendar_integrations WHERE id = 1;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cal_mode, "none");
         let intv_status: String = conn
             .query_row("SELECT intervention_status FROM students WHERE nisn = '990011';", [], |r| r.get(0))
             .unwrap();

@@ -42,6 +42,8 @@ export interface LanSessionStatus {
   targetClass: string;
   ips: LanIpOption[];
   submissionCount: number;
+  pairingCode?: string;
+  deviceName?: string;
 }
 
 export const EMPTY_LAN_STATUS: LanSessionStatus = {
@@ -54,6 +56,8 @@ export const EMPTY_LAN_STATUS: LanSessionStatus = {
   targetClass: '',
   ips: [],
   submissionCount: 0,
+  pairingCode: '',
+  deviceName: '',
 };
 
 export async function getLanServerStatus(): Promise<LanSessionStatus> {
