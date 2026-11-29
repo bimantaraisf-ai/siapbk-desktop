@@ -67,6 +67,7 @@ export function AboutPage({
   const [togglingHide, setTogglingHide] = useState(false);
 
   const pendingUpdateRef = useRef<Update | null>(null);
+  const donationSectionRef = useRef<HTMLDivElement | null>(null);
   const [updateStage, setUpdateStage] = useState<
     'idle' | 'checking' | 'up_to_date' | 'available' | 'downloading' | 'relaunching' | 'notice'
   >('idle');
@@ -86,6 +87,12 @@ export function AboutPage({
       await prev.close().catch(() => {});
     }
   }
+
+  useEffect(() => {
+    if (focusDonation && donationSectionRef.current) {
+      donationSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [focusDonation]);
 
   useEffect(() => {
     return () => {
@@ -496,71 +503,89 @@ export function AboutPage({
       </div>
 
       {/* Bagian Donasi Developer */}
-      <Card
-        className={`p-5 ${focusDonation ? 'ring-2 ring-[#0F766E]/40' : ''}`}
-      >
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="max-w-2xl">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#FEF2F2] text-[#DC2626]">
-                <Heart className="h-4 w-4" aria-hidden="true" />
+      <div ref={donationSectionRef}>
+        <Card
+          className={`p-5 ${focusDonation ? 'ring-2 ring-[#0F766E]/40' : ''}`}
+        >
+          <div className="flex flex-col gap-5 md:flex-row md:items-start md:justify-between">
+            <div className="min-w-0 flex-1 space-y-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#FEF2F2] text-[#DC2626]">
+                  <Heart className="h-4 w-4" aria-hidden="true" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-[#0F172A]">Donasi Developer & Dukungan Sukarela</h2>
+                  <p className="text-xs text-[#475569]">
+                    Gratis digunakan oleh seluruh Guru BK tanpa iklan, tanpa langganan wajib, dan seluruh fitur tetap terbuka penuh.
+                  </p>
+                </div>
               </div>
-              <div>
-                <h2 className="text-base font-bold text-[#0F172A]">Donasi Developer & Dukungan Sukarela</h2>
-                <p className="text-xs text-[#475569]">
-                  Gratis digunakan oleh seluruh Guru BK tanpa iklan, tanpa langganan wajib, dan seluruh fitur tetap terbuka.
-                </p>
+
+              <p className="text-xs leading-relaxed text-[#334155]">
+                <strong>SI Guru BK</strong> dikembangkan untuk membantu administrasi layanan BK, asesmen AKPD/Sosiometri, dan pelaporan siswa di sekolah secara aman tanpa bergantung pada internet. Dukungan Anda bersifat <strong>sepenuhnya sukarela</strong> melalui Saweria dan digunakan untuk biaya pengembangan serta pemeliharaan pembaruan aplikasi ke depannya — tidak ada fitur yang dikunci atau dibatasi apabila Anda memilih untuk tidak berdonasi.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button type="button" onClick={handleCopySupportNote} className={btnSecondary}>
+                  {copiedNote ? (
+                    <Check className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  <span>{copiedNote ? 'Info Disalin' : 'Salin Info Versi & Dukungan'}</span>
+                </button>
               </div>
             </div>
 
-            <p className="mt-3 text-xs leading-relaxed text-[#334155]">
-              Apabila <strong>SI Guru BK</strong> bermanfaat membantu administrasi layanan BK, asesmen AKPD/Sosiometri, dan pelaporan di sekolah Anda, Anda dapat memberikan dukungan sukarela bagi pengembangan serta pemeliharaan versi Windows berikutnya.
-            </p>
+            <div className="flex shrink-0 flex-col items-center rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 md:w-56">
+              <div className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] dark:!bg-[#FFFFFF] p-3 shadow-xs">
+                <img
+                  src="/qr-saweria.jpg"
+                  alt="Kode QR Saweria untuk dukungan sukarela pengembangan SI Guru BK"
+                  className="h-44 w-44 rounded-lg object-contain"
+                />
+              </div>
+              <p className="mt-2.5 text-center text-[11px] font-semibold text-[#0F172A]">
+                QR Saweria (Dukungan Sukarela)
+              </p>
+              <p className="mt-0.5 text-center text-[11px] leading-snug text-[#64748B]">
+                Pindai dengan aplikasi pembayaran atau kamera ponsel Anda.
+              </p>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button type="button" onClick={handleCopySupportNote} className={btnSecondary}>
-              {copiedNote ? (
-                <Check className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
-              ) : (
-                <Copy className="h-4 w-4" aria-hidden="true" />
-              )}
-              <span>{copiedNote ? 'Info Disalin' : 'Salin Info Versi & Dukungan'}</span>
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3">
+            <div className="flex items-center gap-2.5 text-xs text-[#334155]">
+              <ShieldCheck className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+              <span>
+                Preferensi tombol cepat <strong>Donasi</strong> di sidebar kiri (halaman Tentang Aplikasi ini tetap selalu memiliki bagian Donasi):
+              </span>
+            </div>
+
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-[#0F172A]">
+              <input
+                type="checkbox"
+                disabled={togglingHide}
+                checked={hideSidebarDonation}
+                onChange={(e) => void handleToggleHideDonation(e.target.checked)}
+                className="h-4 w-4 accent-[#0F766E]"
+              />
+              <span>Sembunyikan tombol Donasi di sisi kiri</span>
+            </label>
+          </div>
+
+          <div className="mt-3 flex justify-end">
+            <button
+              type="button"
+              onClick={() => onNavigate('pengaturan')}
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#0F766E] hover:underline"
+            >
+              <span>Kelola keamanan, tema, dan cadangan selengkapnya di Pengaturan</span>
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
-        </div>
-
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3">
-          <div className="flex items-center gap-2.5 text-xs text-[#334155]">
-            <ShieldCheck className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
-            <span>
-              Preferensi tombol cepat <strong>Donasi</strong> di sidebar kiri (halaman Tentang Aplikasi ini tetap selalu memiliki bagian Donasi):
-            </span>
-          </div>
-
-          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-[#0F172A]">
-            <input
-              type="checkbox"
-              disabled={togglingHide}
-              checked={hideSidebarDonation}
-              onChange={(e) => void handleToggleHideDonation(e.target.checked)}
-              className="h-4 w-4 accent-[#0F766E]"
-            />
-            <span>Sembunyikan tombol Donasi di sisi kiri</span>
-          </label>
-        </div>
-
-        <div className="mt-3 flex justify-end">
-          <button
-            type="button"
-            onClick={() => onNavigate('pengaturan')}
-            className="inline-flex items-center gap-1 text-xs font-medium text-[#0F766E] hover:underline"
-          >
-            <span>Kelola keamanan, tema, dan cadangan selengkapnya di Pengaturan</span>
-            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-        </div>
-      </Card>
+        </Card>
+      </div>
     </div>
   );
 }
