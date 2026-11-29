@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
+import { formatInvokeError } from '../db/client';
 import { isValidPinFormat } from '../lib/security';
 import { btnPrimary, inputCls } from './ui';
 
@@ -79,9 +80,7 @@ export function PinLockScreen({
       setConfirmPin('');
     } catch (err) {
       setError(
-        err instanceof Error
-          ? err.message
-          : 'PIN tidak sesuai atau gagal membuka kunci brankas data.',
+        formatInvokeError(err, 'PIN tidak sesuai atau gagal membuka kunci brankas data.'),
       );
     } finally {
       setBusy(false);

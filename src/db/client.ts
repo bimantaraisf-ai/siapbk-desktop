@@ -1,6 +1,7 @@
 export {
   changeDbPin,
   createBrowserLocalDb,
+  formatInvokeError,
   getDb,
   getDbStatus,
   isTauriRuntime,

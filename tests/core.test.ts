@@ -10,7 +10,7 @@ import {
   WHATSAPP_TEMPLATES,
   inferAkpdPackageKey,
 } from '../src/data/bkInstruments.ts';
-import { createBrowserLocalDb, type SqlExecutor } from '../src/lib/db.ts';
+import { createBrowserLocalDb, formatInvokeError, type SqlExecutor } from '../src/lib/db.ts';
 import {
   archiveCohortStudents,
   createGeneratedLetter,
@@ -2298,4 +2298,12 @@ test('Phase 4: Analisis AKPD menghasilkan label dual metrik, alokasi POP BK pers
   assert.equal(dashboard.classProfiles[0].respondentCount, 2);
   assert.equal(dashboard.studentRankings[0].student.full_name, 'Aldi Pratama');
   assert.equal(dashboard.studentRankings[0].priorityLevel, 'Tinggi');
+
+  // Pastikan error string dari Tauri invoke tetap tampil utuh pada layar kunci & boot
+  assert.equal(
+    formatInvokeError('Gagal membuat indeks skema database: no such column: status', 'fallback'),
+    'Gagal membuat indeks skema database: no such column: status',
+  );
+  assert.equal(formatInvokeError(new Error('PIN salah'), 'fallback'), 'PIN salah');
+  assert.equal(formatInvokeError('', 'PIN tidak sesuai'), 'PIN tidak sesuai');
 });

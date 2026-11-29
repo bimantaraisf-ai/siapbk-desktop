@@ -304,14 +304,14 @@ fn mark_encrypted_pin_if_settings_exist(conn: &Connection) {
 fn ensure_column(conn: &Connection, table: &str, col: &str, alter_sql: &str) -> Result<(), String> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table});"))
-        .map_err(|_| format!("Gagal memeriksa struktur tabel {table}."))?;
+        .map_err(|err| format!("Gagal memeriksa struktur tabel {table}: {err}"))?;
     let mut exists = false;
     let mut rows = stmt
         .query([])
-        .map_err(|_| format!("Gagal membaca daftar kolom tabel {table}."))?;
+        .map_err(|err| format!("Gagal membaca daftar kolom tabel {table}: {err}"))?;
     while let Some(row) = rows
         .next()
-        .map_err(|_| format!("Gagal memindai kolom tabel {table}."))?
+        .map_err(|err| format!("Gagal memindai kolom tabel {table}: {err}"))?
     {
         let name: String = row.get(1).unwrap_or_default();
         if name == col {
@@ -321,7 +321,7 @@ fn ensure_column(conn: &Connection, table: &str, col: &str, alter_sql: &str) -> 
     }
     if !exists {
         conn.execute(alter_sql, [])
-            .map_err(|_| format!("Gagal memperbarui kolom {col} pada tabel {table}."))?;
+            .map_err(|err| format!("Gagal memperbarui kolom {col} pada tabel {table}: {err}"))?;
     }
     Ok(())
 }
@@ -379,13 +379,15 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
     for (table, col, sql) in migrations {
         ensure_column(conn, table, col, sql)?;
     }
-    let _ = conn.execute("INSERT OR IGNORE INTO calendar_integrations (id) VALUES (1);", []);
-    let _ = conn.execute_batch(
+    conn.execute("INSERT OR IGNORE INTO calendar_integrations (id) VALUES (1);", [])
+        .map_err(|err| format!("Gagal menyiapkan integrasi kalender bawaan: {err}"))?;
+    conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_rpl_status ON rpl_documents(status, tanggal_rencana);
          CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start_at);
          CREATE INDEX IF NOT EXISTS idx_calendar_events_source ON calendar_events(source_table, source_id);
          CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external_uid ON calendar_events(external_uid) WHERE trim(external_uid) <> '';",
-    );
+    )
+    .map_err(|err| format!("Gagal membuat indeks skema database: {err}"))?;
     let current_ver: u32 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap_or(0);
@@ -394,7 +396,7 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
     }
     if current_ver < CURRENT_DB_SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"))
-            .map_err(|_| "Gagal memperbarui versi skema database.".to_string())?;
+            .map_err(|err| format!("Gagal memperbarui versi skema database: {err}"))?;
     }
     Ok(())
 }
@@ -418,14 +420,14 @@ fn backfill_rpl_v7(conn: &Connection) -> Result<(), String> {
             "SELECT id, service_component, evaluation_json, status, tanggal_rencana, catatan_evaluasi, komponen_pop
              FROM rpl_documents;",
         )
-        .map_err(|_| "Gagal memindai data RPL lama untuk migrasi v7.".to_string())?;
+        .map_err(|err| format!("Gagal memindai data RPL lama untuk migrasi v7: {err}"))?;
     let mut rows = stmt
         .query([])
-        .map_err(|_| "Gagal membaca data RPL lama untuk migrasi v7.".to_string())?;
+        .map_err(|err| format!("Gagal membaca data RPL lama untuk migrasi v7: {err}"))?;
     let mut updates: Vec<(i64, &'static str, &'static str, Option<String>)> = Vec::new();
     while let Some(row) = rows
         .next()
-        .map_err(|_| "Gagal menelusuri data RPL lama.".to_string())?
+        .map_err(|err| format!("Gagal menelusuri data RPL lama: {err}"))?
     {
         let id: i64 = row.get(0).unwrap_or(0);
         let svc_comp: String = row.get(1).unwrap_or_default();
@@ -491,22 +493,22 @@ fn backfill_rpl_v7(conn: &Connection) -> Result<(), String> {
              WHERE id = $4;",
             rightkit_db::rusqlite::params![pop, st, notes, id],
         )
-        .map_err(|_| "Gagal memperbarui metadata RPL pada migrasi v7.".to_string())?;
+        .map_err(|err| format!("Gagal memperbarui metadata RPL pada migrasi v7: {err}"))?;
     }
     Ok(())
 }
 
 fn open_verified_encrypted_conn(db_path: &Path, hex_key: &str) -> Result<Connection, String> {
     let conn = Connection::open(db_path)
-        .map_err(|_| "Gagal membuka berkas database terenkripsi.".to_string())?;
+        .map_err(|err| format!("Gagal membuka berkas database terenkripsi: {err}"))?;
     apply_key_pragma(&conn, "key", hex_key)?;
     conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get::<_, i64>(0))
         .map_err(|_| "PIN keamanan salah atau database tidak dapat didekripsi.".to_string())?;
     conn.execute_batch(INITIAL_SCHEMA_SQL)
-        .map_err(|_| "Gagal memastikan skema database SI Guru BK.".to_string())?;
+        .map_err(|err| format!("Gagal memastikan skema database SI Guru BK: {err}"))?;
     ensure_schema_columns(&conn)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .map_err(|_| "Gagal mengaktifkan integritas relasi SQLite.".to_string())?;
+        .map_err(|err| format!("Gagal mengaktifkan integritas relasi SQLite: {err}"))?;
     mark_encrypted_pin_if_settings_exist(&conn);
     Ok(conn)
 }
@@ -1361,5 +1363,144 @@ mod tests {
             .query_row("SELECT hide_sidebar_donation FROM school_settings WHERE id = 1;", [], |r| r.get(0))
             .unwrap_or(0);
         assert_eq!(hide_don, 0);
+    }
+
+    #[test]
+    fn unlocks_legacy_v5_encrypted_db_with_old_pin_and_migrates_safely_to_v7() {
+        let dir = TempDirGuard::new("v5_unlock_upgrade");
+        let paths = DbPaths::from_dir(&dir.0);
+
+        // Bangun database terenkripsi persis skema v5 (tanpa kolom tracker RPL, synced_at, maupun tabel kalender)
+        let salt = generate_salt().unwrap();
+        let hex_key = derive_key_hex("123456", &salt).unwrap();
+        write_salt_atomic(&paths.salt_path, &salt).unwrap();
+
+        {
+            let v5_conn = Connection::open(&paths.db_path).unwrap();
+            apply_key_pragma(&v5_conn, "key", &hex_key).unwrap();
+            v5_conn
+                .execute_batch(
+                    "CREATE TABLE school_settings (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        department_name TEXT NOT NULL DEFAULT '',
+                        school_name TEXT NOT NULL DEFAULT 'SMA Negeri 1 Nusantara',
+                        npsn TEXT NOT NULL DEFAULT '',
+                        education_level TEXT NOT NULL DEFAULT 'SMA',
+                        address TEXT NOT NULL DEFAULT '',
+                        phone_email TEXT NOT NULL DEFAULT '',
+                        logo_base64 TEXT NOT NULL DEFAULT '',
+                        principal_name TEXT NOT NULL DEFAULT '',
+                        principal_nip TEXT NOT NULL DEFAULT '',
+                        coordinator_name TEXT NOT NULL DEFAULT '',
+                        counselor_name TEXT NOT NULL DEFAULT '',
+                        counselor_nip TEXT NOT NULL DEFAULT '',
+                        counselors_json TEXT NOT NULL DEFAULT '[]',
+                        pin_hash TEXT NOT NULL DEFAULT '',
+                        auto_lock_minutes INTEGER NOT NULL DEFAULT 5,
+                        letter_counter INTEGER NOT NULL DEFAULT 0,
+                        confirm_student_delete INTEGER NOT NULL DEFAULT 1,
+                        hide_sidebar_donation INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                    );
+                    CREATE TABLE students (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        nisn TEXT NOT NULL DEFAULT '',
+                        nis TEXT NOT NULL DEFAULT '',
+                        full_name TEXT NOT NULL,
+                        gender TEXT NOT NULL DEFAULT 'L',
+                        class_name TEXT NOT NULL,
+                        grade_level TEXT NOT NULL DEFAULT '',
+                        cohort_year TEXT NOT NULL DEFAULT '',
+                        birth_place_date TEXT NOT NULL DEFAULT '',
+                        address TEXT NOT NULL DEFAULT '',
+                        parent_name TEXT NOT NULL DEFAULT '',
+                        parent_phone TEXT NOT NULL DEFAULT '',
+                        family_condition TEXT NOT NULL DEFAULT '',
+                        is_kip INTEGER NOT NULL DEFAULT 0,
+                        risk_flag INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'Aktif',
+                        intervention_status TEXT NOT NULL DEFAULT 'none',
+                        intervention_updated_at TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                    );
+                    CREATE TABLE rpl_documents (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        academic_year TEXT NOT NULL,
+                        semester TEXT NOT NULL,
+                        target_class TEXT NOT NULL,
+                        service_component TEXT NOT NULL,
+                        service_domain TEXT NOT NULL,
+                        topic TEXT NOT NULL,
+                        skkpd_goal TEXT NOT NULL,
+                        purpose TEXT NOT NULL DEFAULT '',
+                        method TEXT NOT NULL,
+                        media TEXT NOT NULL,
+                        steps_json TEXT NOT NULL DEFAULT '{}',
+                        lkpd_text TEXT NOT NULL DEFAULT '',
+                        evaluation_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                    );
+                    INSERT INTO school_settings (id, school_name, pin_hash)
+                    VALUES (1, 'SMA Lama v5', 'encrypted:argon2id');
+                    INSERT INTO students (nisn, full_name, class_name, grade_level, status)
+                    VALUES ('555001', 'Budi Santoso', 'XII-A', 'XII', 'Aktif');
+                    INSERT INTO rpl_documents (
+                        academic_year, semester, target_class, service_component, service_domain,
+                        topic, skkpd_goal, method, media, evaluation_json
+                    ) VALUES (
+                        '2025/2026', 'Ganjil', 'XII-A', 'Perencanaan Individual', 'Karier',
+                        'Karier Impian', 'Wawasan dan Kesiapan Karier', 'Diskusi', 'Slide',
+                        '{\"status\":\"Terlaksana\",\"revisionNote\":\"Respon siswa baik\"}'
+                    );
+                    PRAGMA user_version = 5;",
+                )
+                .unwrap();
+        }
+
+        let status = inspect_status_with_paths(false, &paths).unwrap();
+        assert!(status.initialized);
+        assert!(status.encrypted);
+        assert!(!status.unlocked);
+        assert!(!status.needs_migration);
+
+        let mut slot: Option<Connection> = None;
+        let wrong_err = unlock_with_paths(&mut slot, &paths, "000000".to_string()).unwrap_err();
+        assert!(wrong_err.contains("PIN keamanan salah"));
+
+        unlock_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+        let conn = slot.as_ref().unwrap();
+
+        let ver: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, CURRENT_DB_SCHEMA_VERSION);
+
+        let student_name: String = conn
+            .query_row("SELECT full_name FROM students WHERE nisn = '555001';", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(student_name, "Budi Santoso");
+
+        let (rpl_status, rpl_pop, rpl_note): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT status, komponen_pop, catatan_evaluasi FROM rpl_documents WHERE topic = 'Karier Impian';",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(rpl_status, "terlaksana");
+        assert_eq!(rpl_pop, "Peminatan & Perencanaan Individual");
+        assert_eq!(rpl_note.as_deref(), Some("Respon siswa baik"));
+
+        let idx_exists: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_rpl_status';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_exists, 1);
+
+        // Kunci lalu buka ulang lagi untuk memastikan migrasi idempoten
+        lock_slot(&mut slot);
+        unlock_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
     }
 }

@@ -30,6 +30,7 @@ import {
   type ToastNotice,
 } from './components/ui';
 import {
+  formatInvokeError,
   getDb,
   getDbStatus,
   isTauriRuntime,
@@ -272,7 +273,7 @@ export function App() {
         }
       } catch (err) {
         if (active) {
-          setBootError(err instanceof Error ? err.message : 'Gagal membuka penyimpanan data aplikasi.');
+          setBootError(formatInvokeError(err, 'Gagal membuka penyimpanan data aplikasi.'));
         }
       } finally {
         if (active) setLoading(false);

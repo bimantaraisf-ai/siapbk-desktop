@@ -539,6 +539,16 @@ function normalizeBindValues(bindValues?: unknown[]): unknown[] {
   return bindValues.map((value) => (value === undefined ? null : value));
 }
 
+export function formatInvokeError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) return err.message.trim();
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = String((err as { message?: unknown }).message ?? '').trim();
+    if (msg) return msg;
+  }
+  return fallback;
+}
+
 export async function getDbStatus(): Promise<DbStatus> {
   if (isTauriRuntime()) {
     return invoke<DbStatus>('db_status');

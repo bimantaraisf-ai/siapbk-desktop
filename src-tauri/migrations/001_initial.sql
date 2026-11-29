@@ -171,8 +171,6 @@ CREATE TABLE IF NOT EXISTS rpl_documents (
 
 CREATE INDEX IF NOT EXISTS idx_rpl_period
   ON rpl_documents(academic_year, semester);
-CREATE INDEX IF NOT EXISTS idx_rpl_status
-  ON rpl_documents(status, tanggal_rencana);
 
 CREATE TABLE IF NOT EXISTS counseling_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,14 +266,6 @@ CREATE TABLE IF NOT EXISTS calendar_events (
   sync_status TEXT NOT NULL DEFAULT 'local_only',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-
-CREATE INDEX IF NOT EXISTS idx_calendar_events_start
-  ON calendar_events(start_at);
-CREATE INDEX IF NOT EXISTS idx_calendar_events_source
-  ON calendar_events(source_table, source_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external_uid
-  ON calendar_events(external_uid)
-  WHERE trim(external_uid) <> '';
 
 CREATE TABLE IF NOT EXISTS calendar_integrations (
   id INTEGER PRIMARY KEY CHECK (id = 1),
