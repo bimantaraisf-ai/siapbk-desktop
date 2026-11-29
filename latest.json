@@ -1,11 +1,11 @@
 {
+    "version":  "0.2.0",
+    "notes":  "v0.2.0: Menambahkan Tracker Progres Program \u0026 RPL, Kalender Internal dengan sinkronisasi Google Calendar/iCal, serta 5 Variasi Diagram AKPD.",
+    "pub_date":  "2026-11-29T18:07:30Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYml1NmQ2WTJPUnQ3V1RKS0dkKzlsNW5FTDJDNDRPL2pkREdtUm9Sem50L1VRekV0Y1VDcytqQ0FFcjF3L2x6NnJ2RldUS2lzd1RrbGYrTm9XV0JtN0FnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTM2NTI4CWZpbGU6U0kgR3VydSBCS18wLjEuMl94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4xLjIKbzExNGp4QXh5NXVTRUwzcmpuQjBUSmlCaUh3R1FtNUw0M2NZYWhqUm1OQjV4OGwvQTR0dGpuME52VzRrUHRKYjhqcjY5WGE1VDN4aXdZTU4rZE1XQkE9PQo=",
-                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.1.2/SI.Guru.BK_0.1.2_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYnJFblFBZVJKMWVCV3FyN24vNWdFSkN2cjEwbGtWc2pHQ1RlbzFTU2pJUzVxZjU2djljbEl5czBHSDlvOE1tK0FNaGRMWFZqRmpSbXFnNEh2dlV0T0FNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTc1NTA4CWZpbGU6U0kgR3VydSBCS18wLjIuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjAKYk13aEpTQ21MelRYeUdWaEJ5bE95NnYzbXNZMXl0V2xsM2pLQnpocGQrbkphSHBGSzdscm9EWE1wdDJlZWlUeENMUCs3VE9nR2d0dTMrTm5TQmdDQWc9PQo=",
+                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.2.0/SI.Guru.BK_0.2.0_x64-setup.exe"
                                          }
-                  },
-    "pub_date":  "2026-11-29T07.17.00Z",
-    "version":  "0.1.2",
-    "notes":  "Uji coba pembaruan otomatis SI Guru BK ke versi 0.1.2."
+                  }
 }
