@@ -18,7 +18,7 @@ use crate::db::{
 pub const ARCHIVE_FORMAT: &str = "sigurubk-archive-v1";
 pub const ARCHIVE_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const MAX_DB_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_DB_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

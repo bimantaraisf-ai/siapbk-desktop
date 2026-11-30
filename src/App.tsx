@@ -252,12 +252,17 @@ export function App() {
       setLanStatus((prev) => ({ ...EMPTY_LAN_STATUS, ips: prev.ips }));
       notify('error', 'Mode berbagi Wi-Fi dihentikan otomatis setelah 5 percobaan kode pasangan salah.');
     });
+    const unlistenVaultLockedPromise = listen('db-vault-locked', () => {
+      if (!active) return;
+      void lockApp();
+    });
     return () => {
       active = false;
       void unlistenPromise.then((fn) => fn());
       void unlistenStoppedPromise.then((fn) => fn());
+      void unlistenVaultLockedPromise.then((fn) => fn());
     };
-  }, [db, loadAllData, notify]);
+  }, [db, loadAllData, notify, lockApp]);
 
   useEffect(() => {
     let active = true;

@@ -16,8 +16,8 @@ use url::Url;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::backup::{
-    BackupManifest, TempDirGuard, create_backup_archive, format_utc_filename_stamp,
-    format_utc_iso, inspect_backup_archive, now_unix_secs,
+    BackupManifest, MAX_DB_ARCHIVE_BYTES, TempDirGuard, create_backup_archive,
+    format_utc_filename_stamp, format_utc_iso, inspect_backup_archive, now_unix_secs,
 };
 use crate::db::DbPaths;
 
@@ -626,12 +626,43 @@ struct DriveFileListRaw {
     files: Vec<DriveFileItemRaw>,
 }
 
+const MAX_OAUTH_JSON_BYTES: usize = 256 * 1024;
+
 pub(crate) fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|_| "Gagal menginisialisasi klien HTTPS Windows Schannel.".to_string())
+}
+
+pub(crate) async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    read_err: &str,
+    too_large_err: &str,
+) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+        return Err(too_large_err.to_string());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| read_err.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(too_large_err.to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) async fn read_response_text_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    read_err: &str,
+    too_large_err: &str,
+) -> Result<String, String> {
+    let bytes = read_response_bytes_capped(resp, max_bytes, read_err, too_large_err).await?;
+    String::from_utf8(bytes).map_err(|_| read_err.to_string())
 }
 
 fn parse_oauth_error(status: u16, body: &str) -> (String, String) {
@@ -673,9 +704,13 @@ async fn exchange_auth_code(
 
     let status = resp.status().as_u16();
     let body = Zeroizing::new(
-        resp.text()
-            .await
-            .map_err(|_| "Gagal membaca respons token Google.".to_string())?,
+        read_response_text_capped(
+            resp,
+            MAX_OAUTH_JSON_BYTES,
+            "Gagal membaca respons token Google.",
+            "Respons token Google melebihi batas ukuran yang diizinkan.",
+        )
+        .await?,
     );
     if !(200..300).contains(&status) {
         let (code_str, desc) = parse_oauth_error(status, &body);
@@ -726,9 +761,14 @@ pub(crate) async fn refresh_access_token(
         })?;
     let status = resp.status().as_u16();
     let body = Zeroizing::new(
-        resp.text()
-            .await
-            .map_err(|_| (false, "Gagal membaca respons pembaruan sesi Google.".to_string()))?,
+        read_response_text_capped(
+            resp,
+            MAX_OAUTH_JSON_BYTES,
+            "Gagal membaca respons pembaruan sesi Google.",
+            "Respons pembaruan sesi Google melebihi batas ukuran yang diizinkan.",
+        )
+        .await
+        .map_err(|msg| (false, msg))?,
     );
     if !(200..300).contains(&status) {
         let (err_code, _) = parse_oauth_error(status, &body);
@@ -1250,10 +1290,14 @@ pub async fn prepare_restore_from_drive(
         ));
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|_| "Gagal membaca isi berkas cadangan dari Google Drive.".to_string())?;
+    let max_archive = usize::try_from(MAX_DB_ARCHIVE_BYTES).unwrap_or(usize::MAX);
+    let bytes = read_response_bytes_capped(
+        resp,
+        max_archive,
+        "Gagal membaca isi berkas cadangan dari Google Drive.",
+        "Ukuran berkas cadangan dari Google Drive melebihi batas maksimal 512 MB.",
+    )
+    .await?;
     if bytes.is_empty() {
         return Err("Berkas cadangan yang diunduh dari Google Drive kosong.".to_string());
     }

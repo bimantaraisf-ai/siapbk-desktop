@@ -19,14 +19,15 @@ mod commands {
         restore_backup_archive_checked,
     };
     use crate::calendar::{
-        CalendarIntegrationStatus, CalendarScheduleItem, CalendarSyncResult, RplTrackerFilter,
-        RplTrackerRow, RplTrackerStats, SaveCalendarIntegrationInput, UpdateRplTrackerInput,
-        UpsertCalendarEventInput, connect_google_calendar, delete_calendar_event_and_remote,
-        disconnect_google_calendar, export_calendar_ics_on_conn,
-        fetch_credential_json_from_url, get_calendar_integration_status_on_conn,
-        get_rpl_tracker_stats_on_conn, list_unified_calendar_events_on_conn,
-        save_calendar_integration, sync_google_calendar_now, sync_ical_feed,
-        update_rpl_tracker_on_conn, upsert_calendar_event_on_conn,
+        CalendarIntegrationStatus, CalendarScheduleItem, CalendarState, CalendarSyncResult,
+        RplTrackerFilter, RplTrackerRow, RplTrackerStats, SaveCalendarIntegrationInput,
+        UpdateRplTrackerInput, UpsertCalendarEventInput, connect_google_calendar,
+        delete_calendar_event_and_remote, disconnect_google_calendar,
+        export_calendar_ics_on_conn, fetch_credential_json_from_url,
+        get_calendar_integration_status_on_conn, get_rpl_tracker_stats_on_conn,
+        list_unified_calendar_events_on_conn, save_calendar_integration,
+        sync_google_calendar_now, sync_ical_feed, update_rpl_tracker_on_conn,
+        upsert_calendar_event_on_conn,
     };
     use crate::db::{
         DbPaths, DbState, DbStatusResponse, ExecuteResult, change_pin_with_paths,
@@ -229,14 +230,22 @@ mod commands {
             .unwrap_or_else(|| PathBuf::from("."));
         let staging_path = restore_staging_path(&app_dir);
         let mut guard = state.lock_conn()?;
-        let manifest = restore_backup_archive_checked(
+        let manifest = match restore_backup_archive_checked(
             &mut guard,
             &paths,
             Path::new(trimmed),
             pin,
             cleanup_after,
             &staging_path,
-        )?;
+        ) {
+            Ok(m) => m,
+            Err(err) => {
+                if guard.is_none() {
+                    let _ = app.emit("db-vault-locked", true);
+                }
+                return Err(err);
+            }
+        };
         gdrive_state.mark_dirty();
         Ok(manifest)
     }
@@ -517,10 +526,12 @@ mod commands {
         app: AppHandle,
         state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
+        cal_state: State<'_, CalendarState>,
     ) -> Result<CalendarIntegrationStatus, String> {
         let app_dir = resolve_app_data_dir(&app)?;
         let app_for_browser = app.clone();
         let res = connect_google_calendar(
+            &cal_state,
             &state,
             &app_dir,
             Arc::clone(&gdrive_state.stop_flag),
@@ -599,6 +610,7 @@ pub fn run() {
     let app = match tauri::Builder::default()
         .manage(db::DbState::new())
         .manage(gdrive::GdriveState::new())
+        .manage(calendar::CalendarState::new())
         .manage(lan_server::LanServerState::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())

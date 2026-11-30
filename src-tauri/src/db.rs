@@ -504,13 +504,49 @@ fn open_verified_encrypted_conn(db_path: &Path, hex_key: &str) -> Result<Connect
     apply_key_pragma(&conn, "key", hex_key)?;
     conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get::<_, i64>(0))
         .map_err(|_| "PIN keamanan salah atau database tidak dapat didekripsi.".to_string())?;
-    conn.execute_batch(INITIAL_SCHEMA_SQL)
-        .map_err(|err| format!("Gagal memastikan skema database SI Guru BK: {err}"))?;
-    ensure_schema_columns(&conn)?;
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|err| format!("Gagal memulai transaksi skema database: {err}"))?;
+    let schema_res = (|| -> Result<(), String> {
+        conn.execute_batch(INITIAL_SCHEMA_SQL)
+            .map_err(|err| format!("Gagal memastikan skema database SI Guru BK: {err}"))?;
+        ensure_schema_columns(&conn)?;
+        mark_encrypted_pin_if_settings_exist(&conn);
+        Ok(())
+    })();
+    if let Err(err) = schema_res {
+        let _ = conn.execute_batch("ROLLBACK;");
+        return Err(err);
+    }
+    conn.execute_batch("COMMIT;").map_err(|err| {
+        let _ = conn.execute_batch("ROLLBACK;");
+        format!("Gagal menyelesaikan transaksi skema database: {err}")
+    })?;
+
     conn.execute_batch("PRAGMA foreign_keys = ON;")
         .map_err(|err| format!("Gagal mengaktifkan integritas relasi SQLite: {err}"))?;
-    mark_encrypted_pin_if_settings_exist(&conn);
     Ok(conn)
+}
+
+fn swap_migrated_db_files(
+    paths: &DbPaths,
+    enc_tmp: &Path,
+    old_tmp: &Path,
+    salt: &[u8; 16],
+) -> Result<(), String> {
+    write_salt_atomic(&paths.salt_path, salt)?;
+    if fs::rename(&paths.db_path, old_tmp).is_err() {
+        let _ = fs::remove_file(&paths.salt_path);
+        let _ = fs::remove_file(enc_tmp);
+        return Err("Gagal menyiapkan penggantian berkas database.".to_string());
+    }
+    if fs::rename(enc_tmp, &paths.db_path).is_err() {
+        let _ = fs::rename(old_tmp, &paths.db_path);
+        let _ = fs::remove_file(&paths.salt_path);
+        let _ = fs::remove_file(enc_tmp);
+        return Err("Gagal mengganti database lama ke database terenkripsi.".to_string());
+    }
+    Ok(())
 }
 
 fn migrate_plaintext_db(paths: &DbPaths, pin: &str) -> Result<Connection, String> {
@@ -594,14 +630,9 @@ fn migrate_plaintext_db(paths: &DbPaths, pin: &str) -> Result<Connection, String
         }
     }
 
-    write_salt_atomic(&paths.salt_path, &salt)?;
-
-    fs::rename(&paths.db_path, &old_tmp)
-        .map_err(|_| "Gagal menyiapkan penggantian berkas database.".to_string())?;
-    if fs::rename(&enc_tmp, &paths.db_path).is_err() {
-        let _ = fs::rename(&old_tmp, &paths.db_path);
-        let _ = fs::remove_file(&enc_tmp);
-        return Err("Gagal mengganti database lama ke database terenkripsi.".to_string());
+    if let Err(err) = swap_migrated_db_files(paths, &enc_tmp, &old_tmp, &salt) {
+        let _ = fs::remove_file(&plain_bak);
+        return Err(err);
     }
 
     let final_conn = match open_verified_encrypted_conn(&paths.db_path, &hex_key) {
@@ -609,6 +640,7 @@ fn migrate_plaintext_db(paths: &DbPaths, pin: &str) -> Result<Connection, String
         Err(err) => {
             let _ = fs::remove_file(&paths.db_path);
             let _ = fs::rename(&plain_bak, &paths.db_path);
+            let _ = fs::remove_file(&paths.salt_path);
             let _ = fs::remove_file(&old_tmp);
             return Err(err);
         }
@@ -922,7 +954,16 @@ pub fn replace_database_from_verified_pair(
         fs::copy(src_db, &staged_db)
             .map_err(|_| "Gagal menyiapkan berkas database pemulihan.".to_string())?;
 
-        // Tutup koneksi aktif hanya setelah verifikasi PIN & integritas lolos.
+        // Validasi dan migrasikan skema berkas staging sebelum menutup koneksi aktif.
+        {
+            let _staged_conn = open_verified_encrypted_conn(&staged_db, &hex_key).inspect_err(|_| {
+                cleanup_plaintext_sidecars(&staged_db);
+                let _ = fs::remove_file(&staged_db);
+            })?;
+        }
+        cleanup_plaintext_sidecars(&staged_db);
+
+        // Tutup koneksi aktif hanya setelah verifikasi PIN, integritas, dan skema lolos.
         lock_slot(slot);
         cleanup_plaintext_sidecars(&paths.db_path);
 
@@ -930,14 +971,14 @@ pub fn replace_database_from_verified_pair(
         let had_old_salt = paths.salt_path.exists();
         if had_old_db && fs::rename(&paths.db_path, &bak_db).is_err() {
             let _ = fs::remove_file(&staged_db);
-            return Err("Gagal mencadangkan database aktif untuk rollback.".to_string());
+            return Err("Gagal mencadangkan database aktif untuk rollback; brankas dikunci ulang demi keamanan.".to_string());
         }
         if had_old_salt && fs::rename(&paths.salt_path, &bak_salt).is_err() {
             if had_old_db {
                 let _ = fs::rename(&bak_db, &paths.db_path);
             }
             let _ = fs::remove_file(&staged_db);
-            return Err("Gagal mencadangkan salt aktif untuk rollback.".to_string());
+            return Err("Gagal mencadangkan salt aktif untuk rollback; brankas dikunci ulang demi keamanan.".to_string());
         }
 
         let swap_and_open = (|| -> Result<Connection, String> {
@@ -965,8 +1006,18 @@ pub fn replace_database_from_verified_pair(
                 if had_old_salt {
                     let _ = fs::rename(&bak_salt, &paths.salt_path);
                 }
+                if had_old_db
+                    && let Ok(old_salt) = read_salt(&paths.salt_path)
+                    && let Ok(old_hex) = derive_key_hex(&pin, &old_salt)
+                    && let Ok(restored_conn) = open_verified_encrypted_conn(&paths.db_path, &old_hex)
+                {
+                    *slot = Some(restored_conn);
+                    return Err(format!(
+                        "{err} Database sebelumnya telah dikembalikan dan dibuka kembali."
+                    ));
+                }
                 Err(format!(
-                    "{err} Database sebelumnya telah dikembalikan dari cadangan rollback."
+                    "{err} Database sebelumnya telah dikembalikan dari cadangan rollback; brankas dikunci ulang demi keamanan."
                 ))
             }
         }
@@ -1691,5 +1742,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn swap_migrated_db_files_rolls_back_without_orphan_salt() {
+        let dir = TempDirGuard::new("migrate_rollback");
+        let paths = DbPaths::from_dir(&dir.0);
+
+        {
+            let plain = Connection::open(&paths.db_path).unwrap();
+            plain
+                .execute_batch(
+                    "CREATE TABLE students (id INTEGER PRIMARY KEY, full_name TEXT NOT NULL);
+                     INSERT INTO students (full_name) VALUES ('Siswa Plaintext');",
+                )
+                .unwrap();
+        }
+        assert!(is_plaintext_sqlite(&paths.db_path).unwrap());
+
+        let missing_enc_tmp = temp_sibling(&paths.db_path, "missing_enc.tmp");
+        let old_tmp = temp_sibling(&paths.db_path, "old.tmp");
+        let salt = [7u8; 16];
+
+        let err = swap_migrated_db_files(&paths, &missing_enc_tmp, &old_tmp, &salt).unwrap_err();
+        assert!(err.contains("Gagal mengganti database lama"));
+        assert!(!paths.salt_path.exists(), "file .salt yatim harus ikut terhapus");
+        assert!(paths.db_path.exists(), "database plaintext lama harus dikembalikan");
+        assert!(is_plaintext_sqlite(&paths.db_path).unwrap());
+
+        let check = Connection::open(&paths.db_path).unwrap();
+        let name: String = check
+            .query_row("SELECT full_name FROM students WHERE id = 1;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "Siswa Plaintext");
+    }
+
+    #[test]
+    fn open_verified_encrypted_conn_rolls_back_partial_schema_on_error() {
+        let dir = TempDirGuard::new("schema_tx_rollback");
+        let paths = DbPaths::from_dir(&dir.0);
+        let salt = generate_salt().unwrap();
+        write_salt_atomic(&paths.salt_path, &salt).unwrap();
+        let hex_key = derive_key_hex("123456", &salt).unwrap();
+
+        {
+            let raw = Connection::open(&paths.db_path).unwrap();
+            apply_key_pragma(&raw, "key", &hex_key).unwrap();
+            // Buat rpl_documents sebagai VIEW agar ALTER TABLE di ensure_schema_columns gagal setelah INITIAL_SCHEMA_SQL berjalan.
+            raw.execute_batch(
+                "CREATE TABLE dummy_src (id INTEGER PRIMARY KEY);
+                 CREATE VIEW rpl_documents AS SELECT id FROM dummy_src;
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+
+        let err = open_verified_encrypted_conn(&paths.db_path, &hex_key).unwrap_err();
+        assert!(
+            err.contains("Gagal memastikan skema database SI Guru BK")
+                || err.contains("Gagal memperbarui kolom"),
+            "error tak terduga: {err}"
+        );
+
+        let inspect = Connection::open(&paths.db_path).unwrap();
+        apply_key_pragma(&inspect, "key", &hex_key).unwrap();
+        let ver: u32 = inspect
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5, "PRAGMA user_version harus di-rollback bila skema gagal");
+        let tbl_count: i64 = inspect
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('school_settings', 'calendar_integrations');",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tbl_count, 0, "tabel baru dari transaksi skema harus di-rollback");
     }
 }

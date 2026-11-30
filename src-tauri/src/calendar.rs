@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, ToSocketAddrs as _};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -9,20 +11,44 @@ use reqwest::header::AUTHORIZATION;
 use rightkit_db::rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use url::Url;
-use zeroize::Zeroizing;
+use tauri::async_runtime::Mutex as AsyncMutex;
+use url::{Host, Url};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::backup::{format_utc_iso, now_unix_secs};
 use crate::db::DbState;
 use crate::gdrive::{
     GOOGLE_REVOKE_ENDPOINT, GoogleOAuthConfig, StoredTokens, build_http_client, protect_bytes,
-    read_google_oauth_config, refresh_access_token, run_google_pkce_login, unprotect_bytes,
+    read_google_oauth_config, read_response_text_capped, refresh_access_token,
+    run_google_pkce_login, unprotect_bytes,
 };
 
 const CALENDAR_OAUTH_SCOPE: &str =
     "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email";
 const GOOGLE_USERINFO_ENDPOINT: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const GOOGLE_CALENDAR_API_BASE: &str = "https://www.googleapis.com/calendar/v3/calendars";
+const MAX_CREDENTIAL_JSON_BYTES: usize = 256 * 1024;
+const MAX_ICAL_FEED_BYTES: usize = 5 * 1024 * 1024;
+const MAX_GCAL_PAGES: usize = 50;
+const DPAPI_VALUE_PREFIX: &str = "dpapi:";
+
+pub struct CalendarState {
+    op_lock: AsyncMutex<()>,
+}
+
+impl CalendarState {
+    pub fn new() -> Self {
+        Self {
+            op_lock: AsyncMutex::new(()),
+        }
+    }
+}
+
+impl Default for CalendarState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 const POP_COMPONENTS: [&str; 4] = [
     "Layanan Dasar",
@@ -473,7 +499,12 @@ pub fn update_rpl_tracker_on_conn(
     }
     let next_eval_json = serde_json::to_string(&eval_val).unwrap_or(existing.3);
 
-    // Kosongkan last_synced_at agar perubahan jadwal lokal ikut terdorong saat sinkronisasi Google Calendar berikutnya.
+    let should_clear_remote =
+        plan_date.as_deref().is_none_or(|d| d.is_empty()) || status == "draft";
+    let clear_google_event_immediately = should_clear_remote && !integration_oauth_active(conn);
+
+    // Kosongkan last_synced_at agar perubahan jadwal/pembatalan lokal ikut terdorong saat sinkronisasi Google Calendar berikutnya.
+    // Jika integrasi Google Calendar sedang tidak aktif, langsung bersihkan google_event_id lokal.
     conn.execute(
         "UPDATE rpl_documents
          SET semester = $1,
@@ -486,8 +517,9 @@ pub fn update_rpl_tracker_on_conn(
              tanggal_realisasi = $8,
              catatan_evaluasi = COALESCE($9, catatan_evaluasi),
              evaluation_json = $10,
+             google_event_id = CASE WHEN $11 <> 0 THEN NULL ELSE google_event_id END,
              last_synced_at = ''
-         WHERE id = $11;",
+         WHERE id = $12;",
         params![
             next_semester,
             next_svc_comp,
@@ -499,6 +531,7 @@ pub fn update_rpl_tracker_on_conn(
             realized_date,
             notes,
             next_eval_json,
+            i64::from(clear_google_event_immediately),
             input.id
         ],
     )
@@ -1472,6 +1505,64 @@ pub fn parse_google_credential_json(raw_json: &str) -> Result<ParsedGoogleCreden
     })
 }
 
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+            let this_net = oct[0] == 0;
+            let doc_or_bench = (oct[0] == 192 && oct[1] == 0 && (oct[2] == 0 || oct[2] == 2))
+                || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+                || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+                || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113);
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || oct[0] >= 240
+                || this_net
+                || cgnat
+                || doc_or_bench
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                let compat = std::net::Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+                return is_forbidden_ip(IpAddr::V4(compat));
+            }
+            let unique_local = (seg[0] & 0xfe00) == 0xfc00;
+            let link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let site_local = (seg[0] & 0xffc0) == 0xfec0;
+            unique_local || link_local || site_local
+        }
+    }
+}
+
+fn is_forbidden_hostname(domain: &str) -> bool {
+    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".lan")
+        || !lower.contains('.')
+}
+
 fn validate_remote_https_url(raw_url: &str, allow_http_for_ics: bool) -> Result<Url, String> {
     let parsed = Url::parse(raw_url.trim())
         .map_err(|_| "Format tautan URL tidak valid.".to_string())?;
@@ -1483,17 +1574,80 @@ fn validate_remote_https_url(raw_url: &str, allow_http_for_ics: bool) -> Result<
             "Tautan credential JSON harus memakai protokol https:// yang aman.".to_string()
         });
     }
-    if parsed.host_str().is_none() {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Tautan tidak boleh menyertakan kredensial username/password.".to_string());
+    }
+    let Some(host) = parsed.host() else {
         return Err("Tautan URL tidak memiliki nama host yang valid.".to_string());
+    };
+    match host {
+        Host::Ipv4(v4) => {
+            if is_forbidden_ip(IpAddr::V4(v4)) {
+                return Err(
+                    "Tautan ke alamat IP lokal, loopback, atau jaringan privat tidak diizinkan."
+                        .to_string(),
+                );
+            }
+        }
+        Host::Ipv6(v6) => {
+            if is_forbidden_ip(IpAddr::V6(v6)) {
+                return Err(
+                    "Tautan ke alamat IPv6 lokal, loopback, atau jaringan privat tidak diizinkan."
+                        .to_string(),
+                );
+            }
+        }
+        Host::Domain(domain) => {
+            if is_forbidden_hostname(domain) {
+                return Err(
+                    "Nama host lokal/internal (localhost, .local, .internal) tidak diizinkan."
+                        .to_string(),
+                );
+            }
+            let port = parsed
+                .port_or_known_default()
+                .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+            if let Ok(addrs) = (domain, port).to_socket_addrs() {
+                for addr in addrs {
+                    if is_forbidden_ip(addr.ip()) {
+                        return Err(
+                            "Host tujuan mengarah ke alamat IP lokal, loopback, atau jaringan privat yang tidak diizinkan."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(parsed)
+}
+
+fn build_safe_remote_http_client(
+    timeout_secs: u64,
+    allow_http_for_ics: bool,
+) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Terlalu banyak pengalihan (redirect) tautan eksternal.");
+        }
+        if let Err(msg) = validate_remote_https_url(attempt.url().as_str(), allow_http_for_ics) {
+            return attempt.error(msg);
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(policy)
+        .build()
+        .map_err(|_| "Gagal menginisialisasi klien HTTPS yang aman.".to_string())
 }
 
 pub async fn fetch_credential_json_from_url(
     url: &str,
 ) -> Result<(String, ParsedGoogleCredential), String> {
     let parsed_url = validate_remote_https_url(url, false)?;
-    let client = build_http_client(15)?;
+    let client = build_safe_remote_http_client(15, false)?;
     let resp = client
         .get(parsed_url)
         .send()
@@ -1505,10 +1659,13 @@ pub async fn fetch_credential_json_from_url(
             resp.status().as_u16()
         ));
     }
-    let body = resp
-        .text()
-        .await
-        .map_err(|_| "Gagal membaca isi file credential JSON.".to_string())?;
+    let body = read_response_text_capped(
+        resp,
+        MAX_CREDENTIAL_JSON_BYTES,
+        "Gagal membaca isi file credential JSON.",
+        "Ukuran file credential JSON melebihi batas maksimal 256 KB.",
+    )
+    .await?;
     let cred = parse_google_credential_json(&body)?;
     Ok((body, cred))
 }
@@ -1531,34 +1688,93 @@ struct StoredCalendarIntegrationRow {
     last_sync_error: String,
 }
 
+impl Drop for StoredCalendarIntegrationRow {
+    fn drop(&mut self) {
+        self.credential_json.zeroize();
+        self.client_secret.zeroize();
+        self.oauth_tokens_enc.zeroize();
+    }
+}
+
+fn protect_calendar_secret(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Ok(String::new());
+    }
+    if clean.starts_with(DPAPI_VALUE_PREFIX) {
+        return Ok(clean.to_string());
+    }
+    let cipher = protect_bytes(clean.as_bytes())?;
+    Ok(format!("{DPAPI_VALUE_PREFIX}{}", STANDARD.encode(cipher)))
+}
+
+fn unprotect_calendar_secret(stored: &str) -> Result<(String, bool), String> {
+    let clean = stored.trim();
+    if clean.is_empty() {
+        return Ok((String::new(), false));
+    }
+    if let Some(b64) = clean.strip_prefix(DPAPI_VALUE_PREFIX) {
+        let cipher = STANDARD
+            .decode(b64)
+            .map_err(|_| "Format kredensial Google Calendar terenkripsi tidak valid.".to_string())?;
+        let plain = unprotect_bytes(&cipher)?;
+        let text = String::from_utf8(plain.to_vec())
+            .map_err(|_| "Isi kredensial Google Calendar terenkripsi tidak valid.".to_string())?;
+        Ok((text, false))
+    } else {
+        Ok((clean.to_string(), true))
+    }
+}
+
 fn read_integration_row(conn: &Connection) -> Result<StoredCalendarIntegrationRow, String> {
     let _ = conn.execute("INSERT OR IGNORE INTO calendar_integrations (id) VALUES (1);", []);
-    conn.query_row(
-        "SELECT mode, credential_source, credential_url, credential_json, client_id, client_secret,
-                calendar_id, ical_url, oauth_tokens_enc, account_email, connected,
-                auto_sync_enabled, last_sync_at, last_sync_error
-         FROM calendar_integrations WHERE id = 1;",
-        [],
-        |r| {
-            Ok(StoredCalendarIntegrationRow {
-                mode: r.get(0)?,
-                credential_source: r.get(1)?,
-                credential_url: r.get(2)?,
-                credential_json: r.get(3)?,
-                client_id: r.get(4)?,
-                client_secret: r.get(5)?,
-                calendar_id: r.get(6)?,
-                ical_url: r.get(7)?,
-                oauth_tokens_enc: r.get(8)?,
-                account_email: r.get(9)?,
-                connected: r.get::<_, i64>(10)? != 0,
-                auto_sync_enabled: r.get::<_, i64>(11)? != 0,
-                last_sync_at: r.get(12)?,
-                last_sync_error: r.get(13)?,
-            })
-        },
-    )
-    .map_err(|err| format!("Gagal membaca pengaturan integrasi kalender: {err}"))
+    let mut row = conn
+        .query_row(
+            "SELECT mode, credential_source, credential_url, credential_json, client_id, client_secret,
+                    calendar_id, ical_url, oauth_tokens_enc, account_email, connected,
+                    auto_sync_enabled, last_sync_at, last_sync_error
+             FROM calendar_integrations WHERE id = 1;",
+            [],
+            |r| {
+                Ok(StoredCalendarIntegrationRow {
+                    mode: r.get(0)?,
+                    credential_source: r.get(1)?,
+                    credential_url: r.get(2)?,
+                    credential_json: r.get(3)?,
+                    client_id: r.get(4)?,
+                    client_secret: r.get(5)?,
+                    calendar_id: r.get(6)?,
+                    ical_url: r.get(7)?,
+                    oauth_tokens_enc: r.get(8)?,
+                    account_email: r.get(9)?,
+                    connected: r.get::<_, i64>(10)? != 0,
+                    auto_sync_enabled: r.get::<_, i64>(11)? != 0,
+                    last_sync_at: r.get(12)?,
+                    last_sync_error: r.get(13)?,
+                })
+            },
+        )
+        .map_err(|err| format!("Gagal membaca pengaturan integrasi kalender: {err}"))?;
+
+    let (plain_json, json_legacy) = unprotect_calendar_secret(&row.credential_json)?;
+    let (plain_secret, secret_legacy) = unprotect_calendar_secret(&row.client_secret)?;
+    row.credential_json = plain_json;
+    row.client_secret = plain_secret;
+
+    // Migrasi transparan baris lama yang masih plaintext ke DPAPI tanpa memutus sesi aktif.
+    if (json_legacy || secret_legacy)
+        && let Ok(enc_json) = protect_calendar_secret(&row.credential_json)
+        && let Ok(enc_secret) = protect_calendar_secret(&row.client_secret)
+    {
+        let _ = conn.execute(
+            "UPDATE calendar_integrations
+             SET credential_json = $1, client_secret = $2
+             WHERE id = 1;",
+            params![enc_json, enc_secret],
+        );
+    }
+
+    Ok(row)
 }
 
 fn to_public_status(row: &StoredCalendarIntegrationRow, app_dir: &Path) -> CalendarIntegrationStatus {
@@ -1645,22 +1861,24 @@ pub async fn save_calendar_integration(
         .as_ref()
         .ok_or_else(|| "Database masih terkunci.".to_string())?;
     let prev = read_integration_row(conn)?;
-    let final_secret = if input.clear_client_secret == Some(true) {
+    let final_secret = Zeroizing::new(if input.clear_client_secret == Some(true) {
         String::new()
     } else {
-        explicit_secret.unwrap_or(prev.client_secret)
-    };
-    let final_json = if cred_json.is_empty() && cred_source == "json" {
-        prev.credential_json
+        explicit_secret.unwrap_or_else(|| prev.client_secret.clone())
+    });
+    let final_json = Zeroizing::new(if cred_json.is_empty() && cred_source == "json" {
+        prev.credential_json.clone()
     } else {
         cred_json
-    };
+    });
     let final_client_id = if client_id.is_empty() && cred_source != "env" {
-        prev.client_id
+        prev.client_id.clone()
     } else {
         client_id
     };
     let auto_sync = i64::from(input.auto_sync_enabled.unwrap_or(prev.auto_sync_enabled));
+    let enc_json = protect_calendar_secret(&final_json)?;
+    let enc_secret = protect_calendar_secret(&final_secret)?;
 
     conn.execute(
         "UPDATE calendar_integrations
@@ -1680,9 +1898,9 @@ pub async fn save_calendar_integration(
             mode,
             cred_source,
             cred_url,
-            final_json,
+            enc_json,
             final_client_id,
-            final_secret,
+            enc_secret,
             calendar_id,
             ical_url,
             auto_sync
@@ -1775,6 +1993,7 @@ async fn fetch_google_email(client: &reqwest::Client, access_token: &str) -> Str
 }
 
 pub async fn connect_google_calendar<F>(
+    cal_state: &CalendarState,
     db_state: &DbState,
     app_dir: &Path,
     stop_flag: Arc<AtomicBool>,
@@ -1783,6 +2002,10 @@ pub async fn connect_google_calendar<F>(
 where
     F: FnOnce(&str) -> Result<(), String>,
 {
+    let _op_guard = cal_state.op_lock.try_lock().map_err(|_| {
+        "Proses otorisasi Google Calendar sedang berjalan. Selesaikan atau batalkan proses sebelumnya."
+            .to_string()
+    })?;
     let row = {
         let guard = db_state.lock_conn()?;
         let conn = guard
@@ -1972,10 +2195,10 @@ pub async fn sync_ical_feed(
             .as_ref()
             .ok_or_else(|| "Database masih terkunci.".to_string())?;
         let row = read_integration_row(conn)?;
-        opt_trimmed(override_url).unwrap_or(row.ical_url)
+        opt_trimmed(override_url).unwrap_or_else(|| row.ical_url.clone())
     };
     let parsed_url = validate_remote_https_url(&url_str, true)?;
-    let client = build_http_client(20)?;
+    let client = build_safe_remote_http_client(20, true)?;
 
     let body_res = async {
         let resp = client
@@ -1989,9 +2212,13 @@ pub async fn sync_ical_feed(
                 resp.status().as_u16()
             ));
         }
-        resp.text()
-            .await
-            .map_err(|_| "Gagal membaca isi umpan kalender .ics.".to_string())
+        read_response_text_capped(
+            resp,
+            MAX_ICAL_FEED_BYTES,
+            "Gagal membaca isi umpan kalender .ics.",
+            "Ukuran umpan kalender .ics melebihi batas maksimal 5 MB.",
+        )
+        .await
     }
     .await;
 
@@ -2120,8 +2347,10 @@ struct GoogleEventRaw {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GoogleEventListResp {
     items: Option<Vec<GoogleEventRaw>>,
+    next_page_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2245,13 +2474,14 @@ async fn push_single_google_event(
     Ok(parsed.id)
 }
 
-async fn delete_single_google_event(
+async fn delete_single_google_event_at(
     client: &reqwest::Client,
+    api_base: &str,
     access_token: &str,
     encoded_cal_id: &str,
     event_id: &str,
 ) -> Result<(), String> {
-    let url = format!("{GOOGLE_CALENDAR_API_BASE}/{encoded_cal_id}/events/{event_id}");
+    let url = format!("{api_base}/{encoded_cal_id}/events/{event_id}");
     let resp = client
         .delete(&url)
         .header(AUTHORIZATION, format!("Bearer {access_token}"))
@@ -2264,6 +2494,59 @@ async fn delete_single_google_event(
     } else {
         Err(format!("Google Calendar menolak penghapusan agenda (HTTP {status})."))
     }
+}
+
+async fn delete_single_google_event(
+    client: &reqwest::Client,
+    access_token: &str,
+    encoded_cal_id: &str,
+    event_id: &str,
+) -> Result<(), String> {
+    delete_single_google_event_at(
+        client,
+        GOOGLE_CALENDAR_API_BASE,
+        access_token,
+        encoded_cal_id,
+        event_id,
+    )
+    .await
+}
+
+async fn sync_pending_rpl_deletes_at(
+    db_state: &DbState,
+    client: &reqwest::Client,
+    api_base: &str,
+    access_token: &str,
+    encoded_cal_id: &str,
+    pending_rpl_delete: &[(i64, String)],
+) -> Result<(usize, usize, String), String> {
+    let mut deleted_count = 0usize;
+    let mut error_count = 0usize;
+    let mut last_error = String::new();
+
+    for (rpl_id, gid) in pending_rpl_delete {
+        match delete_single_google_event_at(client, api_base, access_token, encoded_cal_id, gid)
+            .await
+        {
+            Ok(()) => {
+                let guard = db_state.lock_conn()?;
+                if let Some(conn) = guard.as_ref() {
+                    let _ = conn.execute(
+                        "UPDATE rpl_documents
+                         SET google_event_id = NULL, last_synced_at = ''
+                         WHERE id = $1;",
+                        [rpl_id],
+                    );
+                }
+                deleted_count += 1;
+            }
+            Err(err) => {
+                error_count += 1;
+                last_error = err;
+            }
+        }
+    }
+    Ok((deleted_count, error_count, last_error))
 }
 
 pub async fn delete_calendar_event_and_remote(
@@ -2377,7 +2660,7 @@ pub async fn sync_google_calendar_now(
         google_event_id: Option<String>,
     }
 
-    let (pending_cal, pending_delete, pending_rpl) = {
+    let (pending_cal, pending_delete, pending_rpl, pending_rpl_delete) = {
         let guard = db_state.lock_conn()?;
         let conn = guard
             .as_ref()
@@ -2427,6 +2710,7 @@ pub async fn sync_google_calendar_now(
                         tanggal_rencana, waktu_mulai, waktu_selesai, google_event_id
                  FROM rpl_documents
                  WHERE trim(coalesce(tanggal_rencana, '')) <> ''
+                   AND coalesce(status, '') <> 'draft'
                    AND (google_event_id IS NULL OR trim(coalesce(last_synced_at, '')) = '');",
             )
             .map_err(|err| format!("Gagal menyiapkan antrean dorong RPL: {err}"))?;
@@ -2449,7 +2733,21 @@ pub async fn sync_google_calendar_now(
             .filter_map(Result::ok)
             .collect::<Vec<_>>();
 
-        (pending_cal, pending_delete, pending_rpl)
+        let mut rd_stmt = conn
+            .prepare(
+                "SELECT id, google_event_id
+                 FROM rpl_documents
+                 WHERE trim(coalesce(google_event_id, '')) <> ''
+                   AND (trim(coalesce(tanggal_rencana, '')) = '' OR coalesce(status, '') = 'draft');",
+            )
+            .map_err(|err| format!("Gagal menyiapkan antrean hapus RPL Google Calendar: {err}"))?;
+        let pending_rpl_delete = rd_stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|err| format!("Gagal membaca antrean hapus RPL Google Calendar: {err}"))?
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+
+        (pending_cal, pending_delete, pending_rpl, pending_rpl_delete)
     };
 
     let mut pushed_count = 0usize;
@@ -2478,6 +2776,21 @@ pub async fn sync_google_calendar_now(
                 let _ = conn.execute("DELETE FROM calendar_events WHERE id = $1;", [del_id]);
             }
         }
+    }
+
+    let (rpl_del_ok, rpl_del_err, rpl_del_msg) = sync_pending_rpl_deletes_at(
+        db_state,
+        &client,
+        GOOGLE_CALENDAR_API_BASE,
+        &access_token,
+        &encoded_cal_id,
+        &pending_rpl_delete,
+    )
+    .await?;
+    pushed_count += rpl_del_ok;
+    error_count += rpl_del_err;
+    if !rpl_del_msg.is_empty() {
+        last_error = rpl_del_msg;
     }
 
     for ev in pending_cal {
@@ -2567,43 +2880,66 @@ pub async fn sync_google_calendar_now(
         }
     }
 
-    // Pull agenda dari Google Calendar (-60 hari s.d. +365 hari)
+    // Pull agenda dari Google Calendar (-60 hari s.d. +365 hari) dengan paginasi nextPageToken
     let now_s = now_unix_secs();
     let time_min = format_utc_iso(now_s.saturating_sub(60 * 86_400));
     let time_max = format_utc_iso(now_s.saturating_add(365 * 86_400));
     let list_url = format!("{GOOGLE_CALENDAR_API_BASE}/{encoded_cal_id}/events");
-    let pull_resp = client
-        .get(&list_url)
-        .query(&[
-            ("singleEvents", "true"),
-            ("maxResults", "250"),
-            ("timeMin", time_min.as_str()),
-            ("timeMax", time_max.as_str()),
-        ])
-        .header(AUTHORIZATION, format!("Bearer {}", *access_token))
-        .send()
-        .await
-        .map_err(|_| "Gagal menarik daftar agenda dari Google Calendar.".to_string())?;
+    let mut all_remote_items: Vec<GoogleEventRaw> = Vec::new();
+    let mut page_token: Option<String> = None;
 
-    if !pull_resp.status().is_success() {
-        let err_msg = format!(
-            "Google Calendar menolak pembacaan agenda (HTTP {}).",
-            pull_resp.status().as_u16()
-        );
-        let guard = db_state.lock_conn()?;
-        if let Some(conn) = guard.as_ref() {
-            let _ = conn.execute(
-                "UPDATE calendar_integrations SET last_sync_error = $1, updated_at = datetime('now') WHERE id = 1;",
-                [&err_msg],
-            );
+    for _ in 0..MAX_GCAL_PAGES {
+        let mut query_params = vec![
+            ("singleEvents", "true".to_string()),
+            ("maxResults", "250".to_string()),
+            ("timeMin", time_min.clone()),
+            ("timeMax", time_max.clone()),
+        ];
+        if let Some(ref token) = page_token {
+            query_params.push(("pageToken", token.clone()));
         }
-        return Err(err_msg);
-    }
 
-    let list_json: GoogleEventListResp = pull_resp
-        .json()
-        .await
-        .map_err(|_| "Format daftar agenda Google Calendar tidak valid.".to_string())?;
+        let pull_resp = client
+            .get(&list_url)
+            .query(&query_params)
+            .header(AUTHORIZATION, format!("Bearer {}", *access_token))
+            .send()
+            .await
+            .map_err(|_| "Gagal menarik daftar agenda dari Google Calendar.".to_string())?;
+
+        if !pull_resp.status().is_success() {
+            let err_msg = format!(
+                "Google Calendar menolak pembacaan agenda (HTTP {}).",
+                pull_resp.status().as_u16()
+            );
+            let guard = db_state.lock_conn()?;
+            if let Some(conn) = guard.as_ref() {
+                let _ = conn.execute(
+                    "UPDATE calendar_integrations SET last_sync_error = $1, updated_at = datetime('now') WHERE id = 1;",
+                    [&err_msg],
+                );
+            }
+            return Err(err_msg);
+        }
+
+        let body = read_response_text_capped(
+            pull_resp,
+            MAX_ICAL_FEED_BYTES,
+            "Gagal membaca daftar agenda Google Calendar.",
+            "Respons daftar agenda Google Calendar melebihi batas ukuran 5 MB.",
+        )
+        .await?;
+        let list_json: GoogleEventListResp = serde_json::from_str(&body)
+            .map_err(|_| "Format daftar agenda Google Calendar tidak valid.".to_string())?;
+
+        if let Some(mut items) = list_json.items {
+            all_remote_items.append(&mut items);
+        }
+        match list_json.next_page_token.filter(|s| !s.trim().is_empty()) {
+            Some(next) => page_token = Some(next),
+            None => break,
+        }
+    }
 
     let (pulled_inserted, pulled_updated, final_status) = {
         let guard = db_state.lock_conn()?;
@@ -2636,7 +2972,7 @@ pub async fn sync_google_calendar_now(
         }
 
         let mut remote_events = Vec::new();
-        for ev in list_json.items.unwrap_or_default() {
+        for ev in all_remote_items {
             if ev.status.as_deref() == Some("cancelled") || known_local_gids.contains(&ev.id) {
                 continue;
             }
@@ -2918,5 +3254,252 @@ mod tests {
         assert!(parse_google_credential_json(r#"{"foo":"bar"}"#).is_err());
         assert!(validate_remote_https_url("http://evil.example/cred.json", false).is_err());
         assert!(validate_remote_https_url("https://calendar.google.com/calendar/ical/abc/basic.ics", true).is_ok());
+    }
+
+    #[test]
+    fn validate_remote_https_url_blocks_loopback_link_local_and_private_ips() {
+        for blocked in [
+            "https://localhost/cred.json",
+            "https://sub.localhost/cred.json",
+            "https://intranet.local/cal.ics",
+            "https://svc.internal/cred.json",
+            "https://metadata/cred.json",
+            "https://127.0.0.1/cred.json",
+            "http://127.0.5.1/cal.ics",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/cred.json",
+            "https://172.16.0.1/cred.json",
+            "https://172.31.255.10/cred.json",
+            "https://192.168.1.10/cred.json",
+            "https://100.64.0.1/cred.json",
+            "https://0.0.0.0/cred.json",
+            "https://[::1]/cred.json",
+            "https://[::ffff:127.0.0.1]/cred.json",
+            "https://[fe80::1]/cred.json",
+            "https://[fc00::1]/cred.json",
+            "https://user:pass@calendar.google.com/cred.json",
+        ] {
+            assert!(
+                validate_remote_https_url(blocked, true).is_err(),
+                "SSRF URL harus ditolak: {blocked}"
+            );
+        }
+
+        assert!(validate_remote_https_url("https://172.32.0.1/cal.ics", true).is_ok());
+    }
+
+    #[test]
+    fn calendar_integration_encrypts_secrets_with_dpapi_and_migrates_legacy_plaintext() {
+        let dir = TempDirGuard::new("dpapi_migrate");
+        let paths = DbPaths::from_dir(&dir.0);
+        let db_state = DbState::new();
+        {
+            let mut slot = db_state.lock_conn().unwrap();
+            setup_pin_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+        }
+
+        let status = tauri::async_runtime::block_on(save_calendar_integration(
+            &db_state,
+            &dir.0,
+            SaveCalendarIntegrationInput {
+                mode: "oauth_credential".to_string(),
+                credential_source: Some("manual".to_string()),
+                credential_url: None,
+                credential_json: None,
+                client_id: Some("cid-test.apps.googleusercontent.com".to_string()),
+                client_secret: Some("super-secret-value".to_string()),
+                clear_client_secret: None,
+                calendar_id: Some("primary".to_string()),
+                ical_url: None,
+                auto_sync_enabled: Some(true),
+            },
+        ))
+        .unwrap();
+        assert!(status.has_client_secret);
+
+        let guard = db_state.lock_conn().unwrap();
+        let conn = guard.as_ref().unwrap();
+        let stored_secret: String = conn
+            .query_row(
+                "SELECT client_secret FROM calendar_integrations WHERE id = 1;",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(stored_secret.starts_with(DPAPI_VALUE_PREFIX));
+        assert_ne!(stored_secret, "super-secret-value");
+
+        // Simulasikan baris lama yang masih plaintext lalu pastikan termigrasi saat dibaca
+        let legacy_json = r#"{"installed":{"client_id":"cid-old","client_secret":"json-sec"}}"#;
+        conn.execute(
+            "UPDATE calendar_integrations SET credential_json = $1, client_secret = $2 WHERE id = 1;",
+            params![legacy_json, "legacy-secret-123"],
+        )
+        .unwrap();
+
+        let row = read_integration_row(conn).unwrap();
+        assert_eq!(row.client_secret, "legacy-secret-123");
+        assert_eq!(row.credential_json, legacy_json);
+
+        let (upgraded_json, upgraded_secret): (String, String) = conn
+            .query_row(
+                "SELECT credential_json, client_secret FROM calendar_integrations WHERE id = 1;",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(upgraded_json.starts_with(DPAPI_VALUE_PREFIX));
+        assert!(upgraded_secret.starts_with(DPAPI_VALUE_PREFIX));
+    }
+
+    #[test]
+    fn rpl_clearing_plan_date_or_draft_clears_google_event_id_and_syncs_delete() {
+        let dir = TempDirGuard::new("rpl_clear_gid");
+        let paths = DbPaths::from_dir(&dir.0);
+        let db_state = DbState::new();
+        {
+            let mut slot = db_state.lock_conn().unwrap();
+            setup_pin_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+            let conn = slot.as_ref().unwrap();
+            conn.execute_batch(
+                "INSERT INTO rpl_documents (
+                    academic_year, semester, target_class, service_component, komponen_pop,
+                    service_domain, topic, skkpd_goal, purpose, method, media, status,
+                    tanggal_rencana, waktu_mulai, waktu_selesai, google_event_id, last_synced_at
+                 ) VALUES
+                 ('2025/2026', 'Ganjil', 'X-1', 'Layanan Klasikal', 'Layanan Dasar',
+                  'Pribadi', 'Topik 1', 'Tujuan', 'Maksud', 'Diskusi', 'Slide', 'terjadwal',
+                  '2026-12-20', '08:00', '08:45', 'gcal-rpl-1', '2026-12-01T00:00:00Z'),
+                 ('2025/2026', 'Ganjil', 'X-2', 'Layanan Klasikal', 'Layanan Dasar',
+                  'Sosial', 'Topik 2', 'Tujuan', 'Maksud', 'Diskusi', 'Slide', 'terjadwal',
+                  '2026-12-21', '09:00', '09:45', 'gcal-rpl-2', '2026-12-01T00:00:00Z');",
+            )
+            .unwrap();
+
+            // 1) Saat OAuth tidak aktif: mengosongkan tanggal_rencana langsung membersihkan google_event_id
+            let updated_offline = update_rpl_tracker_on_conn(
+                conn,
+                UpdateRplTrackerInput {
+                    id: 1,
+                    semester: None,
+                    komponen_pop: None,
+                    status: "terjadwal".to_string(),
+                    tanggal_rencana: None,
+                    waktu_mulai: None,
+                    waktu_selesai: None,
+                    tanggal_realisasi: None,
+                    catatan_evaluasi: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(updated_offline.google_event_id, None);
+
+            // 2) Saat OAuth aktif: ID event dipertahankan sampai sync menghapusnya di Google Calendar
+            conn.execute(
+                "UPDATE calendar_integrations
+                 SET mode = 'oauth_credential', connected = 1, oauth_tokens_enc = 'dummy'
+                 WHERE id = 1;",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE rpl_documents SET tanggal_rencana = '2026-12-20', google_event_id = 'gcal-rpl-1' WHERE id = 1;",
+                [],
+            )
+            .unwrap();
+
+            let cleared_date = update_rpl_tracker_on_conn(
+                conn,
+                UpdateRplTrackerInput {
+                    id: 1,
+                    semester: None,
+                    komponen_pop: None,
+                    status: "terjadwal".to_string(),
+                    tanggal_rencana: None,
+                    waktu_mulai: None,
+                    waktu_selesai: None,
+                    tanggal_realisasi: None,
+                    catatan_evaluasi: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(cleared_date.google_event_id.as_deref(), Some("gcal-rpl-1"));
+
+            let reverted_draft = update_rpl_tracker_on_conn(
+                conn,
+                UpdateRplTrackerInput {
+                    id: 2,
+                    semester: None,
+                    komponen_pop: None,
+                    status: "draft".to_string(),
+                    tanggal_rencana: Some("2026-12-21".to_string()),
+                    waktu_mulai: None,
+                    waktu_selesai: None,
+                    tanggal_realisasi: None,
+                    catatan_evaluasi: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(reverted_draft.google_event_id.as_deref(), Some("gcal-rpl-2"));
+        }
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let api_base = format!("http://{}:{}/calendars", addr.ip(), addr.port());
+        let handle = std::thread::spawn(move || {
+            let mut paths_hit = Vec::new();
+            for _ in 0..2 {
+                let req = server.recv().unwrap();
+                assert_eq!(req.method().as_str(), "DELETE");
+                paths_hit.push(req.url().to_string());
+                let _ = req.respond(tiny_http::Response::empty(204));
+            }
+            paths_hit
+        });
+
+        let pending = vec![
+            (1i64, "gcal-rpl-1".to_string()),
+            (2i64, "gcal-rpl-2".to_string()),
+        ];
+        let client = build_http_client(5).unwrap();
+        let (deleted, errors, _) = tauri::async_runtime::block_on(sync_pending_rpl_deletes_at(
+            &db_state, &client, &api_base, "tok", "primary", &pending,
+        ))
+        .unwrap();
+        let hits = handle.join().unwrap();
+
+        assert_eq!(deleted, 2);
+        assert_eq!(errors, 0);
+        assert!(hits.iter().any(|p| p == "/calendars/primary/events/gcal-rpl-1"));
+        assert!(hits.iter().any(|p| p == "/calendars/primary/events/gcal-rpl-2"));
+
+        let guard = db_state.lock_conn().unwrap();
+        let conn = guard.as_ref().unwrap();
+        let g1: Option<String> = conn
+            .query_row("SELECT google_event_id FROM rpl_documents WHERE id = 1;", [], |r| r.get(0))
+            .unwrap();
+        let g2: Option<String> = conn
+            .query_row("SELECT google_event_id FROM rpl_documents WHERE id = 2;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(g1, None);
+        assert_eq!(g2, None);
+    }
+
+    #[test]
+    fn connect_google_calendar_op_lock_blocks_concurrent_launch() {
+        let dir = TempDirGuard::new("cal_op_lock");
+        let db_state = DbState::new();
+        let cal_state = CalendarState::new();
+        let _busy = cal_state.op_lock.try_lock().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let err = tauri::async_runtime::block_on(connect_google_calendar(
+            &cal_state,
+            &db_state,
+            &dir.0,
+            stop,
+            |_| Ok(()),
+        ))
+        .unwrap_err();
+        assert!(err.contains("sedang berjalan"));
     }
 }
