@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import {
   Check,
   Copy,
@@ -58,8 +59,10 @@ export function WifiSyncModal({
 
   const [scanningHosts, setScanningHosts] = useState(false);
   const [discoveredHosts, setDiscoveredHosts] = useState<DiscoveredWifiHost[]>([]);
+  const [selectedHost, setSelectedHost] = useState<DiscoveredWifiHost | null>(null);
   const [scanDoneOnce, setScanDoneOnce] = useState(false);
   const [pairingCodeInput, setPairingCodeInput] = useState('');
+  const pairingInputRef = useRef<HTMLInputElement>(null);
   const [syncingPeer, setSyncingPeer] = useState(false);
   const [lastSummary, setLastSummary] = useState<SyncExchangeSummary | null>(null);
   const [syncState, setSyncState] = useState<WifiSyncLocalState>(() => loadWifiSyncState());
@@ -96,9 +99,21 @@ export function WifiSyncModal({
     if (!open) {
       manualStopRef.current = false;
       setHostError('');
+      setSelectedHost(null);
       return;
     }
     setSyncState(loadWifiSyncState());
+    if (!isTauriRuntime()) return;
+    let active = true;
+    const unlistenPromise = listen('lan-server-stopped', () => {
+      if (!active) return;
+      manualStopRef.current = true;
+      setHostError('Mode berbagi dihentikan otomatis setelah 5 kali percobaan kode pasangan salah.');
+    });
+    return () => {
+      active = false;
+      void unlistenPromise.then((fn) => fn());
+    };
   }, [open]);
 
   useEffect(() => {
@@ -135,6 +150,7 @@ export function WifiSyncModal({
     try {
       const list = await discoverWifiSyncHosts();
       setDiscoveredHosts(list);
+      setSelectedHost((prev) => (prev ? list.find((h) => h.peerUrl === prev.peerUrl) ?? null : null));
       setScanDoneOnce(true);
       if (list.length === 0) {
         notify('info', 'Belum ada perangkat lain yang aktif berbagi di Wi-Fi yang sama.');
@@ -149,21 +165,38 @@ export function WifiSyncModal({
   }
 
   async function handleSyncWithDiscoveredHost(host: DiscoveredWifiHost) {
+    setSelectedHost(host);
+    const digits = pairingCodeInput.replace(/\D/g, '');
+    if (digits.length !== 6) {
+      pairingInputRef.current?.focus();
+      notify(
+        'info',
+        `Perangkat ${host.deviceName} dipilih. Masukkan kode 6 digit dari layar perangkat tersebut di bawah ini.`,
+      );
+      return;
+    }
     setSyncingPeer(true);
     try {
       const label = host.schoolName
         ? `${host.deviceName} (${host.schoolName})`
         : host.deviceName;
-      const { summary, nextState } = await runWifiSyncExchange(db, host.peerUrl, syncState, label);
+      const { summary, nextState } = await runWifiSyncExchange(
+        db,
+        host.peerUrl,
+        digits,
+        syncState,
+        label,
+      );
       setSyncState(nextState);
       setLastSummary(summary);
+      setPairingCodeInput('');
       await onReload();
       notify(
         'success',
         `Sinkronisasi selesai: ${summary.pushedCount} data dikirim, +${summary.pulledInserted} baru & ${summary.pulledUpdated} diperbarui.`,
       );
-    } catch {
-      notify('error', 'Tidak dapat terhubung ke perangkat tersebut. Pastikan mode berbagi di perangkat tujuan masih aktif.');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
     } finally {
       setSyncingPeer(false);
     }
@@ -178,7 +211,12 @@ export function WifiSyncModal({
     }
     setSyncingPeer(true);
     try {
-      const { summary, nextState } = await connectWifiSyncByCode(db, digits, syncState);
+      const { summary, nextState } = await connectWifiSyncByCode(
+        db,
+        digits,
+        syncState,
+        selectedHost,
+      );
       setSyncState(nextState);
       setLastSummary(summary);
       setPairingCodeInput('');
@@ -261,8 +299,8 @@ export function WifiSyncModal({
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-[#475569]">
                 <p>
                   {hostError
-                    ? 'Sambungan berbagi belum aktif. Klik tombol di bawah untuk mengaktifkan kembali mode berbagi di Wi-Fi.'
-                    : 'Mode berbagi sedang dihentikan. Aktifkan kembali agar perangkat Guru BK rekan di Wi-Fi yang sama dapat terhubung dengan satu klik.'}
+                    ? hostError
+                    : 'Mode berbagi sedang dihentikan. Aktifkan kembali agar perangkat Guru BK rekan di Wi-Fi yang sama dapat terhubung dengan verifikasi kode 6 digit.'}
                 </p>
                 <div className="mt-3">
                   <button
@@ -304,7 +342,7 @@ export function WifiSyncModal({
                     {activePairingCode || '------'}
                   </p>
                   <p className="mt-2 text-xs text-[#64748B]">
-                    Perangkat penerima cukup memindai Wi-Fi atau mengetik kode 6 digit ini untuk bertukar data.
+                    Perangkat penerima wajib memasukkan kode 6 digit ini untuk memverifikasi enkripsi dan bertukar data (maks. 5 percobaan salah).
                   </p>
                   <div className="mt-3 flex flex-wrap justify-center gap-2">
                     <button type="button" onClick={handleCopyPairingCode} className={btnSecondary}>
@@ -363,31 +401,47 @@ export function WifiSyncModal({
 
               {discoveredHosts.length > 0 ? (
                 <ul className="space-y-2">
-                  {discoveredHosts.map((host) => (
-                    <li
-                      key={host.peerUrl}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <Laptop className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
-                        <div>
-                          <p className="text-xs font-bold text-[#0F172A]">{host.deviceName}</p>
-                          <p className="text-[11px] text-[#475569]">
-                            {host.schoolName || 'SI Guru BK Aktif'}
-                          </p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={syncingPeer}
-                        onClick={() => void handleSyncWithDiscoveredHost(host)}
-                        className={btnPrimary}
+                  {discoveredHosts.map((host) => {
+                    const isSelected = selectedHost?.peerUrl === host.peerUrl;
+                    return (
+                      <li
+                        key={host.peerUrl}
+                        className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 ${
+                          isSelected
+                            ? 'border-[#0F766E] bg-teal-50/50'
+                            : 'border-slate-200 bg-white'
+                        }`}
                       >
-                        <RefreshCw className={`h-3.5 w-3.5 ${syncingPeer ? 'animate-spin' : ''}`} aria-hidden="true" />
-                        <span>{syncingPeer ? 'Menyinkronkan...' : 'Hubungkan & Sinkronkan'}</span>
-                      </button>
-                    </li>
-                  ))}
+                        <div className="flex items-center gap-2.5">
+                          <Laptop className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+                          <div>
+                            <p className="text-xs font-bold text-[#0F172A]">{host.deviceName}</p>
+                            <p className="text-[11px] text-[#475569]">
+                              {host.schoolName || 'SI Guru BK Aktif'}
+                              {isSelected ? ' • Dipilih' : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={syncingPeer}
+                          onClick={() => void handleSyncWithDiscoveredHost(host)}
+                          className={btnPrimary}
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${syncingPeer ? 'animate-spin' : ''}`} aria-hidden="true" />
+                          <span>
+                            {syncingPeer
+                              ? 'Menyinkronkan...'
+                              : pairingCodeInput.length === 6
+                                ? 'Hubungkan & Sinkronkan'
+                                : isSelected
+                                  ? 'Masukkan Kode 6 Digit'
+                                  : 'Pilih & Sinkronkan'}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
               ) : scanDoneOnce ? (
                 <p className="rounded-lg border border-dashed border-slate-300 bg-white px-3 py-2.5 text-xs text-[#64748B]">
@@ -401,7 +455,8 @@ export function WifiSyncModal({
               className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-2.5"
             >
               <label htmlFor="wifi-sync-pairing-code" className={labelCls}>
-                2. Atau Masukkan Kode 6 Digit dari Perangkat Utama
+                2. Masukkan Kode 6 Digit dari Perangkat Utama
+                {selectedHost ? ` (${selectedHost.deviceName})` : ''}
               </label>
               <div className="flex flex-wrap items-center gap-2.5">
                 <div className="relative min-w-[180px] flex-1">
@@ -410,6 +465,7 @@ export function WifiSyncModal({
                     aria-hidden="true"
                   />
                   <input
+                    ref={pairingInputRef}
                     id="wifi-sync-pairing-code"
                     type="text"
                     inputMode="numeric"

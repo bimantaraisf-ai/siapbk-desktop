@@ -1,4 +1,8 @@
-import { encryptAssessmentSubmission, extractPublicKeyFromHash } from './portalCrypto';
+import {
+  encryptAssessmentSubmission,
+  extractPublicKeyFromHash,
+  extractSessionTokenFromLocation,
+} from './portalCrypto';
 
 interface SessionQuestion {
   id: string;
@@ -99,9 +103,26 @@ async function bootPortal() {
     return;
   }
 
+  const sessionToken = extractSessionTokenFromLocation(
+    window.location.hash,
+    window.location.search,
+  );
+  if (!sessionToken) {
+    renderMessageScreen(
+      root,
+      'Tautan Tanpa Token Sesi',
+      'Token sesi QR tidak ditemukan pada alamat URL. Silakan pindai ulang QR Code langsung dari layar Guru BK.',
+      true,
+    );
+    return;
+  }
+
   let session: SessionInfo;
   try {
-    const res = await fetch('/api/session', { cache: 'no-store' });
+    const res = await fetch('/api/session', {
+      cache: 'no-store',
+      headers: { 'X-Session-Token': sessionToken },
+    });
     if (!res.ok) throw new Error('Sesi tidak aktif.');
     session = (await res.json()) as SessionInfo;
   } catch {
@@ -702,7 +723,10 @@ async function bootPortal() {
       const encryptedPacket = encryptAssessmentSubmission(payload, serverPk);
       const res = await fetch('/api/submit', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Session-Token': sessionToken,
+        },
         body: JSON.stringify(encryptedPacket),
       });
       const body = (await res.json()) as { ok?: boolean; message?: string; error?: string };

@@ -340,12 +340,31 @@ pub fn inspect_backup_archive(archive_path: &Path) -> Result<BackupManifest, Str
     Ok(manifest)
 }
 
+pub fn inspect_backup_archive_when_unlocked(
+    slot: &Option<Connection>,
+    archive_path: &Path,
+) -> Result<BackupManifest, String> {
+    if slot.is_none() {
+        return Err(
+            "Brankas database masih terkunci. Buka kunci dengan PIN terlebih dahulu untuk memeriksa cadangan."
+                .to_string(),
+        );
+    }
+    inspect_backup_archive(archive_path)
+}
+
 pub fn restore_backup_archive(
     slot: &mut Option<Connection>,
     paths: &DbPaths,
     archive_path: &Path,
     pin: String,
 ) -> Result<BackupManifest, String> {
+    if slot.is_none() {
+        return Err(
+            "Brankas database masih terkunci. Buka kunci dengan PIN terlebih dahulu sebelum memulihkan cadangan."
+                .to_string(),
+        );
+    }
     let work_parent = paths
         .db_path
         .parent()
@@ -354,6 +373,33 @@ pub fn restore_backup_archive(
     let tmp_dir = TempDirGuard::in_dir(work_parent, "restore")?;
     let (manifest, ext_db, ext_salt) = inspect_and_extract_backup(archive_path, &tmp_dir.0)?;
     replace_database_from_verified_pair(slot, paths, &ext_db, &ext_salt, pin)?;
+    Ok(manifest)
+}
+
+pub fn restore_backup_archive_checked(
+    slot: &mut Option<Connection>,
+    paths: &DbPaths,
+    archive_path: &Path,
+    pin: String,
+    cleanup_after: Option<bool>,
+    allowed_staging_path: &Path,
+) -> Result<BackupManifest, String> {
+    if slot.is_none() {
+        return Err(
+            "Brankas database masih terkunci. Buka kunci dengan PIN terlebih dahulu sebelum memulihkan cadangan."
+                .to_string(),
+        );
+    }
+    if cleanup_after == Some(true) && archive_path != allowed_staging_path {
+        return Err(
+            "Penghapusan berkas otomatis hanya diizinkan untuk berkas staging pemulihan aplikasi."
+                .to_string(),
+        );
+    }
+    let manifest = restore_backup_archive(slot, paths, archive_path, pin)?;
+    if cleanup_after == Some(true) && archive_path == allowed_staging_path {
+        let _ = fs::remove_file(archive_path);
+    }
     Ok(manifest)
 }
 
@@ -516,5 +562,69 @@ mod tests {
         lock_slot(&mut slot);
         assert!(unlock_with_paths(&mut slot, &paths, "998877".to_string()).is_err());
         unlock_with_paths(&mut slot, &paths, "112233".to_string()).unwrap();
+    }
+
+    #[test]
+    fn rejects_inspect_and_restore_when_locked_and_blocks_cleanup_outside_staging() {
+        let dir = TempDirGuard::in_dir(&std::env::temp_dir(), "backup_guard").unwrap();
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+
+        setup_pin_with_paths(&mut slot, &paths, "112233".to_string()).unwrap();
+        execute_on_conn(
+            slot.as_ref().unwrap(),
+            "INSERT INTO students (full_name, class_name) VALUES ($1, $2);",
+            vec![JsonValue::String("Siswa Cadangan".into()), JsonValue::String("X-A".into())],
+        )
+        .unwrap();
+
+        let outside_archive = dir.0.join("cadangan_luar.sigurubk");
+        create_backup_archive(&mut slot, &paths, &outside_archive).unwrap();
+
+        let staging_path = crate::gdrive::restore_staging_path(&dir.0);
+        fs::copy(&outside_archive, &staging_path).unwrap();
+
+        // 1. Saat brankas terkunci, inspeksi dan restore wajib ditolak
+        lock_slot(&mut slot);
+        assert!(inspect_backup_archive_when_unlocked(&slot, &outside_archive).is_err());
+        assert!(restore_backup_archive(&mut slot, &paths, &outside_archive, "112233".to_string()).is_err());
+        assert!(
+            restore_backup_archive_checked(
+                &mut slot,
+                &paths,
+                &outside_archive,
+                "112233".to_string(),
+                Some(false),
+                &staging_path,
+            )
+            .is_err()
+        );
+        assert!(outside_archive.exists());
+
+        // 2. Saat brankas terbuka, cleanup_after = Some(true) di luar restore_staging_path ditolak & file tetap utuh
+        unlock_with_paths(&mut slot, &paths, "112233".to_string()).unwrap();
+        let err = restore_backup_archive_checked(
+            &mut slot,
+            &paths,
+            &outside_archive,
+            "112233".to_string(),
+            Some(true),
+            &staging_path,
+        )
+        .unwrap_err();
+        assert!(err.contains("staging"), "pesan tak terduga: {err}");
+        assert!(outside_archive.exists());
+
+        // 3. cleanup_after = Some(true) tepat pada restore_staging_path diizinkan dan menghapus staging setelah pulih
+        restore_backup_archive_checked(
+            &mut slot,
+            &paths,
+            &staging_path,
+            "112233".to_string(),
+            Some(true),
+            &staging_path,
+        )
+        .unwrap();
+        assert!(!staging_path.exists());
     }
 }

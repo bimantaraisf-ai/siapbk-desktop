@@ -50,6 +50,16 @@ export function extractPublicKeyFromHash(hash: string): string {
   return pk;
 }
 
+export function extractSessionTokenFromLocation(hash: string, search = ''): string {
+  for (const raw of [hash.startsWith('#') ? hash.slice(1) : hash, search.startsWith('?') ? search.slice(1) : search]) {
+    if (!raw) continue;
+    const params = new URLSearchParams(raw);
+    const token = (params.get('t') ?? params.get('token') ?? '').trim();
+    if (token) return token;
+  }
+  return '';
+}
+
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   const out = new Uint8Array(a.length + b.length);
   out.set(a, 0);

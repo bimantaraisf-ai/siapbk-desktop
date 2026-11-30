@@ -15,7 +15,8 @@ mod commands {
     use tauri_plugin_opener::OpenerExt as _;
 
     use crate::backup::{
-        BackupManifest, create_backup_archive, inspect_backup_archive, restore_backup_archive,
+        BackupManifest, create_backup_archive, inspect_backup_archive_when_unlocked,
+        restore_backup_archive_checked,
     };
     use crate::calendar::{
         CalendarIntegrationStatus, CalendarScheduleItem, CalendarSyncResult, RplTrackerFilter,
@@ -30,7 +31,7 @@ mod commands {
     use crate::db::{
         DbPaths, DbState, DbStatusResponse, ExecuteResult, change_pin_with_paths,
         execute_on_conn, inspect_status_with_paths, lock_slot, select_on_conn,
-        setup_pin_with_paths, unlock_with_paths, verify_pin_with_paths,
+        setup_pin_with_paths, unlock_with_paths, validate_ipc_sql, verify_pin_with_paths,
     };
     use crate::gdrive::{
         DriveBackupItem, GdriveState, GdriveStatus, PreparedDriveRestore, connect_google_drive,
@@ -39,7 +40,8 @@ mod commands {
     };
     use crate::lan_server::{
         DiscoveredSyncHost, LanIpOption, LanServerState, LanSessionStatus, StartLanSessionInput,
-        SubmitCallback, detect_lan_ips, discover_sync_hosts, exchange_wifi_sync_with_peer,
+        StopCallback, SubmitCallback, detect_lan_ips, discover_sync_hosts,
+        exchange_wifi_sync_with_peer,
     };
 
     pub fn resolve_db_paths(app: &AppHandle) -> Result<DbPaths, String> {
@@ -144,6 +146,7 @@ mod commands {
         query: String,
         bind_values: Option<Vec<JsonValue>>,
     ) -> Result<Vec<Map<String, JsonValue>>, String> {
+        validate_ipc_sql(&query, true)?;
         let guard = state.lock_conn()?;
         let conn = guard
             .as_ref()
@@ -158,6 +161,7 @@ mod commands {
         query: String,
         bind_values: Option<Vec<JsonValue>>,
     ) -> Result<ExecuteResult, String> {
+        validate_ipc_sql(&query, false)?;
         let guard = state.lock_conn()?;
         let conn = guard
             .as_ref()
@@ -193,11 +197,15 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn backup_inspect_archive(archive_path: String) -> Result<BackupManifest, String> {
+    pub fn backup_inspect_archive(
+        state: State<'_, DbState>,
+        archive_path: String,
+    ) -> Result<BackupManifest, String> {
         if archive_path.trim().is_empty() {
             return Err("Lokasi berkas cadangan tidak valid.".to_string());
         }
-        inspect_backup_archive(Path::new(archive_path.trim()))
+        let guard = state.lock_conn()?;
+        inspect_backup_archive_when_unlocked(&guard, Path::new(archive_path.trim()))
     }
 
     #[tauri::command]
@@ -214,11 +222,21 @@ mod commands {
             return Err("Lokasi berkas cadangan tidak valid.".to_string());
         }
         let paths = resolve_db_paths(&app)?;
+        let app_dir = paths
+            .db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let staging_path = restore_staging_path(&app_dir);
         let mut guard = state.lock_conn()?;
-        let manifest = restore_backup_archive(&mut guard, &paths, Path::new(trimmed), pin)?;
-        if cleanup_after == Some(true) {
-            let _ = fs::remove_file(trimmed);
-        }
+        let manifest = restore_backup_archive_checked(
+            &mut guard,
+            &paths,
+            Path::new(trimmed),
+            pin,
+            cleanup_after,
+            &staging_path,
+        )?;
         gdrive_state.mark_dirty();
         Ok(manifest)
     }
@@ -324,11 +342,15 @@ mod commands {
         lan_state: State<'_, LanServerState>,
         input: StartLanSessionInput,
     ) -> Result<LanSessionStatus, String> {
+        let app_submit = app.clone();
         let cb: SubmitCallback = Arc::new(move |evt| {
-            app.state::<GdriveState>().mark_dirty();
-            let _ = app.emit("lan-assessment-submitted", evt);
+            app_submit.state::<GdriveState>().mark_dirty();
+            let _ = app_submit.emit("lan-assessment-submitted", evt);
         });
-        lan_state.start_session(input, db_state.shared_conn(), Some(cb))
+        let stop_cb: StopCallback = Arc::new(move || {
+            let _ = app.emit("lan-server-stopped", true);
+        });
+        lan_state.start_session(input, db_state.shared_conn(), Some(cb), Some(stop_cb))
     }
 
     #[tauri::command]
@@ -341,18 +363,17 @@ mod commands {
     pub async fn lan_sync_exchange(
         app: AppHandle,
         peer_url: String,
+        pairing_code: String,
         delta_json: String,
     ) -> Result<String, String> {
-        let result = exchange_wifi_sync_with_peer(&peer_url, &delta_json).await?;
+        let result = exchange_wifi_sync_with_peer(&peer_url, &pairing_code, &delta_json).await?;
         app.state::<GdriveState>().mark_dirty();
         Ok(result)
     }
 
     #[tauri::command]
-    pub async fn lan_discover_sync_hosts(
-        pairing_code: Option<String>,
-    ) -> Result<Vec<DiscoveredSyncHost>, String> {
-        tauri::async_runtime::spawn_blocking(move || discover_sync_hosts(pairing_code.as_deref()))
+    pub async fn lan_discover_sync_hosts() -> Result<Vec<DiscoveredSyncHost>, String> {
+        tauri::async_runtime::spawn_blocking(discover_sync_hosts)
             .await
             .map_err(|_| "Gagal menjalankan pemindaian perangkat Wi-Fi.".to_string())?
     }

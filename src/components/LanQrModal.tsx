@@ -43,6 +43,7 @@ export interface LanSessionStatus {
   ips: LanIpOption[];
   submissionCount: number;
   pairingCode?: string;
+  sessionToken?: string;
   deviceName?: string;
 }
 
@@ -57,6 +58,7 @@ export const EMPTY_LAN_STATUS: LanSessionStatus = {
   ips: [],
   submissionCount: 0,
   pairingCode: '',
+  sessionToken: '',
   deviceName: '',
 };
 
@@ -179,8 +181,9 @@ export function LanQrModal({
 
   const activeUrl = useMemo(() => {
     if (!status.running || !status.port || !status.serverPk || !selectedIp) return '';
-    return `http://${selectedIp}:${status.port}/#pk=${status.serverPk}`;
-  }, [status.running, status.port, status.serverPk, selectedIp]);
+    const tokenPart = status.sessionToken ? `&t=${encodeURIComponent(status.sessionToken)}` : '';
+    return `http://${selectedIp}:${status.port}/#pk=${status.serverPk}${tokenPart}`;
+  }, [status.running, status.port, status.serverPk, status.sessionToken, selectedIp]);
 
   useEffect(() => {
     let cancelled = false;

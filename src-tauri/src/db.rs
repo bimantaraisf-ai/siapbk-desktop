@@ -899,6 +899,13 @@ pub fn replace_database_from_verified_pair(
     src_salt: &Path,
     mut pin: String,
 ) -> Result<(), String> {
+    if slot.is_none() {
+        pin.zeroize();
+        return Err(
+            "Brankas database masih terkunci. Buka kunci dengan PIN terlebih dahulu sebelum memulihkan cadangan."
+                .to_string(),
+        );
+    }
     let res = (|| -> Result<(), String> {
         let _ = test_encrypted_pair_opens(src_db, src_salt, &pin)?;
 
@@ -1021,14 +1028,143 @@ fn sql_ref_to_json(val: ValueRef<'_>) -> JsonValue {
     }
 }
 
+pub fn validate_ipc_sql(query: &str, read_only: bool) -> Result<(), String> {
+    let bytes = query.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut first_kw: Option<String> = None;
+    let mut saw_semicolon = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("Kueri SQL memiliki komentar blok yang tidak tertutup.".to_string());
+            }
+            continue;
+        }
+
+        if saw_semicolon {
+            return Err("Multi-pernyataan SQL tidak diizinkan melalui IPC.".to_string());
+        }
+
+        if b == b';' {
+            saw_semicolon = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == quote {
+                    if i + 1 < len && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("Kueri SQL memiliki literal/pengenal yang tidak tertutup.".to_string());
+            }
+            continue;
+        }
+
+        if b == b'[' {
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b']' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("Kueri SQL memiliki pengenal kurung yang tidak tertutup.".to_string());
+            }
+            continue;
+        }
+
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
+            let upper = word.to_ascii_uppercase();
+            if matches!(
+                upper.as_str(),
+                "ATTACH" | "DETACH" | "PRAGMA" | "VACUUM" | "REINDEX" | "LOAD_EXTENSION"
+            ) || upper.starts_with("PRAGMA_")
+            {
+                return Err(format!(
+                    "Kata kunci SQL '{upper}' diblokir pada eksekusi IPC."
+                ));
+            }
+            if first_kw.is_none() {
+                first_kw = Some(upper);
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    match first_kw.as_deref() {
+        Some("SELECT" | "WITH") if read_only => Ok(()),
+        Some("INSERT" | "UPDATE" | "DELETE" | "REPLACE") if !read_only => Ok(()),
+        Some(other) if read_only => Err(format!(
+            "Perintah '{other}' tidak diizinkan pada db_select (hanya SELECT)."
+        )),
+        Some(other) => Err(format!(
+            "Perintah '{other}' tidak diizinkan pada db_execute."
+        )),
+        None => Err("Kueri SQL tidak boleh kosong.".to_string()),
+    }
+}
+
 pub fn select_on_conn(
     conn: &Connection,
     query: &str,
     bind_values: Vec<JsonValue>,
 ) -> Result<Vec<Map<String, JsonValue>>, String> {
+    validate_ipc_sql(query, true)?;
     let mut stmt = conn
         .prepare(query)
         .map_err(|err| format!("Gagal menyiapkan kueri SELECT: {err}"))?;
+    if !stmt.readonly() {
+        return Err("db_select hanya mengizinkan kueri baca-saja.".to_string());
+    }
     let col_names: Vec<String> = stmt
         .column_names()
         .map(ToString::to_string)
@@ -1058,6 +1194,7 @@ pub fn execute_on_conn(
     query: &str,
     bind_values: Vec<JsonValue>,
 ) -> Result<ExecuteResult, String> {
+    validate_ipc_sql(query, false)?;
     let is_insert = query
         .split_whitespace()
         .next()
@@ -1502,5 +1639,57 @@ mod tests {
         // Kunci lalu buka ulang lagi untuk memastikan migrasi idempoten
         lock_slot(&mut slot);
         unlock_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+    }
+
+    #[test]
+    fn ipc_sql_guard_blocks_attach_detach_pragma_and_stacked_queries() {
+        let dir = TempDirGuard::new("sql_guard");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "246810".to_string()).unwrap();
+        let conn = slot.as_ref().unwrap();
+
+        for bad_select in [
+            "PRAGMA user_version;",
+            "/*komentar*/ PRAGMA cipher_version;",
+            "ATTACH DATABASE 'evil.db' AS evil;",
+            "DETACH DATABASE main;",
+            "SELECT * FROM pragma_table_info('students');",
+            "SELECT 1; PRAGMA user_version;",
+            "DELETE FROM students;",
+        ] {
+            assert!(
+                select_on_conn(conn, bad_select, vec![]).is_err(),
+                "harus memblokir select: {bad_select}"
+            );
+        }
+
+        for bad_exec in [
+            "PRAGMA foreign_keys = OFF;",
+            "-- comment\nATTACH DATABASE 'evil.db' AS evil;",
+            "DETACH DATABASE main;",
+            "INSERT INTO students (full_name, class_name) VALUES ('A', 'X'); PRAGMA user_version = 0;",
+            "SELECT * FROM students;",
+        ] {
+            assert!(
+                execute_on_conn(conn, bad_exec, vec![]).is_err(),
+                "harus memblokir execute: {bad_exec}"
+            );
+        }
+
+        // Kueri sah (termasuk kata PRAGMA di dalam parameter/literal string) tetap berjalan normal
+        execute_on_conn(
+            conn,
+            "INSERT INTO students (full_name, class_name) VALUES ($1, $2);",
+            vec![JsonValue::String("Budi PRAGMA".into()), JsonValue::String("X-1".into())],
+        )
+        .unwrap();
+        let rows = select_on_conn(
+            conn,
+            "SELECT full_name FROM students WHERE full_name != 'PRAGMA';",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
     }
 }

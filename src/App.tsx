@@ -247,11 +247,17 @@ export function App() {
       }));
       void loadAllData(db);
     });
+    const unlistenStoppedPromise = listen('lan-server-stopped', () => {
+      if (!active) return;
+      setLanStatus((prev) => ({ ...EMPTY_LAN_STATUS, ips: prev.ips }));
+      notify('error', 'Mode berbagi Wi-Fi dihentikan otomatis setelah 5 percobaan kode pasangan salah.');
+    });
     return () => {
       active = false;
       void unlistenPromise.then((fn) => fn());
+      void unlistenStoppedPromise.then((fn) => fn());
     };
-  }, [db, loadAllData]);
+  }, [db, loadAllData, notify]);
 
   useEffect(() => {
     let active = true;

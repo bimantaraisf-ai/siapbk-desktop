@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,19 +15,23 @@ use hkdf::Hkdf;
 use rightkit_db::rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 const STUDENT_PORTAL_HTML: &str = include_str!("student_portal.html");
 const ASSESSMENT_HKDF_INFO: &[u8] = b"sigurubk-assessment-v1";
+const SYNC_REQ_HKDF_INFO: &[u8] = b"sigurubk-sync-req-v1";
 const SYNC_RESP_HKDF_INFO: &[u8] = b"sigurubk-sync-resp-v1";
 const PREFERRED_PORT: u16 = 43780;
 const SYNC_DISCOVERY_PORT: u16 = 43781;
 const SYNC_DISCOVERY_MAGIC: &str = "SIGURUBK_DISCOVER_V1";
 const MAX_SUBMIT_BODY_BYTES: usize = 256 * 1024;
 const MAX_SYNC_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SYNC_FAILED_ATTEMPTS: usize = 5;
+const LAN_HTTP_WORKERS: usize = 6;
+const LAN_HTTP_QUEUE_CAP: usize = 64;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +134,7 @@ pub struct LanSessionStatus {
     pub ips: Vec<LanIpOption>,
     pub submission_count: usize,
     pub pairing_code: String,
+    pub session_token: String,
     pub device_name: String,
 }
 
@@ -138,7 +144,6 @@ pub struct DiscoveredSyncHost {
     pub peer_url: String,
     pub device_name: String,
     pub school_name: String,
-    pub matches_code: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -149,7 +154,6 @@ struct SyncDiscoveryBeacon {
     school_name: String,
     port: u16,
     server_pk: String,
-    code_hash: String,
 }
 
 #[derive(Deserialize)]
@@ -231,11 +235,13 @@ pub struct LanSubmissionEvent {
 }
 
 pub type SubmitCallback = Arc<dyn Fn(LanSubmissionEvent) + Send + Sync>;
+pub type StopCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct RunningServer {
     port: u16,
     server_pk: String,
     pairing_code: String,
+    session_token: String,
     device_name: String,
     session_meta: StartLanSessionInput,
     ips: Vec<LanIpOption>,
@@ -243,6 +249,7 @@ struct RunningServer {
     submission_count: Arc<AtomicUsize>,
     server: Arc<Server>,
     worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
     discovery_worker: Option<JoinHandle<()>>,
 }
 
@@ -251,6 +258,9 @@ impl RunningServer {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.server.unblock();
         if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
         if let Some(handle) = self.discovery_worker.take() {
@@ -270,6 +280,7 @@ impl RunningServer {
             ips: self.ips.clone(),
             submission_count: self.submission_count.load(Ordering::SeqCst),
             pairing_code: self.pairing_code.clone(),
+            session_token: self.session_token.clone(),
             device_name: self.device_name.clone(),
         }
     }
@@ -286,27 +297,32 @@ impl LanServerState {
     }
 
     pub fn status(&self) -> Result<LanSessionStatus, String> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "State server LAN sedang sibuk.".to_string())?;
         if let Some(srv) = guard.as_ref() {
-            Ok(srv.status())
-        } else {
-            Ok(LanSessionStatus {
-                running: false,
-                port: 0,
-                server_pk: String::new(),
-                assessment_type: String::new(),
-                title: String::new(),
-                academic_year: String::new(),
-                target_class: String::new(),
-                ips: detect_lan_ips(),
-                submission_count: 0,
-                pairing_code: String::new(),
-                device_name: resolve_device_name(),
-            })
+            if !srv.stop_flag.load(Ordering::SeqCst) {
+                return Ok(srv.status());
+            }
+            if let Some(stopped) = guard.take() {
+                stopped.shutdown();
+            }
         }
+        Ok(LanSessionStatus {
+            running: false,
+            port: 0,
+            server_pk: String::new(),
+            assessment_type: String::new(),
+            title: String::new(),
+            academic_year: String::new(),
+            target_class: String::new(),
+            ips: detect_lan_ips(),
+            submission_count: 0,
+            pairing_code: String::new(),
+            session_token: String::new(),
+            device_name: resolve_device_name(),
+        })
     }
 
     pub fn start_session(
@@ -314,6 +330,7 @@ impl LanServerState {
         input: StartLanSessionInput,
         conn_arc: Arc<Mutex<Option<Connection>>>,
         on_submit: Option<SubmitCallback>,
+        on_stop: Option<StopCallback>,
     ) -> Result<LanSessionStatus, String> {
         let mut guard = self
             .inner
@@ -322,7 +339,7 @@ impl LanServerState {
         if let Some(prev) = guard.take() {
             prev.shutdown();
         }
-        let running = spawn_lan_server_inner(input, conn_arc, on_submit)?;
+        let running = spawn_lan_server_inner(input, conn_arc, on_submit, on_stop)?;
         let status = running.status();
         *guard = Some(running);
         Ok(status)
@@ -455,12 +472,17 @@ fn make_aead_aad(client_pk_bytes: &[u8; 32], server_pk_bytes: &[u8; 32]) -> [u8;
     aad
 }
 
+struct SharedAeadParams<'a> {
+    aad: &'a [u8; 64],
+    nonce: &'a [u8; 12],
+    hkdf_info: &'a [u8],
+    psk: Option<&'a [u8]>,
+}
+
 fn aead_with_shared(
     sk: &StaticSecret,
     other_pk: &PublicKey,
-    aad: &[u8; 64],
-    nonce_arr: &[u8; 12],
-    hkdf_info: &[u8],
+    params: &SharedAeadParams<'_>,
     payload: &[u8],
     encrypt: bool,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -469,19 +491,37 @@ fn aead_with_shared(
         return Err("Pertukaran kunci X25519 ditolak.".to_string());
     }
 
+    let mut ikm = Zeroizing::new(Vec::with_capacity(32 + params.psk.map_or(0, |p| p.len())));
+    ikm.extend_from_slice(&*shared);
+    if let Some(psk_bytes) = params.psk {
+        ikm.extend_from_slice(psk_bytes);
+    }
+
     let mut aead_key = Zeroizing::new([0u8; 32]);
-    let hk = Hkdf::<Sha256>::new(Some(nonce_arr), &*shared);
-    hk.expand(hkdf_info, &mut *aead_key)
+    let hk = Hkdf::<Sha256>::new(Some(params.nonce), &ikm);
+    hk.expand(params.hkdf_info, &mut *aead_key)
         .map_err(|_| "Gagal menurunkan kunci simetris HKDF-SHA256.".to_string())?;
 
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
     let out = if encrypt {
         cipher
-            .encrypt(Nonce::from_slice(nonce_arr), Payload { msg: payload, aad })
+            .encrypt(
+                Nonce::from_slice(params.nonce),
+                Payload {
+                    msg: payload,
+                    aad: params.aad,
+                },
+            )
             .map_err(|_| "Gagal mengenkripsi paket data.".to_string())?
     } else {
         cipher
-            .decrypt(Nonce::from_slice(nonce_arr), Payload { msg: payload, aad })
+            .decrypt(
+                Nonce::from_slice(params.nonce),
+                Payload {
+                    msg: payload,
+                    aad: params.aad,
+                },
+            )
             .map_err(|_| "Verifikasi tag atau dekripsi paket data gagal.".to_string())?
     };
 
@@ -524,9 +564,12 @@ pub fn decrypt_assessment_packet(
     aead_with_shared(
         server_sk,
         &client_pk,
-        &aad,
-        &nonce_arr,
-        ASSESSMENT_HKDF_INFO,
+        &SharedAeadParams {
+            aad: &aad,
+            nonce: &nonce_arr,
+            hkdf_info: ASSESSMENT_HKDF_INFO,
+            psk: None,
+        },
         &ct_bytes,
         false,
     )
@@ -821,15 +864,12 @@ pub fn generate_pairing_code_6() -> Result<String, String> {
     Ok(format!("{val:06}"))
 }
 
-pub fn hash_pairing_code(code: &str) -> String {
-    let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-    let digest = Sha256::digest(format!("sigurubk-pair-v1:{clean}").as_bytes());
-    let mut out = String::with_capacity(32);
-    for byte in digest.iter().take(16) {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
+pub fn normalize_pairing_code_6(raw: &str) -> Result<String, String> {
+    let clean: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if clean.len() != 6 {
+        return Err("Kode pasangan harus terdiri dari tepat 6 digit angka.".to_string());
     }
-    out
+    Ok(clean)
 }
 
 fn directed_broadcast_targets(ips: &[LanIpOption]) -> Vec<SocketAddr> {
@@ -859,12 +899,7 @@ fn directed_broadcast_targets(ips: &[LanIpOption]) -> Vec<SocketAddr> {
     targets
 }
 
-pub fn discover_sync_hosts(code_filter: Option<&str>) -> Result<Vec<DiscoveredSyncHost>, String> {
-    let clean_code: Option<String> = code_filter
-        .map(|s| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>())
-        .filter(|s| !s.is_empty());
-    let expected_hash = clean_code.as_deref().map(hash_pairing_code);
-
+pub fn discover_sync_hosts() -> Result<Vec<DiscoveredSyncHost>, String> {
     let socket = UdpSocket::bind("0.0.0.0:0")
         .map_err(|_| "Gagal menyiapkan pemindai jaringan Wi-Fi lokal.".to_string())?;
     let _ = socket.set_broadcast(true);
@@ -896,9 +931,6 @@ pub fn discover_sync_hosts(code_filter: Option<&str>) -> Result<Vec<DiscoveredSy
                 if beacon.proto != "SIGURUBK_SYNC_V1" || beacon.server_pk.trim().is_empty() || beacon.port == 0 {
                     continue;
                 }
-                let matches_code = expected_hash
-                    .as_ref()
-                    .is_some_and(|h| *h == beacon.code_hash);
                 let is_loopback = src_addr.ip().is_loopback();
                 let peer_url = format!(
                     "http://{}:{}/#pk={}&mode=sync",
@@ -910,7 +942,6 @@ pub fn discover_sync_hosts(code_filter: Option<&str>) -> Result<Vec<DiscoveredSy
                     peer_url,
                     device_name: beacon.device_name,
                     school_name: beacon.school_name,
-                    matches_code,
                 };
                 let replace = match by_pk.get(&beacon.server_pk) {
                     None => true,
@@ -919,9 +950,6 @@ pub fn discover_sync_hosts(code_filter: Option<&str>) -> Result<Vec<DiscoveredSy
                 if replace {
                     by_pk.insert(beacon.server_pk, (is_loopback, entry));
                 }
-                if matches_code {
-                    break;
-                }
             }
             Err(_) => continue,
         }
@@ -929,9 +957,8 @@ pub fn discover_sync_hosts(code_filter: Option<&str>) -> Result<Vec<DiscoveredSy
 
     let mut list: Vec<DiscoveredSyncHost> = by_pk.into_values().map(|(_, h)| h).collect();
     list.sort_by(|a, b| {
-        b.matches_code
-            .cmp(&a.matches_code)
-            .then_with(|| a.school_name.cmp(&b.school_name))
+        a.school_name
+            .cmp(&b.school_name)
             .then_with(|| a.device_name.cmp(&b.device_name))
     });
     Ok(list)
@@ -2119,69 +2146,193 @@ fn apply_sync_delta_to_conn(conn: &Connection, payload: &SyncDeltaPayload) -> Re
     }
 }
 
+pub struct SyncAuthState {
+    pairing_code: Zeroizing<String>,
+    failed_attempts: Mutex<usize>,
+}
+
+impl SyncAuthState {
+    pub fn new(pairing_code: &str) -> Result<Self, String> {
+        let clean = normalize_pairing_code_6(pairing_code)?;
+        Ok(Self {
+            pairing_code: Zeroizing::new(clean),
+            failed_attempts: Mutex::new(0),
+        })
+    }
+
+    pub fn failed_attempts(&self) -> usize {
+        self.failed_attempts.lock().map(|g| *g).unwrap_or(MAX_SYNC_FAILED_ATTEMPTS)
+    }
+
+    pub fn exchange(
+        &self,
+        body: &[u8],
+        server_sk: &StaticSecret,
+        server_pk: &PublicKey,
+        conn_arc: &Mutex<Option<Connection>>,
+        stop_flag: &AtomicBool,
+    ) -> (u16, Result<(usize, SyncResponseEnvelope), String>, bool) {
+        let mut attempts = match self.failed_attempts.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    500,
+                    Err("Kunci autentikasi sinkronisasi sedang sibuk.".to_string()),
+                    false,
+                );
+            }
+        };
+        if stop_flag.load(Ordering::SeqCst) || *attempts >= MAX_SYNC_FAILED_ATTEMPTS {
+            return (
+                403,
+                Err("Sesi berbagi Wi-Fi telah dihentikan karena batas percobaan kode salah terlampaui.".to_string()),
+                false,
+            );
+        }
+
+        let auth_result = (|| -> Result<(PublicKey, Zeroizing<Vec<u8>>), String> {
+            let envelope: EncryptedEnvelope = serde_json::from_slice(body).map_err(|_| {
+                "Sinkronisasi plain-text ditolak. Wajib terenkripsi { epk, nonce, ciphertext }."
+                    .to_string()
+            })?;
+            let client_pk_arr = decode_pubkey32(&envelope.epk, "kunci publik rekan (epk)")?;
+            let nonce_arr = decode_nonce12(&envelope.nonce)?;
+            let ct_bytes = URL_SAFE_NO_PAD
+                .decode(envelope.ciphertext.trim())
+                .map_err(|_| "Format ciphertext tidak valid.".to_string())?;
+            if ct_bytes.len() < 16 {
+                return Err("Ciphertext terlalu pendek atau rusak.".to_string());
+            }
+            let client_pk = PublicKey::from(client_pk_arr);
+            let aad = make_aead_aad(client_pk.as_bytes(), server_pk.as_bytes());
+            let plaintext = aead_with_shared(
+                server_sk,
+                &client_pk,
+                &SharedAeadParams {
+                    aad: &aad,
+                    nonce: &nonce_arr,
+                    hkdf_info: SYNC_REQ_HKDF_INFO,
+                    psk: Some(self.pairing_code.as_bytes()),
+                },
+                &ct_bytes,
+                false,
+            )?;
+            Ok((client_pk, plaintext))
+        })();
+
+        let (client_pk, plaintext) = match auth_result {
+            Ok(ok) => {
+                *attempts = 0;
+                drop(attempts);
+                ok
+            }
+            Err(_) => {
+                *attempts += 1;
+                let cur = *attempts;
+                if cur >= MAX_SYNC_FAILED_ATTEMPTS {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    return (
+                        401,
+                        Err("Batas 5 kali percobaan kode pasangan salah terlampaui. Sesi berbagi Wi-Fi dihentikan otomatis.".to_string()),
+                        true,
+                    );
+                }
+                return (
+                    401,
+                    Err(format!(
+                        "Kode pasangan 6 digit tidak valid atau verifikasi gagal (percobaan {cur}/{MAX_SYNC_FAILED_ATTEMPTS})."
+                    )),
+                    false,
+                );
+            }
+        };
+
+        let incoming: SyncDeltaPayload = match serde_json::from_slice(&plaintext) {
+            Ok(v) => v,
+            Err(_) => return (400, Err("Payload delta sinkronisasi tidak valid.".to_string()), false),
+        };
+
+        let (merged_count, host_delta_json) = {
+            let guard = match conn_arc.lock() {
+                Ok(g) => g,
+                Err(_) => return (500, Err("Kunci database sedang sibuk.".to_string()), false),
+            };
+            let Some(conn) = guard.as_ref() else {
+                return (503, Err("Brankas database sedang terkunci.".to_string()), false);
+            };
+            // Ekstrak delta host sebelum menggabungkan delta peer agar data peer tidak memantul balik.
+            let host_delta = match extract_sync_delta_from_conn(conn, &incoming.since) {
+                Ok(d) => d,
+                Err(m) => return (500, Err(m), false),
+            };
+            let merged = match apply_sync_delta_to_conn(conn, &incoming) {
+                Ok(m) => m,
+                Err(m) => return (400, Err(m), false),
+            };
+            let json_bytes = match serde_json::to_vec(&host_delta) {
+                Ok(b) => Zeroizing::new(b),
+                Err(_) => {
+                    return (
+                        500,
+                        Err("Gagal menyusun respons delta sinkronisasi.".to_string()),
+                        false,
+                    );
+                }
+            };
+            (merged, json_bytes)
+        };
+
+        let mut resp_nonce = [0u8; 12];
+        if getrandom::fill(&mut resp_nonce).is_err() {
+            return (
+                500,
+                Err("Gagal menghasilkan nonce respons sinkronisasi.".to_string()),
+                false,
+            );
+        }
+        let aad = make_aead_aad(client_pk.as_bytes(), server_pk.as_bytes());
+        let ct = match aead_with_shared(
+            server_sk,
+            &client_pk,
+            &SharedAeadParams {
+                aad: &aad,
+                nonce: &resp_nonce,
+                hkdf_info: SYNC_RESP_HKDF_INFO,
+                psk: Some(self.pairing_code.as_bytes()),
+            },
+            &host_delta_json,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(m) => return (500, Err(m), false),
+        };
+
+        (
+            200,
+            Ok((
+                merged_count,
+                SyncResponseEnvelope {
+                    ok: true,
+                    nonce: URL_SAFE_NO_PAD.encode(resp_nonce),
+                    ciphertext: URL_SAFE_NO_PAD.encode(&*ct),
+                },
+            )),
+            false,
+        )
+    }
+}
+
 pub fn process_sync_exchange_bytes(
     body: &[u8],
     server_sk: &StaticSecret,
     server_pk: &PublicKey,
+    pairing_code: &str,
     conn_arc: &Mutex<Option<Connection>>,
 ) -> Result<(usize, SyncResponseEnvelope), (u16, String)> {
-    let envelope: EncryptedEnvelope = serde_json::from_slice(body).map_err(|_| {
-        (
-            400u16,
-            "Sinkronisasi plain-text ditolak. Wajib terenkripsi { epk, nonce, ciphertext }."
-                .to_string(),
-        )
-    })?;
-    let client_pk_arr = decode_pubkey32(&envelope.epk, "kunci publik rekan (epk)")
-        .map_err(|m| (400u16, m))?;
-    let client_pk = PublicKey::from(client_pk_arr);
-    let plaintext = decrypt_assessment_packet(server_sk, server_pk, &envelope)
-        .map_err(|m| (400u16, m))?;
-    let incoming: SyncDeltaPayload = serde_json::from_slice(&plaintext).map_err(|_| {
-        (400u16, "Payload delta sinkronisasi tidak valid.".to_string())
-    })?;
-
-    let (merged_count, host_delta_json) = {
-        let guard = conn_arc
-            .lock()
-            .map_err(|_| (500u16, "Kunci database sedang sibuk.".to_string()))?;
-        let conn = guard
-            .as_ref()
-            .ok_or_else(|| (503u16, "Brankas database sedang terkunci.".to_string()))?;
-        // Ekstrak delta host sebelum menggabungkan delta peer agar data peer tidak memantul balik.
-        let host_delta = extract_sync_delta_from_conn(conn, &incoming.since)
-            .map_err(|m| (500u16, m))?;
-        let merged = apply_sync_delta_to_conn(conn, &incoming).map_err(|m| (400u16, m))?;
-        let json_bytes = Zeroizing::new(
-            serde_json::to_vec(&host_delta)
-                .map_err(|_| (500u16, "Gagal menyusun respons delta sinkronisasi.".to_string()))?,
-        );
-        (merged, json_bytes)
-    };
-
-    let mut resp_nonce = [0u8; 12];
-    getrandom::fill(&mut resp_nonce)
-        .map_err(|_| (500u16, "Gagal menghasilkan nonce respons sinkronisasi.".to_string()))?;
-    let aad = make_aead_aad(client_pk.as_bytes(), server_pk.as_bytes());
-    let ct = aead_with_shared(
-        server_sk,
-        &client_pk,
-        &aad,
-        &resp_nonce,
-        SYNC_RESP_HKDF_INFO,
-        &host_delta_json,
-        true,
-    )
-    .map_err(|m| (500u16, m))?;
-
-    Ok((
-        merged_count,
-        SyncResponseEnvelope {
-            ok: true,
-            nonce: URL_SAFE_NO_PAD.encode(resp_nonce),
-            ciphertext: URL_SAFE_NO_PAD.encode(&*ct),
-        },
-    ))
+    let auth = SyncAuthState::new(pairing_code).map_err(|m| (400u16, m))?;
+    let stop_flag = AtomicBool::new(false);
+    let (status, res, _) = auth.exchange(body, server_sk, server_pk, conn_arc, &stop_flag);
+    res.map_err(|msg| (status, msg))
 }
 
 pub fn parse_sync_peer_url(raw_url: &str) -> Result<(String, PublicKey), String> {
@@ -2217,8 +2368,10 @@ pub fn parse_sync_peer_url(raw_url: &str) -> Result<(String, PublicKey), String>
 pub fn build_encrypted_sync_request(
     client_sk: &StaticSecret,
     server_pk: &PublicKey,
+    pairing_code: &str,
     delta_bytes: &[u8],
 ) -> Result<EncryptedEnvelope, String> {
+    let clean_code = Zeroizing::new(normalize_pairing_code_6(pairing_code)?);
     let client_pk = PublicKey::from(client_sk);
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).map_err(|_| "Gagal menghasilkan nonce acak.".to_string())?;
@@ -2226,9 +2379,12 @@ pub fn build_encrypted_sync_request(
     let ct = aead_with_shared(
         client_sk,
         server_pk,
-        &aad,
-        &nonce,
-        ASSESSMENT_HKDF_INFO,
+        &SharedAeadParams {
+            aad: &aad,
+            nonce: &nonce,
+            hkdf_info: SYNC_REQ_HKDF_INFO,
+            psk: Some(clean_code.as_bytes()),
+        },
         delta_bytes,
         true,
     )?;
@@ -2242,8 +2398,10 @@ pub fn build_encrypted_sync_request(
 pub fn decrypt_sync_response(
     client_sk: &StaticSecret,
     server_pk: &PublicKey,
+    pairing_code: &str,
     resp: &SyncResponseEnvelope,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
+    let clean_code = Zeroizing::new(normalize_pairing_code_6(pairing_code)?);
     let client_pk = PublicKey::from(client_sk);
     let nonce_arr = decode_nonce12(&resp.nonce)?;
     let ct = URL_SAFE_NO_PAD
@@ -2253,9 +2411,12 @@ pub fn decrypt_sync_response(
     aead_with_shared(
         client_sk,
         server_pk,
-        &aad,
-        &nonce_arr,
-        SYNC_RESP_HKDF_INFO,
+        &SharedAeadParams {
+            aad: &aad,
+            nonce: &nonce_arr,
+            hkdf_info: SYNC_RESP_HKDF_INFO,
+            psk: Some(clean_code.as_bytes()),
+        },
         &ct,
         false,
     )
@@ -2263,11 +2424,14 @@ pub fn decrypt_sync_response(
 
 pub async fn exchange_wifi_sync_with_peer(
     peer_url: &str,
+    pairing_code: &str,
     delta_json: &str,
 ) -> Result<String, String> {
+    let clean_code = Zeroizing::new(normalize_pairing_code_6(pairing_code)?);
     let (endpoint, server_pk) = parse_sync_peer_url(peer_url)?;
     let (client_sk, _client_pk, _) = generate_ephemeral_keypair()?;
-    let req_envelope = build_encrypted_sync_request(&client_sk, &server_pk, delta_json.as_bytes())?;
+    let req_envelope =
+        build_encrypted_sync_request(&client_sk, &server_pk, &clean_code, delta_json.as_bytes())?;
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -2287,6 +2451,11 @@ pub async fn exchange_wifi_sync_with_peer(
     if !res.status().is_success() {
         let status = res.status();
         let body = res.text().await.unwrap_or_default();
+        if let Ok(parsed) = serde_json::from_str::<JsonValue>(&body)
+            && let Some(err_msg) = parsed.get("error").and_then(JsonValue::as_str)
+        {
+            return Err(err_msg.to_string());
+        }
         return Err(format!("Perangkat host menolak sinkronisasi ({status}): {body}"));
     }
 
@@ -2294,7 +2463,7 @@ pub async fn exchange_wifi_sync_with_peer(
         .json()
         .await
         .map_err(|_| "Respons sinkronisasi dari host tidak dapat dibaca.".to_string())?;
-    let plain = decrypt_sync_response(&client_sk, &server_pk, &resp_env)?;
+    let plain = decrypt_sync_response(&client_sk, &server_pk, &clean_code, &resp_env)?;
     String::from_utf8(plain.to_vec())
         .map_err(|_| "Data delta hasil dekripsi bukan UTF-8 yang valid.".to_string())
 }
@@ -2896,17 +3065,71 @@ fn build_json_response(status_code: u16, value: &JsonValue) -> Response<std::io:
     resp
 }
 
-fn handle_request(
-    mut req: Request,
-    server_sk: &StaticSecret,
-    server_pk: &PublicKey,
-    session: &StartLanSessionInput,
-    conn_arc: &Arc<Mutex<Option<Connection>>>,
-    submission_count: &Arc<AtomicUsize>,
-    on_submit: Option<&SubmitCallback>,
-) {
+fn generate_session_token() -> Result<String, String> {
+    let mut bytes = [0u8; 12];
+    getrandom::fill(&mut bytes).map_err(|_| "Gagal membuat token sesi acak.".to_string())?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_request_session_token(req: &Request) -> Option<String> {
+    if let Some(header) = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("X-Session-Token"))
+    {
+        let val = header.value.as_str().trim();
+        if !val.is_empty() {
+            return Some(val.to_string());
+        }
+    }
+    if let Some((_, query)) = req.url().split_once('?') {
+        for (key, val) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key == "token" || key == "t" {
+                let clean = val.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn verify_portal_session_token(req: &Request, expected: &str) -> bool {
+    !expected.is_empty()
+        && extract_request_session_token(req)
+            .is_some_and(|tok| constant_time_eq_bytes(tok.as_bytes(), expected.as_bytes()))
+}
+
+struct LanRequestCtx {
+    server_sk: StaticSecret,
+    server_pk: PublicKey,
+    session: StartLanSessionInput,
+    conn_arc: Arc<Mutex<Option<Connection>>>,
+    submission_count: Arc<AtomicUsize>,
+    sync_auth: Option<Arc<SyncAuthState>>,
+    session_token: String,
+    stop_flag: Arc<AtomicBool>,
+    server: Arc<Server>,
+    on_submit: Option<SubmitCallback>,
+    on_stop: Option<StopCallback>,
+}
+
+fn handle_request(mut req: Request, ctx: &LanRequestCtx) {
     let path = req.url().split('?').next().unwrap_or("/");
     let method = req.method().clone();
+    let session = &ctx.session;
 
     match (method, path) {
         (Method::Get, "/" | "/assess" | "/assess/") => {
@@ -2945,7 +3168,21 @@ fn handle_request(
             ));
         }
         (Method::Get, "/api/session") => {
-            let guard = match conn_arc.lock() {
+            if session.assessment_type == "SYNC" {
+                let _ = req.respond(build_json_response(
+                    403,
+                    &json!({ "error": "Server sedang dalam mode sinkronisasi." }),
+                ));
+                return;
+            }
+            if !verify_portal_session_token(&req, &ctx.session_token) {
+                let _ = req.respond(build_json_response(
+                    401,
+                    &json!({ "error": "Token sesi QR tidak valid atau tidak ditemukan." }),
+                ));
+                return;
+            }
+            let guard = match ctx.conn_arc.lock() {
                 Ok(g) => g,
                 Err(_) => {
                     let _ = req.respond(build_json_response(
@@ -3004,6 +3241,20 @@ fn handle_request(
             ));
         }
         (Method::Post, "/api/submit") => {
+            if session.assessment_type == "SYNC" {
+                let _ = req.respond(build_json_response(
+                    403,
+                    &json!({ "ok": false, "error": "Server sedang dalam mode sinkronisasi." }),
+                ));
+                return;
+            }
+            if !verify_portal_session_token(&req, &ctx.session_token) {
+                let _ = req.respond(build_json_response(
+                    401,
+                    &json!({ "ok": false, "error": "Token sesi QR tidak valid atau tidak ditemukan." }),
+                ));
+                return;
+            }
             let mut body = Vec::new();
             if req
                 .as_reader()
@@ -3027,14 +3278,14 @@ fn handle_request(
 
             match process_encrypted_submission_bytes(
                 &body,
-                server_sk,
-                server_pk,
+                &ctx.server_sk,
+                &ctx.server_pk,
                 session,
-                conn_arc,
+                &ctx.conn_arc,
             ) {
                 Ok((student_id, student_name)) => {
-                    let count = submission_count.fetch_add(1, Ordering::SeqCst) + 1;
-                    if let Some(cb) = on_submit {
+                    let count = ctx.submission_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(cb) = ctx.on_submit.as_ref() {
                         cb(LanSubmissionEvent {
                             assessment_type: session.assessment_type.clone(),
                             student_id,
@@ -3066,6 +3317,13 @@ fn handle_request(
                 ));
                 return;
             }
+            let Some(auth) = ctx.sync_auth.as_ref() else {
+                let _ = req.respond(build_json_response(
+                    503,
+                    &json!({ "ok": false, "error": "Autentikasi sesi sinkronisasi belum siap." }),
+                ));
+                return;
+            };
             let mut body = Vec::new();
             if req
                 .as_reader()
@@ -3086,10 +3344,17 @@ fn handle_request(
                 ));
                 return;
             }
-            match process_sync_exchange_bytes(&body, server_sk, server_pk, conn_arc) {
+            let (status, result, triggered_stop) = auth.exchange(
+                &body,
+                &ctx.server_sk,
+                &ctx.server_pk,
+                &ctx.conn_arc,
+                &ctx.stop_flag,
+            );
+            match result {
                 Ok((merged_count, resp_env)) => {
-                    let count = submission_count.fetch_add(1, Ordering::SeqCst) + 1;
-                    if let Some(cb) = on_submit {
+                    let count = ctx.submission_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(cb) = ctx.on_submit.as_ref() {
                         cb(LanSubmissionEvent {
                             assessment_type: "SYNC".to_string(),
                             student_id: merged_count as i64,
@@ -3102,11 +3367,17 @@ fn handle_request(
                         &serde_json::to_value(resp_env).unwrap_or_else(|_| json!({ "ok": false })),
                     ));
                 }
-                Err((status, msg)) => {
+                Err(msg) => {
                     let _ = req.respond(build_json_response(
                         status,
                         &json!({ "ok": false, "error": msg }),
                     ));
+                    if triggered_stop {
+                        ctx.server.unblock();
+                        if let Some(cb) = ctx.on_stop.as_ref() {
+                            cb();
+                        }
+                    }
                 }
             }
         }
@@ -3123,6 +3394,7 @@ fn spawn_lan_server_inner(
     session: StartLanSessionInput,
     conn_arc: Arc<Mutex<Option<Connection>>>,
     on_submit: Option<SubmitCallback>,
+    on_stop: Option<StopCallback>,
 ) -> Result<RunningServer, String> {
     if !matches!(
         session.assessment_type.as_str(),
@@ -3163,9 +3435,20 @@ fn spawn_lan_server_inner(
     } else {
         String::new()
     };
+    let session_token = if session.assessment_type == "SYNC" {
+        String::new()
+    } else {
+        generate_session_token()?
+    };
     let server = Arc::new(server);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let submission_count = Arc::new(AtomicUsize::new(0));
+
+    let sync_auth = if session.assessment_type == "SYNC" {
+        Some(Arc::new(SyncAuthState::new(&pairing_code)?))
+    } else {
+        None
+    };
 
     let discovery_worker = if session.assessment_type == "SYNC" {
         let beacon = SyncDiscoveryBeacon {
@@ -3174,7 +3457,6 @@ fn spawn_lan_server_inner(
             school_name: session.school_name.clone(),
             port,
             server_pk: server_pk_b64.clone(),
-            code_hash: hash_pairing_code(&pairing_code),
         };
         serde_json::to_vec(&beacon)
             .ok()
@@ -3183,33 +3465,71 @@ fn spawn_lan_server_inner(
         None
     };
 
+    let (tx, rx) = mpsc::sync_channel::<Request>(LAN_HTTP_QUEUE_CAP);
+    let rx = Arc::new(Mutex::new(rx));
+    // Kunci privat server_sk tetap eksklusif di RAM worker pool dan di-zeroize otomatis saat seluruh Arc dilepas.
+    let ctx = Arc::new(LanRequestCtx {
+        server_sk,
+        server_pk,
+        session: session.clone(),
+        conn_arc,
+        submission_count: Arc::clone(&submission_count),
+        sync_auth,
+        session_token: session_token.clone(),
+        stop_flag: Arc::clone(&stop_flag),
+        server: Arc::clone(&server),
+        on_submit,
+        on_stop,
+    });
+    let mut workers = Vec::with_capacity(LAN_HTTP_WORKERS);
+
+    for _ in 0..LAN_HTTP_WORKERS {
+        let w_rx = Arc::clone(&rx);
+        let w_ctx = Arc::clone(&ctx);
+
+        workers.push(thread::spawn(move || {
+            loop {
+                let req = {
+                    let Ok(guard) = w_rx.lock() else { break };
+                    match guard.recv() {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    }
+                };
+                if w_ctx.stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                handle_request(req, &w_ctx);
+            }
+        }));
+    }
+
     let worker_server = Arc::clone(&server);
     let worker_stop = Arc::clone(&stop_flag);
-    let worker_count = Arc::clone(&submission_count);
-    let worker_session = session.clone();
-
     let worker = thread::spawn(move || {
-        // Kunci privat server_sk hidup eksklusif di RAM thread ini dan di-zeroize otomatis saat thread berhenti.
         for req in worker_server.incoming_requests() {
             if worker_stop.load(Ordering::SeqCst) {
                 break;
             }
-            handle_request(
-                req,
-                &server_sk,
-                &server_pk,
-                &worker_session,
-                &conn_arc,
-                &worker_count,
-                on_submit.as_ref(),
-            );
+            match tx.try_send(req) {
+                Ok(()) => {}
+                Err(TrySendError::Full(req)) => {
+                    let _ = req.respond(build_json_response(
+                        503,
+                        &json!({ "ok": false, "error": "Antrean server lokal sedang penuh. Coba kirim ulang sebentar lagi." }),
+                    ));
+                }
+                Err(TrySendError::Disconnected(_)) => break,
+            }
         }
+        drop(tx);
     });
 
     Ok(RunningServer {
         port,
         server_pk: server_pk_b64,
         pairing_code,
+        session_token,
         device_name,
         session_meta: session,
         ips,
@@ -3217,6 +3537,7 @@ fn spawn_lan_server_inner(
         submission_count,
         server,
         worker: Some(worker),
+        workers,
         discovery_worker,
     })
 }
@@ -3488,7 +3809,7 @@ mod tests {
             .unwrap();
 
         let conn_arc = Arc::new(Mutex::new(slot));
-        let running = spawn_lan_server_inner(sample_akpd_session(), Arc::clone(&conn_arc), None).unwrap();
+        let running = spawn_lan_server_inner(sample_akpd_session(), Arc::clone(&conn_arc), None, None).unwrap();
         let addr = format!("127.0.0.1:{}", running.port);
 
         let send_http = |raw_req: String| -> String {
@@ -3506,24 +3827,51 @@ mod tests {
         assert!(html_resp.starts_with("HTTP/1.1 200"));
         assert!(html_resp.contains("Enkripsi E2E") || html_resp.contains("<div id=\"app\"></div>"));
 
-        // 2. GET /api/session tidak membocorkan server_pk dan berisi daftar siswa
-        let sess_resp = send_http(format!(
+        // 2. GET /api/session tanpa token & token salah ditolak (401)
+        let unauth_sess = send_http(format!(
             "GET /api/session HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
         ));
-        assert!(sess_resp.starts_with("HTTP/1.1 200"));
+        assert!(unauth_sess.starts_with("HTTP/1.1 401"), "resp: {unauth_sess}");
+        assert!(!unauth_sess.contains("Siti Aminah"));
+
+        let wrong_tok_sess = send_http(format!(
+            "GET /api/session HTTP/1.1\r\nHost: {addr}\r\nX-Session-Token: token-palsu\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(wrong_tok_sess.starts_with("HTTP/1.1 401"), "resp: {wrong_tok_sess}");
+
+        // 2b. GET /api/session dengan token QR valid via header & query berhasil, tidak membocorkan server_pk
+        let sess_resp = send_http(format!(
+            "GET /api/session HTTP/1.1\r\nHost: {addr}\r\nX-Session-Token: {}\r\nConnection: close\r\n\r\n",
+            running.session_token
+        ));
+        assert!(sess_resp.starts_with("HTTP/1.1 200"), "resp: {sess_resp}");
         assert!(sess_resp.contains("Siti Aminah"));
         assert!(!sess_resp.contains(&running.server_pk));
 
-        // 3. POST /api/submit plain-text ditolak (400)
+        let sess_query_resp = send_http(format!(
+            "GET /api/session?t={} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n",
+            running.session_token
+        ));
+        assert!(sess_query_resp.starts_with("HTTP/1.1 200"), "resp: {sess_query_resp}");
+
+        // 3. POST /api/submit tanpa token ditolak (401), dengan token tapi plain-text ditolak (400)
         let plain_body = r#"{"studentId":1,"assessmentType":"AKPD","checkedIds":["AKPD-P01"]}"#;
-        let plain_resp = send_http(format!(
+        let unauth_submit = send_http(format!(
             "POST /api/submit HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             plain_body.len(),
             plain_body
         ));
-        assert!(plain_resp.starts_with("HTTP/1.1 400"));
+        assert!(unauth_submit.starts_with("HTTP/1.1 401"), "resp: {unauth_submit}");
 
-        // 4. POST /api/submit terenkripsi diterima (200)
+        let plain_resp = send_http(format!(
+            "POST /api/submit HTTP/1.1\r\nHost: {addr}\r\nX-Session-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            running.session_token,
+            plain_body.len(),
+            plain_body
+        ));
+        assert!(plain_resp.starts_with("HTTP/1.1 400"), "resp: {plain_resp}");
+
+        // 4. POST /api/submit terenkripsi dengan token valid diterima (200)
         let pk_bytes: [u8; 32] = URL_SAFE_NO_PAD
             .decode(&running.server_pk)
             .unwrap()
@@ -3547,11 +3895,12 @@ mod tests {
         }))
         .unwrap();
         let enc_resp = send_http(format!(
-            "POST /api/submit HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /api/submit HTTP/1.1\r\nHost: {addr}\r\nX-Session-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            running.session_token,
             enc_body.len(),
             enc_body
         ));
-        assert!(enc_resp.starts_with("HTTP/1.1 200"));
+        assert!(enc_resp.starts_with("HTTP/1.1 200"), "resp: {enc_resp}");
         assert_eq!(running.submission_count.load(Ordering::SeqCst), 1);
 
         running.shutdown();
@@ -3833,13 +4182,14 @@ mod tests {
         assert_eq!(parsed_url, "http://192.168.1.50:43780/api/sync/exchange");
         assert_eq!(parsed_pk.as_bytes(), server_pk.as_bytes());
 
+        let pairing_code = generate_pairing_code_6().unwrap();
         // Simulasi pertukaran 2x agar idempoten tanpa duplikasi.
         for _ in 0..2 {
             let mut peer_delta = extract_sync_delta_from_conn(&peer_conn, "").unwrap();
             peer_delta.device_id = "peer-1".to_string();
             let peer_bytes = serde_json::to_vec(&peer_delta).unwrap();
             let (client_sk, _client_pk, _) = generate_ephemeral_keypair().unwrap();
-            let env = build_encrypted_sync_request(&client_sk, &parsed_pk, &peer_bytes).unwrap();
+            let env = build_encrypted_sync_request(&client_sk, &parsed_pk, &pairing_code, &peer_bytes).unwrap();
             let wire = serde_json::to_vec(&json!({
                 "epk": env.epk,
                 "nonce": env.nonce,
@@ -3848,8 +4198,8 @@ mod tests {
             .unwrap();
 
             let (_merged, resp_env) =
-                process_sync_exchange_bytes(&wire, &server_sk, &server_pk, &host_arc).unwrap();
-            let resp_plain = decrypt_sync_response(&client_sk, &parsed_pk, &resp_env).unwrap();
+                process_sync_exchange_bytes(&wire, &server_sk, &server_pk, &pairing_code, &host_arc).unwrap();
+            let resp_plain = decrypt_sync_response(&client_sk, &parsed_pk, &pairing_code, &resp_env).unwrap();
             let host_delta: SyncDeltaPayload = serde_json::from_slice(&resp_plain).unwrap();
             apply_sync_delta_to_conn(&peer_conn, &host_delta).unwrap();
         }
@@ -3871,12 +4221,22 @@ mod tests {
     }
 
     #[test]
-    fn pairing_code_generation_hashing_and_sociometry_inbox_guestbook_upsert_work() {
+    fn pairing_code_generation_normalization_and_sociometry_inbox_guestbook_upsert_work() {
         let code = generate_pairing_code_6().unwrap();
         assert_eq!(code.len(), 6);
         assert!(code.chars().all(|c| c.is_ascii_digit()));
-        assert_eq!(hash_pairing_code(&code), hash_pairing_code(&format!(" {code} ")));
-        assert_ne!(hash_pairing_code("123456"), hash_pairing_code("654321"));
+        assert_eq!(normalize_pairing_code_6(&format!(" {code} ")).unwrap(), code);
+        assert!(normalize_pairing_code_6("12345").is_err());
+        let beacon_json = serde_json::to_string(&SyncDiscoveryBeacon {
+            proto: "SIGURUBK_SYNC_V1".to_string(),
+            device_name: "Laptop-BK".to_string(),
+            school_name: "SMA Uji".to_string(),
+            port: 43780,
+            server_pk: "abc".to_string(),
+        })
+        .unwrap();
+        assert!(!beacon_json.contains("codeHash"));
+        assert!(!beacon_json.contains("code_hash"));
 
         let host_dir = TempDirGuard::new("sync_multi_host");
         let peer_dir = TempDirGuard::new("sync_multi_peer");
@@ -3945,5 +4305,195 @@ mod tests {
         assert_eq!(host_conn.query_row::<i64, _, _>("SELECT count(*) FROM sociometry_sessions;", [], |r| r.get(0)).unwrap(), 1);
         assert_eq!(host_conn.query_row::<i64, _, _>("SELECT count(*) FROM student_inbox;", [], |r| r.get(0)).unwrap(), 1);
         assert_eq!(host_conn.query_row::<i64, _, _>("SELECT count(*) FROM guest_book;", [], |r| r.get(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn sync_exchange_rejects_invalid_pairing_code_and_stops_session_after_five_failures() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+
+        let dir = TempDirGuard::new("sync_auth_limit");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+        let conn_arc = Arc::new(Mutex::new(slot));
+
+        let sync_session = StartLanSessionInput {
+            assessment_type: "SYNC".to_string(),
+            academic_year: "2026/2027".to_string(),
+            title: "Sync Test".to_string(),
+            target_class: String::new(),
+            school_name: "SMA Uji".to_string(),
+            package_key: String::new(),
+            instrument_mode: "FULL".to_string(),
+            scale_mode: String::new(),
+            open_questions: Vec::new(),
+            sociometry: None,
+            questions: Vec::new(),
+            vak_recommendations: HashMap::new(),
+            riasec_career_map: HashMap::new(),
+        };
+
+        let stop_notified = Arc::new(AtomicBool::new(false));
+        let stop_cb_flag = Arc::clone(&stop_notified);
+        let running = spawn_lan_server_inner(
+            sync_session,
+            Arc::clone(&conn_arc),
+            None,
+            Some(Arc::new(move || {
+                stop_cb_flag.store(true, Ordering::SeqCst);
+            })),
+        )
+        .unwrap();
+
+        let addr = format!("127.0.0.1:{}", running.port);
+        let pk_bytes: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&running.server_pk)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let server_pk = PublicKey::from(pk_bytes);
+        let wrong_code = if running.pairing_code == "000000" {
+            "999999"
+        } else {
+            "000000"
+        };
+
+        let post_sync = |body: &str| -> String {
+            let mut stream = TcpStream::connect(&addr).unwrap();
+            let req = format!(
+                "POST /api/sync/exchange HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // 1. Tolak payload tanpa bukti kode 6 digit (plain / tanpa PSK)
+        let no_psk_pkt = client_encrypt_for_test(
+            &json!({ "deviceId": "attacker", "since": "", "students": [] }),
+            &server_pk,
+            [5u8; 32],
+            [7u8; 12],
+        );
+        let no_psk_body = serde_json::to_string(&json!({
+            "epk": no_psk_pkt.epk,
+            "nonce": no_psk_pkt.nonce,
+            "ciphertext": no_psk_pkt.ciphertext,
+        }))
+        .unwrap();
+        let r1 = post_sync(&no_psk_body);
+        assert!(r1.starts_with("HTTP/1.1 401"), "resp: {r1}");
+
+        // 2-5. Empat percobaan berikutnya dengan kode 6 digit salah harus ditolak lalu menghentikan sesi pada percobaan ke-5
+        for attempt in 2..=5 {
+            let (client_sk, _, _) = generate_ephemeral_keypair().unwrap();
+            let env = build_encrypted_sync_request(
+                &client_sk,
+                &server_pk,
+                wrong_code,
+                br#"{"deviceId":"attacker","since":"","students":[]}"#,
+            )
+            .unwrap();
+            let body = serde_json::to_string(&json!({
+                "epk": env.epk,
+                "nonce": env.nonce,
+                "ciphertext": env.ciphertext,
+            }))
+            .unwrap();
+            let resp = post_sync(&body);
+            assert!(
+                resp.starts_with("HTTP/1.1 401"),
+                "percobaan {attempt} harus 401, dapat: {resp}"
+            );
+        }
+
+        // Setelah 5 kali salah, sesi dihentikan otomatis dan tidak lagi menerima koneksi/pertukaran
+        assert!(running.stop_flag.load(Ordering::SeqCst));
+        assert!(stop_notified.load(Ordering::SeqCst));
+        running.shutdown();
+    }
+
+    #[test]
+    fn bounded_worker_pool_handles_concurrent_submissions() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+
+        let dir = TempDirGuard::new("pool_concurrent");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "246810".to_string()).unwrap();
+
+        let mut student_ids = Vec::new();
+        {
+            let conn = slot.as_ref().unwrap();
+            for i in 1..=12 {
+                conn.execute(
+                    "INSERT INTO students (full_name, class_name, status) VALUES (?1, 'X-A', 'Aktif');",
+                    [format!("Siswa {i}")],
+                )
+                .unwrap();
+                student_ids.push(conn.last_insert_rowid());
+            }
+        }
+
+        let conn_arc = Arc::new(Mutex::new(slot));
+        let running =
+            spawn_lan_server_inner(sample_akpd_session(), Arc::clone(&conn_arc), None, None)
+                .unwrap();
+        let addr = format!("127.0.0.1:{}", running.port);
+        let pk_bytes: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&running.server_pk)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let server_pk = PublicKey::from(pk_bytes);
+        let token = running.session_token.clone();
+
+        let handles: Vec<_> = student_ids
+            .into_iter()
+            .enumerate()
+            .map(|(idx, sid)| {
+                let addr = addr.clone();
+                let token = token.clone();
+                thread::spawn(move || {
+                    let pkt = client_encrypt_for_test(
+                        &json!({
+                            "studentId": sid,
+                            "assessmentType": "AKPD",
+                            "checkedIds": ["AKPD-P01"],
+                        }),
+                        &server_pk,
+                        [(idx as u8) + 10; 32],
+                        [(idx as u8) + 1; 12],
+                    );
+                    let body = serde_json::to_string(&json!({
+                        "epk": pkt.epk,
+                        "nonce": pkt.nonce,
+                        "ciphertext": pkt.ciphertext,
+                    }))
+                    .unwrap();
+                    let mut stream = TcpStream::connect(&addr).unwrap();
+                    let req = format!(
+                        "POST /api/submit HTTP/1.1\r\nHost: {addr}\r\nX-Session-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(req.as_bytes()).unwrap();
+                    let mut resp = String::new();
+                    stream.read_to_string(&mut resp).unwrap();
+                    assert!(resp.starts_with("HTTP/1.1 200"), "resp: {resp}");
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(running.submission_count.load(Ordering::SeqCst), 12);
+        running.shutdown();
     }
 }

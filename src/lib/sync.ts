@@ -161,7 +161,6 @@ export interface DiscoveredWifiHost {
   peerUrl: string;
   deviceName: string;
   schoolName: string;
-  matchesCode: boolean;
 }
 
 export interface SyncDeltaPayload {
@@ -1172,23 +1171,24 @@ export function clearWifiSyncLogs(state: WifiSyncLocalState, resetCursor = false
   });
 }
 
-export async function discoverWifiSyncHosts(
-  pairingCode?: string,
-): Promise<DiscoveredWifiHost[]> {
+export async function discoverWifiSyncHosts(): Promise<DiscoveredWifiHost[]> {
   if (!isTauriRuntime()) {
     throw new Error('Pemindaian perangkat Wi-Fi hanya tersedia pada aplikasi desktop SI Guru BK.');
   }
-  return invoke<DiscoveredWifiHost[]>('lan_discover_sync_hosts', {
-    pairingCode: pairingCode?.trim() || null,
-  });
+  return invoke<DiscoveredWifiHost[]>('lan_discover_sync_hosts');
 }
 
 export async function runWifiSyncExchange(
   db: SqlExecutor,
   peerUrl: string,
+  pairingCode: string,
   state: WifiSyncLocalState,
   peerDisplayLabel?: string,
 ): Promise<{ summary: SyncExchangeSummary; nextState: WifiSyncLocalState }> {
+  const cleanCode = pairingCode.replace(/\D/g, '');
+  if (cleanCode.length !== 6) {
+    throw new Error('Masukkan tepat 6 angka kode pasangan dari perangkat utama.');
+  }
   let transientPayload: SyncDeltaPayload | null = null;
   try {
     transientPayload = await buildSyncDelta(db, state.lastSyncAt, state.deviceId);
@@ -1211,6 +1211,7 @@ export async function runWifiSyncExchange(
     const encodedSize = JSON.stringify(transientPayload).length;
     const responseJson = await invoke<string>('lan_sync_exchange', {
       peerUrl: peerUrl.trim(),
+      pairingCode: cleanCode,
       deltaJson: JSON.stringify(transientPayload),
     });
     // Bersihkan referensi payload dorongan dari memori segera setelah terkirim.
@@ -1255,6 +1256,7 @@ export async function connectWifiSyncByCode(
   db: SqlExecutor,
   pairingCode: string,
   state: WifiSyncLocalState,
+  targetHost?: DiscoveredWifiHost | null,
 ): Promise<{
   host: DiscoveredWifiHost;
   summary: SyncExchangeSummary;
@@ -1264,16 +1266,24 @@ export async function connectWifiSyncByCode(
   if (digits.length !== 6) {
     throw new Error('Masukkan tepat 6 angka kode pasangan dari perangkat utama.');
   }
-  const hosts = await discoverWifiSyncHosts(digits);
-  const matched = hosts.find((h) => h.matchesCode);
-  if (!matched) {
-    throw new Error(
-      'Perangkat dengan kode 6 digit tersebut belum ditemukan di jaringan Wi-Fi yang sama. Pastikan mode berbagi aktif di perangkat utama.',
-    );
+  let chosen = targetHost ?? null;
+  if (!chosen) {
+    const hosts = await discoverWifiSyncHosts();
+    if (hosts.length === 0) {
+      throw new Error(
+        'Belum ada perangkat yang aktif berbagi di jaringan Wi-Fi yang sama. Pastikan mode berbagi aktif di perangkat utama.',
+      );
+    }
+    if (hosts.length > 1) {
+      throw new Error(
+        'Ditemukan lebih dari satu perangkat berbagi di Wi-Fi. Pindai dan pilih perangkat tujuan terlebih dahulu sebelum memasukkan kode 6 digit.',
+      );
+    }
+    chosen = hosts[0];
   }
-  const label = matched.schoolName
-    ? `${matched.deviceName} (${matched.schoolName})`
-    : matched.deviceName;
-  const result = await runWifiSyncExchange(db, matched.peerUrl, state, label);
-  return { host: matched, ...result };
+  const label = chosen.schoolName
+    ? `${chosen.deviceName} (${chosen.schoolName})`
+    : chosen.deviceName;
+  const result = await runWifiSyncExchange(db, chosen.peerUrl, digits, state, label);
+  return { host: chosen, ...result };
 }

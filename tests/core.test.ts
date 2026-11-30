@@ -141,6 +141,7 @@ import {
 import {
   encryptAssessmentSubmission,
   extractPublicKeyFromHash,
+  extractSessionTokenFromLocation,
 } from '../src/mobile/portalCrypto.ts';
 import type { CustomInstrumentItemRow } from '../src/types/models.ts';
 
@@ -645,9 +646,12 @@ test('Sosiometri mendeteksi Star, Isolated, dan Neglected dengan tepat', () => {
 });
 
 test('portalCrypto berjalan tanpa crypto.subtle dan cocok dengan vektor lintas-bahasa Rust', () => {
-  const hash = '#pk=E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20';
+  const hash = '#pk=E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20&t=tok_uji_123';
   const serverPk = extractPublicKeyFromHash(hash);
   assert.equal(serverPk, 'E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20');
+  assert.equal(extractSessionTokenFromLocation(hash, ''), 'tok_uji_123');
+  assert.equal(extractSessionTokenFromLocation('#pk=x', '?token=tok_q'), 'tok_q');
+  assert.equal(extractSessionTokenFromLocation('#pk=x', ''), '');
   assert.throws(() => extractPublicKeyFromHash('#pk=pendek'));
 
   const prevCrypto = globalThis.crypto;

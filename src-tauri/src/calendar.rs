@@ -1373,12 +1373,13 @@ pub fn parse_ics_events(ics_text: &str, tz_offset_minutes: i32) -> Result<Vec<Pa
         }
         if trimmed.eq_ignore_ascii_case("END:VEVENT") {
             if in_event && !start_at.is_empty() {
-                if all_day && !end_at.is_empty() && end_at > start_at {
-                    if let Some(inclusive_end) = shift_ymd_days(&end_at, -1)
-                        && inclusive_end >= start_at
-                    {
-                        end_at = inclusive_end;
-                    }
+                if all_day
+                    && !end_at.is_empty()
+                    && end_at > start_at
+                    && let Some(inclusive_end) = shift_ymd_days(&end_at, -1)
+                    && inclusive_end >= start_at
+                {
+                    end_at = inclusive_end;
                 }
                 if end_at.is_empty() {
                     end_at = start_at.clone();

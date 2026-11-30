@@ -31,3 +31,6 @@ Aplikasi desktop untuk membantu Guru Bimbingan dan Konseling (BK) mengelola admi
 1. **Pasang dependensi frontend:**
    ```bash
    npm install
+$readme = Get-Clipboard -Raw
+   [System.IO.File]::WriteAllText("$PWD\README.md", $readme, [System.Text.UTF8Encoding]::new($false))
+   git status -s README.md
