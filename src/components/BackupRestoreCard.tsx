@@ -13,6 +13,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { isTauriRuntime, type SqlExecutor } from '../db/client';
+import { formatInvokeError } from '../lib/db';
 import { exportAllTables, restoreAllTables, type BackupSnapshot } from '../db/queries';
 import {
   EMPTY_GDRIVE_STATUS,
@@ -152,7 +153,7 @@ export function BackupRestoreCard({
         `Cadangan terenkripsi (${formatBytes(manifest.dbSize)}) berhasil disimpan.`,
       );
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal mengekspor cadangan .sigurubk.');
+      notify('error', formatInvokeError(err, 'Gagal mengekspor cadangan .sigurubk.'));
     } finally {
       setLocalBusy(false);
     }
@@ -183,7 +184,7 @@ export function BackupRestoreCard({
       setRestorePinErr('');
       setPendingArchive({ kind: 'local', path: selected, fileName, manifest });
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Berkas .sigurubk rusak atau tidak valid.');
+      notify('error', formatInvokeError(err, 'Berkas .sigurubk rusak atau tidak valid.'));
     } finally {
       setLocalBusy(false);
     }
@@ -202,7 +203,7 @@ export function BackupRestoreCard({
         manifest: prepared.manifest,
       });
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal mengunduh cadangan dari Google Drive.');
+      notify('error', formatInvokeError(err, 'Gagal mengunduh cadangan dari Google Drive.'));
     } finally {
       setRestoringDriveId(null);
     }
@@ -231,7 +232,7 @@ export function BackupRestoreCard({
       void refreshDriveState(true);
     } catch (err) {
       setRestorePinErr(
-        err instanceof Error ? err.message : 'PIN salah atau pemulihan data gagal.',
+        formatInvokeError(err, 'PIN salah atau pemulihan data gagal.'),
       );
     } finally {
       setLocalBusy(false);
@@ -247,7 +248,7 @@ export function BackupRestoreCard({
       notify('success', `Google Drive berhasil terhubung (${status.accountEmail || 'Akun Google'}).`);
       await refreshDriveState(true);
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal menghubungkan Google Drive.');
+      notify('error', formatInvokeError(err, 'Gagal menghubungkan Google Drive.'));
     } finally {
       setDriveBusy(false);
     }
@@ -261,7 +262,7 @@ export function BackupRestoreCard({
       setDriveHistory([]);
       notify('info', 'Koneksi Google Drive telah diputuskan.');
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal memutuskan akun Google Drive.');
+      notify('error', formatInvokeError(err, 'Gagal memutuskan akun Google Drive.'));
     } finally {
       setDriveBusy(false);
     }
@@ -278,7 +279,7 @@ export function BackupRestoreCard({
           : 'Auto-Backup latar belakang dinonaktifkan.',
       );
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal mengubah pengaturan Auto-Backup.');
+      notify('error', formatInvokeError(err, 'Gagal mengubah pengaturan Auto-Backup.'));
     }
   }
 
@@ -290,7 +291,7 @@ export function BackupRestoreCard({
       notify('success', 'Cadangan terenkripsi berhasil diunggah ke folder "SI Guru BK Backup" di Google Drive.');
       await refreshDriveState(true);
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal mengunggah cadangan ke Google Drive.');
+      notify('error', formatInvokeError(err, 'Gagal mengunggah cadangan ke Google Drive.'));
     } finally {
       setDriveBusy(false);
     }
@@ -326,7 +327,7 @@ export function BackupRestoreCard({
         setBrowserRestoreText('');
       }
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Proses cadangan gagal.');
+      notify('error', formatInvokeError(err, 'Proses cadangan gagal.'));
     } finally {
       setLocalBusy(false);
     }

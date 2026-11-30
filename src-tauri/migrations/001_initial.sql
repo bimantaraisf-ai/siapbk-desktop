@@ -185,7 +185,8 @@ CREATE TABLE IF NOT EXISTS counseling_records (
   summary TEXT NOT NULL DEFAULT '',
   follow_up_plan TEXT NOT NULL DEFAULT '',
   next_session_date TEXT NOT NULL DEFAULT '',
-  synced_at TEXT NOT NULL DEFAULT ''
+  synced_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS student_inbox (
@@ -202,7 +203,8 @@ CREATE TABLE IF NOT EXISTS student_inbox (
   preferred_time TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'Baru',
   synced_at TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS behavior_logs (
@@ -213,7 +215,8 @@ CREATE TABLE IF NOT EXISTS behavior_logs (
   description TEXT NOT NULL,
   points INTEGER NOT NULL DEFAULT 0,
   action_taken TEXT NOT NULL DEFAULT '',
-  synced_at TEXT NOT NULL DEFAULT ''
+  synced_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS home_visits (
@@ -225,7 +228,8 @@ CREATE TABLE IF NOT EXISTS home_visits (
   findings TEXT NOT NULL DEFAULT '',
   agreement TEXT NOT NULL DEFAULT '',
   photo_path TEXT NOT NULL DEFAULT '',
-  synced_at TEXT NOT NULL DEFAULT ''
+  synced_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS guest_book (
@@ -236,7 +240,8 @@ CREATE TABLE IF NOT EXISTS guest_book (
   related_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
   purpose TEXT NOT NULL DEFAULT '',
   follow_up TEXT NOT NULL DEFAULT '',
-  synced_at TEXT NOT NULL DEFAULT ''
+  synced_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS generated_letters (
@@ -246,7 +251,8 @@ CREATE TABLE IF NOT EXISTS generated_letters (
   student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
   issue_date TEXT NOT NULL,
   content_json TEXT NOT NULL DEFAULT '{}',
-  synced_at TEXT NOT NULL DEFAULT ''
+  synced_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS calendar_events (

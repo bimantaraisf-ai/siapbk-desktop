@@ -26,6 +26,7 @@ import {
   btnSecondary,
 } from '../components/ui';
 import { isTauriRuntime, type DbStatus, type SqlExecutor } from '../db/client';
+import { formatInvokeError } from '../lib/db';
 import { updateHideDonationPref } from '../db/queries';
 import { exportLocalBackup } from '../lib/backup';
 import { openExternalUrl } from '../lib/files';
@@ -61,8 +62,8 @@ export function AboutPage({
   focusDonation?: boolean;
 }) {
   const tauriMode = isTauriRuntime();
-  const appVersion = dbStatus?.appVersion || '0.1.0';
-  const schemaVersion = dbStatus?.schemaVersion || 5;
+  const appVersion = dbStatus?.appVersion || (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.1');
+  const schemaVersion = dbStatus?.schemaVersion || 7;
   const dbDir = dbStatus?.dbDir || 'Folder Data Aplikasi Pengguna';
   const hideSidebarDonation = (settings.hide_sidebar_donation ?? 0) === 1;
 
@@ -215,7 +216,7 @@ export function AboutPage({
       await exportLocalBackup(targetPath);
       notify('success', 'Cadangan pra-update (.sigurubk) berhasil dibuat. Aplikasi siap diperbarui dengan aman.');
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal membuat cadangan pra-update.');
+      notify('error', formatInvokeError(err, 'Gagal membuat cadangan pra-update.'));
     } finally {
       setBackingUp(false);
     }
@@ -233,7 +234,7 @@ export function AboutPage({
           : 'Tombol Donasi di sisi kiri ditampilkan kembali.',
       );
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal menyimpan preferensi tampilan.');
+      notify('error', formatInvokeError(err, 'Gagal menyimpan preferensi tampilan.'));
     } finally {
       setTogglingHide(false);
     }

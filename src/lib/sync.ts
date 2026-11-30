@@ -264,12 +264,22 @@ function normTimestamp(ts: string | undefined): string {
 function isSinceMatch(ts: string | undefined, since: string, dateOnly = false): boolean {
   if (!since.trim()) return true;
   const val = normTimestamp(ts);
-  if (!val) return true;
-  if (dateOnly) {
-    return val.slice(0, 10) >= normTimestamp(since).slice(0, 10);
+  if (!val) return false;
+  const curSince = normTimestamp(since);
+  if (!curSince) return true;
+  if (dateOnly || val.length <= 10) {
+    const sinceDate = curSince.slice(0, 10);
+    const d = new Date(`${sinceDate}T00:00:00Z`);
+    const minDate = Number.isNaN(d.getTime())
+      ? sinceDate
+      : new Date(d.getTime() - 86_400_000).toISOString().slice(0, 10);
+    return val.slice(0, 10) >= minDate;
   }
-  return val >= normTimestamp(since);
+  return val >= curSince;
 }
+
+// Catatan cakupan Wi-Fi Sync: rpl_documents dan calendar_events belum ikut disinkronkan antarperangkat via Wi-Fi
+// karena pengelolaan kalender/RPL terikat per perangkat dan integrasi Google Calendar masing-masing.
 
 export async function buildSyncDelta(
   db: SqlExecutor,
@@ -1112,7 +1122,7 @@ export async function mergeSyncDelta(db: SqlExecutor, payload: SyncDeltaPayload)
 
 export function loadWifiSyncState(): WifiSyncLocalState {
   const fallback: WifiSyncLocalState = {
-    deviceId: `dev-${Math.random().toString(36).slice(2, 10)}`,
+    deviceId: crypto.randomUUID(),
     lastSyncAt: '',
     logs: [],
   };
@@ -1189,67 +1199,35 @@ export async function runWifiSyncExchange(
   if (cleanCode.length !== 6) {
     throw new Error('Masukkan tepat 6 angka kode pasangan dari perangkat utama.');
   }
-  let transientPayload: SyncDeltaPayload | null = null;
-  try {
-    transientPayload = await buildSyncDelta(db, state.lastSyncAt, state.deviceId);
-    const pushedCount =
-      transientPayload.students.length +
-      transientPayload.akpdResponses.length +
-      (transientPayload.sociometrySessions?.length ?? 0) +
-      transientPayload.counselingRecords.length +
-      (transientPayload.studentInbox?.length ?? 0) +
-      transientPayload.behaviorLogs.length +
-      transientPayload.homeVisits.length +
-      transientPayload.otherAssessments.length +
-      (transientPayload.guestBook?.length ?? 0) +
-      transientPayload.generatedLetters.length;
 
-    if (!isTauriRuntime()) {
-      throw new Error('Pertukaran sinkronisasi Wi-Fi antar laptop hanya tersedia pada aplikasi desktop SI Guru BK.');
-    }
-
-    const encodedSize = JSON.stringify(transientPayload).length;
-    const responseJson = await invoke<string>('lan_sync_exchange', {
+  // Di runtime Tauri, ekstraksi delta & merge transaksi SQLite dijalankan penuh di backend Rust.
+  if (isTauriRuntime()) {
+    const summary = await invoke<SyncExchangeSummary>('lan_sync_exchange', {
       peerUrl: peerUrl.trim(),
       pairingCode: cleanCode,
-      deltaJson: JSON.stringify(transientPayload),
+      since: state.lastSyncAt,
+      deviceId: state.deviceId,
     });
-    // Bersihkan referensi payload dorongan dari memori segera setelah terkirim.
-    transientPayload = null;
-
-    const remoteDelta = JSON.parse(responseJson) as SyncDeltaPayload;
-    const merged = await mergeSyncDelta(db, remoteDelta);
-    const syncedAt = nowIso().replace('T', ' ').slice(0, 19);
-    const summary: SyncExchangeSummary = {
-      pushedCount,
-      pulledInserted: merged.inserted,
-      pulledUpdated: merged.updated,
-      pulledSkipped: merged.skipped,
-      syncedAt,
-      payloadBytes: encodedSize + responseJson.length,
-      cacheCleared: true,
-    };
-
     const nextState = appendWifiSyncLog(
       state,
       {
-        timestamp: syncedAt,
+        timestamp: summary.syncedAt,
         direction: 'Peer',
         peerLabel: peerDisplayLabel?.trim() || 'Perangkat Rekan Wi-Fi',
-        pushed: pushedCount,
-        pulledInserted: merged.inserted,
-        pulledUpdated: merged.updated,
-        skipped: merged.skipped,
+        pushed: summary.pushedCount,
+        pulledInserted: summary.pulledInserted,
+        pulledUpdated: summary.pulledUpdated,
+        skipped: summary.pulledSkipped,
         status: 'Sukses',
         note: `Pertukaran data (${Math.ceil(summary.payloadBytes / 1024)} KB) selesai.`,
       },
-      syncedAt,
+      summary.syncedAt,
     );
-
     return { summary, nextState };
-  } finally {
-    transientPayload = null;
   }
+
+  void db;
+  throw new Error('Pertukaran sinkronisasi Wi-Fi antar laptop hanya tersedia pada aplikasi desktop SI Guru BK.');
 }
 
 export async function connectWifiSyncByCode(

@@ -299,6 +299,7 @@ export interface CounselingRecord {
   follow_up_plan: string;
   next_session_date: string;
   synced_at?: string;
+  updated_at?: string;
 }
 
 export type StudentInboxStatus = 'Baru' | 'Dijadwalkan' | 'Selesai';
@@ -319,6 +320,7 @@ export interface StudentInboxItem {
   status: StudentInboxStatus;
   synced_at?: string;
   created_at: string;
+  updated_at?: string;
 }
 
 export type BehaviorCategory = 'Pelanggaran' | 'Prestasi';
@@ -332,6 +334,7 @@ export interface BehaviorLog {
   points: number;
   action_taken: string;
   synced_at?: string;
+  updated_at?: string;
 }
 
 export interface HomeVisit {
@@ -344,6 +347,7 @@ export interface HomeVisit {
   agreement: string;
   photo_path: string;
   synced_at?: string;
+  updated_at?: string;
 }
 
 export type VisitorRole = 'Orang Tua' | 'Wali Kelas' | 'Guru Mapel' | 'Tamu';
@@ -357,6 +361,7 @@ export interface GuestBookEntry {
   purpose: string;
   follow_up: string;
   synced_at?: string;
+  updated_at?: string;
 }
 
 export type OfficialLetterType =
@@ -388,6 +393,7 @@ export interface GeneratedLetter {
   issue_date: string;
   content_json: string;
   synced_at?: string;
+  updated_at?: string;
 }
 
 export interface EarlyWarningItem {

@@ -13,6 +13,7 @@ mod commands {
     use serde_json::{Map, Value as JsonValue};
     use tauri::{AppHandle, Emitter as _, Manager, State};
     use tauri_plugin_opener::OpenerExt as _;
+    use zeroize::Zeroizing;
 
     use crate::backup::{
         BackupManifest, create_backup_archive, inspect_backup_archive_when_unlocked,
@@ -31,8 +32,9 @@ mod commands {
     };
     use crate::db::{
         DbPaths, DbState, DbStatusResponse, ExecuteResult, change_pin_with_paths,
-        execute_on_conn, inspect_status_with_paths, lock_slot, select_on_conn,
-        setup_pin_with_paths, unlock_with_paths, validate_ipc_sql, verify_pin_with_paths,
+        execute_on_conn, inspect_status_with_paths, lock_slot, reset_vault_with_paths,
+        restore_snapshot_on_conn, select_on_conn, setup_pin_with_paths, unlock_with_paths,
+        validate_ipc_sql, verify_pin_with_paths,
     };
     use crate::gdrive::{
         DriveBackupItem, GdriveState, GdriveStatus, PreparedDriveRestore, connect_google_drive,
@@ -41,8 +43,8 @@ mod commands {
     };
     use crate::lan_server::{
         DiscoveredSyncHost, LanIpOption, LanServerState, LanSessionStatus, StartLanSessionInput,
-        StopCallback, SubmitCallback, detect_lan_ips, discover_sync_hosts,
-        exchange_wifi_sync_with_peer,
+        StopCallback, SubmitCallback, WifiSyncExchangeSummary, detect_lan_ips,
+        discover_sync_hosts, exchange_and_merge_wifi_sync_with_peer,
     };
 
     pub fn resolve_db_paths(app: &AppHandle) -> Result<DbPaths, String> {
@@ -87,6 +89,7 @@ mod commands {
         state: State<'_, DbState>,
         pin: String,
     ) -> Result<(), String> {
+        let pin = Zeroizing::new(pin);
         let paths = resolve_db_paths(&app)?;
         let mut guard = state.lock_conn()?;
         setup_pin_with_paths(&mut guard, &paths, pin)
@@ -94,6 +97,7 @@ mod commands {
 
     #[tauri::command]
     pub fn db_unlock(app: AppHandle, state: State<'_, DbState>, pin: String) -> Result<(), String> {
+        let pin = Zeroizing::new(pin);
         let paths = resolve_db_paths(&app)?;
         let mut guard = state.lock_conn()?;
         unlock_with_paths(&mut guard, &paths, pin)
@@ -113,11 +117,19 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn db_reset_vault(app: AppHandle, state: State<'_, DbState>) -> Result<(), String> {
+        let paths = resolve_db_paths(&app)?;
+        let mut guard = state.lock_conn()?;
+        reset_vault_with_paths(&mut guard, &paths)
+    }
+
+    #[tauri::command]
     pub fn db_verify_pin(
         app: AppHandle,
         state: State<'_, DbState>,
         pin: String,
     ) -> Result<bool, String> {
+        let pin = Zeroizing::new(pin);
         let paths = resolve_db_paths(&app)?;
         let guard = state.lock_conn()?;
         if guard.is_none() {
@@ -134,6 +146,8 @@ mod commands {
         current_pin: String,
         new_pin: String,
     ) -> Result<(), String> {
+        let current_pin = Zeroizing::new(current_pin);
+        let new_pin = Zeroizing::new(new_pin);
         let paths = resolve_db_paths(&app)?;
         let mut guard = state.lock_conn()?;
         change_pin_with_paths(&mut guard, &paths, current_pin, new_pin)?;
@@ -184,6 +198,21 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn db_restore_snapshot(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        snapshot: JsonValue,
+    ) -> Result<(), String> {
+        let guard = state.lock_conn()?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| "Database masih terkunci. Masukkan PIN untuk memulihkan data.".to_string())?;
+        restore_snapshot_on_conn(conn, &snapshot, true)?;
+        gdrive_state.mark_dirty();
+        Ok(())
+    }
+
+    #[tauri::command]
     pub fn backup_export_local(
         app: AppHandle,
         state: State<'_, DbState>,
@@ -218,6 +247,7 @@ mod commands {
         pin: String,
         cleanup_after: Option<bool>,
     ) -> Result<BackupManifest, String> {
+        let pin = Zeroizing::new(pin);
         let trimmed = archive_path.trim();
         if trimmed.is_empty() {
             return Err("Lokasi berkas cadangan tidak valid.".to_string());
@@ -371,13 +401,22 @@ mod commands {
     #[tauri::command]
     pub async fn lan_sync_exchange(
         app: AppHandle,
+        state: State<'_, DbState>,
         peer_url: String,
         pairing_code: String,
-        delta_json: String,
-    ) -> Result<String, String> {
-        let result = exchange_wifi_sync_with_peer(&peer_url, &pairing_code, &delta_json).await?;
+        since: String,
+        device_id: String,
+    ) -> Result<WifiSyncExchangeSummary, String> {
+        let summary = exchange_and_merge_wifi_sync_with_peer(
+            &state,
+            &peer_url,
+            &pairing_code,
+            &since,
+            &device_id,
+        )
+        .await?;
         app.state::<GdriveState>().mark_dirty();
-        Ok(result)
+        Ok(summary)
     }
 
     #[tauri::command]
@@ -686,10 +725,12 @@ pub fn run() {
             commands::db_setup_pin,
             commands::db_unlock,
             commands::db_lock,
+            commands::db_reset_vault,
             commands::db_verify_pin,
             commands::db_change_pin,
             commands::db_select,
             commands::db_execute,
+            commands::db_restore_snapshot,
             commands::backup_export_local,
             commands::backup_inspect_archive,
             commands::backup_restore_archive,

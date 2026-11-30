@@ -10,7 +10,7 @@ use rightkit_db::rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{Map, Number, Value as JsonValue};
 use sha2::{Digest as _, Sha256};
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
@@ -357,6 +357,12 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("home_visits", "synced_at", "ALTER TABLE home_visits ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
         ("guest_book", "synced_at", "ALTER TABLE guest_book ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
         ("generated_letters", "synced_at", "ALTER TABLE generated_letters ADD COLUMN synced_at TEXT NOT NULL DEFAULT '';"),
+        ("counseling_records", "updated_at", "ALTER TABLE counseling_records ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"),
+        ("student_inbox", "updated_at", "ALTER TABLE student_inbox ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"),
+        ("behavior_logs", "updated_at", "ALTER TABLE behavior_logs ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"),
+        ("home_visits", "updated_at", "ALTER TABLE home_visits ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"),
+        ("guest_book", "updated_at", "ALTER TABLE guest_book ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"),
+        ("generated_letters", "updated_at", "ALTER TABLE generated_letters ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"),
         ("rpl_documents", "komponen_pop", "ALTER TABLE rpl_documents ADD COLUMN komponen_pop TEXT NOT NULL DEFAULT 'Layanan Dasar';"),
         ("rpl_documents", "status", "ALTER TABLE rpl_documents ADD COLUMN status TEXT NOT NULL DEFAULT 'draft';"),
         ("rpl_documents", "tanggal_rencana", "ALTER TABLE rpl_documents ADD COLUMN tanggal_rencana TEXT;"),
@@ -706,10 +712,10 @@ pub fn inspect_status_with_paths(conn_unlocked: bool, paths: &DbPaths) -> Result
 pub fn setup_pin_with_paths(
     slot: &mut Option<Connection>,
     paths: &DbPaths,
-    mut pin: String,
+    pin: impl Into<Zeroizing<String>>,
 ) -> Result<(), String> {
-    let res = (|| -> Result<(), String> {
-        validate_pin(&pin)?;
+    let pin = pin.into();
+    validate_pin(&pin)?;
 
         if db_file_initialized(paths)? {
             if is_plaintext_sqlite(&paths.db_path)? {
@@ -754,18 +760,15 @@ pub fn setup_pin_with_paths(
         cleanup_temp_artifacts(paths);
         *slot = Some(conn);
         Ok(())
-    })();
-    pin.zeroize();
-    res
 }
 
 pub fn unlock_with_paths(
     slot: &mut Option<Connection>,
     paths: &DbPaths,
-    mut pin: String,
+    pin: impl Into<Zeroizing<String>>,
 ) -> Result<(), String> {
-    let res = (|| -> Result<(), String> {
-        validate_pin(&pin)?;
+    let pin = pin.into();
+    validate_pin(&pin)?;
         if !db_file_initialized(paths)? {
             return Err("Database belum diinisialisasi. Buat PIN keamanan terlebih dahulu.".to_string());
         }
@@ -791,9 +794,6 @@ pub fn unlock_with_paths(
         cleanup_temp_artifacts(paths);
         *slot = Some(conn);
         Ok(())
-    })();
-    pin.zeroize();
-    res
 }
 
 pub fn lock_slot(slot: &mut Option<Connection>) {
@@ -803,53 +803,62 @@ pub fn lock_slot(slot: &mut Option<Connection>) {
     }
 }
 
-pub fn verify_pin_with_paths(paths: &DbPaths, mut pin: String) -> Result<bool, String> {
-    let res = (|| -> Result<bool, String> {
-        if validate_pin(&pin).is_err() {
-            return Ok(false);
-        }
-        let salt = read_salt(&paths.salt_path)?;
-        let hex_key = derive_key_hex(&pin, &salt)?;
-        verify_hex_key_opens(&paths.db_path, &hex_key)
-    })();
-    pin.zeroize();
-    res
+pub fn reset_vault_with_paths(slot: &mut Option<Connection>, paths: &DbPaths) -> Result<(), String> {
+    lock_slot(slot);
+    cleanup_plaintext_sidecars(&paths.db_path);
+    cleanup_temp_artifacts(paths);
+    if paths.db_path.exists() {
+        fs::remove_file(&paths.db_path)
+            .map_err(|_| "Gagal menghapus berkas database lokal (sigurubk.db).".to_string())?;
+    }
+    if paths.salt_path.exists() {
+        fs::remove_file(&paths.salt_path)
+            .map_err(|_| "Gagal menghapus berkas kunci pengaman (sigurubk.salt).".to_string())?;
+    }
+    Ok(())
+}
+
+pub fn verify_pin_with_paths(paths: &DbPaths, pin: impl Into<Zeroizing<String>>) -> Result<bool, String> {
+    let pin = pin.into();
+    if validate_pin(&pin).is_err() {
+        return Ok(false);
+    }
+    let salt = read_salt(&paths.salt_path)?;
+    let hex_key = derive_key_hex(&pin, &salt)?;
+    verify_hex_key_opens(&paths.db_path, &hex_key)
 }
 
 pub fn change_pin_with_paths(
     slot: &mut Option<Connection>,
     paths: &DbPaths,
-    mut current_pin: String,
-    mut new_pin: String,
+    current_pin: impl Into<Zeroizing<String>>,
+    new_pin: impl Into<Zeroizing<String>>,
 ) -> Result<(), String> {
-    let res = (|| -> Result<(), String> {
-        validate_pin(&current_pin)?;
-        validate_pin(&new_pin)?;
+    let current_pin = current_pin.into();
+    let new_pin = new_pin.into();
+    validate_pin(&current_pin)?;
+    validate_pin(&new_pin)?;
 
-        let conn = slot
-            .as_mut()
-            .ok_or_else(|| "Buka kunci database terlebih dahulu sebelum mengganti PIN.".to_string())?;
+    let conn = slot
+        .as_mut()
+        .ok_or_else(|| "Buka kunci database terlebih dahulu sebelum mengganti PIN.".to_string())?;
 
-        // Pertahankan sigurubk.salt tetap konsisten selama PRAGMA rekey untuk mencegah risiko inkonsistensi salt saat gangguan daya.
-        let salt = read_salt(&paths.salt_path)?;
-        let old_hex = derive_key_hex(&current_pin, &salt)?;
-        if !verify_hex_key_opens(&paths.db_path, &old_hex)? {
-            return Err("PIN saat ini tidak sesuai.".to_string());
-        }
-        drop(old_hex);
+    // Pertahankan sigurubk.salt tetap konsisten selama PRAGMA rekey untuk mencegah risiko inkonsistensi salt saat gangguan daya.
+    let salt = read_salt(&paths.salt_path)?;
+    let old_hex = derive_key_hex(&current_pin, &salt)?;
+    if !verify_hex_key_opens(&paths.db_path, &old_hex)? {
+        return Err("PIN saat ini tidak sesuai.".to_string());
+    }
+    drop(old_hex);
 
-        let new_hex = derive_key_hex(&new_pin, &salt)?;
-        apply_key_pragma(conn, "rekey", &new_hex)?;
-        mark_encrypted_pin_if_settings_exist(conn);
+    let new_hex = derive_key_hex(&new_pin, &salt)?;
+    apply_key_pragma(conn, "rekey", &new_hex)?;
+    mark_encrypted_pin_if_settings_exist(conn);
 
-        if !verify_hex_key_opens(&paths.db_path, &new_hex)? {
-            return Err("Verifikasi kunci baru setelah PRAGMA rekey gagal.".to_string());
-        }
-        Ok(())
-    })();
-    current_pin.zeroize();
-    new_pin.zeroize();
-    res
+    if !verify_hex_key_opens(&paths.db_path, &new_hex)? {
+        return Err("Verifikasi kunci baru setelah PRAGMA rekey gagal.".to_string());
+    }
+    Ok(())
 }
 
 pub fn inspect_school_name(conn: &Connection) -> String {
@@ -929,17 +938,16 @@ pub fn replace_database_from_verified_pair(
     paths: &DbPaths,
     src_db: &Path,
     src_salt: &Path,
-    mut pin: String,
+    pin: impl Into<Zeroizing<String>>,
 ) -> Result<(), String> {
+    let pin = pin.into();
     if slot.is_none() {
-        pin.zeroize();
         return Err(
             "Brankas database masih terkunci. Buka kunci dengan PIN terlebih dahulu sebelum memulihkan cadangan."
                 .to_string(),
         );
     }
-    let res = (|| -> Result<(), String> {
-        let _ = test_encrypted_pair_opens(src_db, src_salt, &pin)?;
+    let _ = test_encrypted_pair_opens(src_db, src_salt, &pin)?;
 
         let new_salt = read_salt(src_salt)?;
         let hex_key = derive_key_hex(&pin, &new_salt)?;
@@ -1021,9 +1029,6 @@ pub fn replace_database_from_verified_pair(
                 ))
             }
         }
-    })();
-    pin.zeroize();
-    res
 }
 
 fn json_to_sql_value(value: JsonValue) -> Result<SqlValue, String> {
@@ -1065,6 +1070,227 @@ fn bind_json_params(
             .map_err(|_| "Gagal mengikat parameter kueri SQL.".to_string())?;
     }
     Ok(())
+}
+
+const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 17] = [
+    (
+        "school_settings",
+        &[
+            "id", "department_name", "school_name", "npsn", "education_level", "address",
+            "phone_email", "logo_base64", "principal_name", "principal_nip", "coordinator_name",
+            "counselor_name", "counselor_nip", "counselors_json", "pin_hash",
+            "auto_lock_minutes", "letter_counter", "confirm_student_delete",
+            "hide_sidebar_donation", "updated_at",
+        ],
+    ),
+    (
+        "students",
+        &[
+            "id", "nisn", "nis", "full_name", "gender", "class_name", "grade_level",
+            "cohort_year", "birth_place_date", "address", "parent_name", "parent_phone",
+            "family_condition", "is_kip", "risk_flag", "status", "intervention_status",
+            "intervention_updated_at", "synced_at", "created_at", "updated_at",
+        ],
+    ),
+    (
+        "akpd_questions",
+        &[
+            "id", "package_key", "level", "grade_level", "domain", "item_number",
+            "statement", "skkpd_aspect", "default_rpl_topic", "recommended_component",
+            "is_critical",
+        ],
+    ),
+    (
+        "akpd_responses",
+        &[
+            "id", "academic_year", "student_id", "package_key", "answers_json",
+            "score_pribadi", "score_sosial", "score_belajar", "score_karier",
+            "submitted_at", "synced_at",
+        ],
+    ),
+    (
+        "sociometry_sessions",
+        &[
+            "id", "academic_year", "class_name", "criteria_question", "max_choices",
+            "weighting_mode", "negative_enabled", "negative_criteria", "max_negative",
+            "choices_json", "synced_at", "created_at",
+        ],
+    ),
+    (
+        "other_assessments",
+        &[
+            "id", "student_id", "assessment_type", "result_summary", "detail_json",
+            "taken_at", "synced_at",
+        ],
+    ),
+    (
+        "custom_instruments",
+        &[
+            "id", "instrument_type", "title", "mode", "scale_mode", "is_active",
+            "item_count", "open_questions_json", "updated_at",
+        ],
+    ),
+    (
+        "custom_instrument_items",
+        &[
+            "id", "instrument_id", "item_number", "domain_code", "domain_label",
+            "statement", "scoring_direction", "option_a_label", "option_b_label",
+            "option_c_label",
+        ],
+    ),
+    (
+        "rpl_documents",
+        &[
+            "id", "academic_year", "semester", "target_class", "service_component",
+            "komponen_pop", "service_domain", "topic", "skkpd_goal", "purpose",
+            "method", "media", "steps_json", "lkpd_text", "evaluation_json", "status",
+            "tanggal_rencana", "waktu_mulai", "waktu_selesai", "tanggal_realisasi",
+            "catatan_evaluasi", "google_event_id", "last_synced_at", "created_at",
+        ],
+    ),
+    (
+        "counseling_records",
+        &[
+            "id", "student_id", "session_date", "session_number", "service_type",
+            "referral_source", "symptoms", "diagnosis", "counseling_approach", "summary",
+            "follow_up_plan", "next_session_date", "synced_at", "updated_at",
+        ],
+    ),
+    (
+        "student_inbox",
+        &[
+            "id", "student_name", "class_name", "nisn", "nis", "category", "message",
+            "urgency", "contact", "reported_at", "preferred_time", "status", "synced_at",
+            "created_at", "updated_at",
+        ],
+    ),
+    (
+        "behavior_logs",
+        &[
+            "id", "student_id", "log_date", "category", "description", "points",
+            "action_taken", "synced_at", "updated_at",
+        ],
+    ),
+    (
+        "home_visits",
+        &[
+            "id", "student_id", "visit_date", "attendees", "family_condition",
+            "findings", "agreement", "photo_path", "synced_at", "updated_at",
+        ],
+    ),
+    (
+        "guest_book",
+        &[
+            "id", "visit_date", "visitor_name", "visitor_role", "related_student_id",
+            "purpose", "follow_up", "synced_at", "updated_at",
+        ],
+    ),
+    (
+        "generated_letters",
+        &[
+            "id", "letter_number", "letter_type", "student_id", "issue_date",
+            "content_json", "synced_at", "updated_at",
+        ],
+    ),
+    (
+        "calendar_events",
+        &[
+            "id", "title", "description", "category", "source_table", "source_id",
+            "start_at", "end_at", "all_day", "location", "status", "google_event_id",
+            "external_uid", "sync_status", "updated_at",
+        ],
+    ),
+    (
+        "calendar_integrations",
+        &[
+            "id", "mode", "credential_source", "credential_url", "credential_json",
+            "client_id", "client_secret", "calendar_id", "ical_url", "oauth_tokens_enc",
+            "account_email", "connected", "auto_sync_enabled", "last_sync_at",
+            "last_sync_error", "updated_at",
+        ],
+    ),
+];
+
+pub fn restore_snapshot_on_conn(
+    conn: &Connection,
+    snapshot: &JsonValue,
+    force_encrypted_pin_marker: bool,
+) -> Result<(), String> {
+    let tables = snapshot
+        .get("tables")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| "Struktur isi cadangan tidak valid.".to_string())?;
+    let _settings_rows = tables
+        .get("school_settings")
+        .and_then(JsonValue::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| "Struktur isi cadangan tidak valid atau kosong.".to_string())?;
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|err| format!("Gagal memulai transaksi pemulihan cadangan: {err}"))?;
+
+    let apply_res = (|| -> Result<(), String> {
+        for (table, _) in BACKUP_TABLE_SCHEMAS.iter().rev() {
+            conn.execute(&format!("DELETE FROM {table};"), [])
+                .map_err(|err| format!("Gagal membersihkan tabel {table}: {err}"))?;
+        }
+
+        for (table, allowed_cols) in BACKUP_TABLE_SCHEMAS {
+            let Some(rows_val) = tables.get(table) else {
+                continue;
+            };
+            let rows = rows_val
+                .as_array()
+                .ok_or_else(|| format!("Format baris tabel '{table}' pada cadangan tidak valid."))?;
+
+            for row_val in rows {
+                let obj = row_val
+                    .as_object()
+                    .ok_or_else(|| format!("Format objek baris pada tabel '{table}' tidak valid."))?;
+                if obj.is_empty() {
+                    continue;
+                }
+                let mut cols: Vec<&str> = Vec::with_capacity(obj.len());
+                let mut vals: Vec<SqlValue> = Vec::with_capacity(obj.len());
+                for (col, v) in obj {
+                    if !allowed_cols.contains(&col.as_str()) {
+                        return Err(format!(
+                            "Kolom tidak dikenal '{col}' pada tabel '{table}' ditolak."
+                        ));
+                    }
+                    cols.push(col.as_str());
+                    vals.push(json_to_sql_value(v.clone())?);
+                }
+                let placeholders: Vec<String> =
+                    (1..=cols.len()).map(|idx| format!("${idx}")).collect();
+                let sql = format!(
+                    "INSERT INTO {table} ({}) VALUES ({});",
+                    cols.join(", "),
+                    placeholders.join(", ")
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|err| format!("Gagal menyiapkan penyisipan tabel '{table}': {err}"))?;
+                stmt.execute(rightkit_db::rusqlite::params_from_iter(vals))
+                    .map_err(|err| format!("Gagal memulihkan data tabel '{table}': {err}"))?;
+            }
+        }
+
+        if force_encrypted_pin_marker {
+            mark_encrypted_pin_if_settings_exist(conn);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = apply_res {
+        let _ = conn.execute_batch("ROLLBACK;");
+        return Err(err);
+    }
+
+    conn.execute_batch("COMMIT;").map_err(|err| {
+        let _ = conn.execute_batch("ROLLBACK;");
+        format!("Gagal menyelesaikan transaksi pemulihan cadangan: {err}")
+    })
 }
 
 fn sql_ref_to_json(val: ValueRef<'_>) -> JsonValue {
@@ -1818,5 +2044,77 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tbl_count, 0, "tabel baru dari transaksi skema harus di-rollback");
+    }
+
+    #[test]
+    fn restore_snapshot_rolls_back_atomically_and_blocks_unknown_columns() {
+        let dir = TempDirGuard::new("snapshot_tx");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+        let conn = slot.as_ref().unwrap();
+
+        conn.execute(
+            "INSERT INTO students (nisn, full_name, class_name, grade_level, status)
+             VALUES ('0081111111', 'Siswa Asli', 'X-A', 'X', 'Aktif');",
+            [],
+        )
+        .unwrap();
+
+        // 1. Tolak nama kolom asing dan pastikan DELETE sebelumnya ikut ter-rollback penuh
+        let bad_col_snap = serde_json::json!({
+            "tables": {
+                "school_settings": [{ "id": 1, "school_name": "Sekolah Rusak" }],
+                "students": [{
+                    "id": 1,
+                    "full_name": "Siswa Baru",
+                    "class_name": "X-B",
+                    "injected_col) VALUES (1); --": "x"
+                }]
+            }
+        });
+        let err_col = restore_snapshot_on_conn(conn, &bad_col_snap, true).unwrap_err();
+        assert!(err_col.contains("Kolom tidak dikenal"));
+
+        let count_after_col_err: i64 = conn
+            .query_row("SELECT count(*) FROM students;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_after_col_err, 1);
+        let name_after_col_err: String = conn
+            .query_row("SELECT full_name FROM students LIMIT 1;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name_after_col_err, "Siswa Asli");
+
+        // 2. Kegagalan SQL di tabel kedua (misal FK gagal di akpd_responses) me-rollback school_settings & students
+        let fk_fail_snap = serde_json::json!({
+            "tables": {
+                "school_settings": [{ "id": 1, "school_name": "Sekolah Terganti" }],
+                "students": [{ "id": 10, "full_name": "Siswa Pengganti", "class_name": "XI-A" }],
+                "akpd_responses": [{ "id": 1, "academic_year": "2026/2027", "student_id": 9999 }]
+            }
+        });
+        assert!(restore_snapshot_on_conn(conn, &fk_fail_snap, true).is_err());
+
+        let kept_name: String = conn
+            .query_row("SELECT full_name FROM students LIMIT 1;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept_name, "Siswa Asli");
+
+        // 3. Snapshot valid tersimpan atomik beserta penanda PIN terenkripsi
+        let valid_snap = serde_json::json!({
+            "tables": {
+                "school_settings": [{ "id": 1, "school_name": "SMA Pemulihan Sukses", "pin_hash": "plain" }],
+                "students": [{ "id": 20, "nisn": "0082222222", "full_name": "Siswa Pulih", "class_name": "XII-A" }]
+            }
+        });
+        restore_snapshot_on_conn(conn, &valid_snap, true).unwrap();
+        let restored_student: String = conn
+            .query_row("SELECT full_name FROM students WHERE id = 20;", [], |r| r.get(0))
+            .unwrap();
+        let restored_pin_hash: String = conn
+            .query_row("SELECT pin_hash FROM school_settings WHERE id = 1;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(restored_student, "Siswa Pulih");
+        assert_eq!(restored_pin_hash, ENCRYPTED_PIN_MARKER);
     }
 }

@@ -6,6 +6,7 @@ export {
   getDbStatus,
   isTauriRuntime,
   lockDb,
+  resetDbVault,
   setupDbPin,
   unlockDb,
   verifyDbPin,

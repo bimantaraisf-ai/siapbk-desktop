@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -18,7 +18,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { COUNSELING_APPROACHES } from '../data/bkInstruments';
+import { CounselingFormCard, type CounselingDraft } from '../components/CounselingFormCard';
 import { InboxKioskView } from '../components/InboxKioskView';
 import {
   Card,
@@ -33,6 +33,7 @@ import {
   labelCls,
 } from '../components/ui';
 import type { SqlExecutor } from '../db/client';
+import { formatInvokeError } from '../lib/db';
 import {
   createStudentInboxItem,
   deleteBehaviorLog,
@@ -42,7 +43,6 @@ import {
   deleteStudentInboxItem,
   importStudentInboxBatch,
   saveBehaviorLog,
-  saveCounselingRecord,
   saveGuestBookEntry,
   saveHomeVisit,
   updateStudentInboxStatus,
@@ -119,21 +119,9 @@ export function ServicesCasesPage({
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
 
-  // State 5.1 Rekam Konseling
-  const [editingCounselingId, setEditingCounselingId] = useState<number | undefined>(undefined);
-  const [cStudentId, setCStudentId] = useState<number>(0);
-  const [cDate, setCDate] = useState(todayIso());
-  const [cSessionNum, setCSessionNum] = useState(1);
-  const [cServiceType, setCServiceType] = useState<CounselingServiceType>('Individu');
-  const [cReferral, setCReferral] = useState('Datang Sendiri');
-  const [cSymptoms, setCSymptoms] = useState('');
-  const [cDiagnosis, setCDiagnosis] = useState('');
-  const [cApproach, setCApproach] = useState(COUNSELING_APPROACHES[0].name);
-  const [cTechnique, setCTechnique] = useState('');
-  const [cSummary, setCSummary] = useState('');
-  const [cFollowUp, setCFollowUp] = useState('');
-  const [cNextDate, setCNextDate] = useState('');
-  const [savingCounseling, setSavingCounseling] = useState(false);
+  // State 5.1 Rekam Konseling (form state terisolasi di CounselingFormCard)
+  const [counselingDraft, setCounselingDraft] = useState<CounselingDraft | null>(null);
+  const clearCounselingDraft = useCallback(() => setCounselingDraft(null), []);
 
   // State 5.2 Kotak Masalah filter & impor Excel/Google Form
   const [inboxFilter, setInboxFilter] = useState<'ALL' | StudentInboxStatus>('ALL');
@@ -182,11 +170,6 @@ export function ServicesCasesPage({
     [activeStudents],
   );
 
-  const selectedApproachObj = useMemo(
-    () => COUNSELING_APPROACHES.find((a) => a.name === cApproach) ?? COUNSELING_APPROACHES[0],
-    [cApproach],
-  );
-
   const newInboxCount = useMemo(
     () => studentInbox.filter((i) => i.status === 'Baru').length,
     [studentInbox],
@@ -220,76 +203,20 @@ export function ServicesCasesPage({
     [studentInbox],
   );
 
-  function resetCounselingForm() {
-    setEditingCounselingId(undefined);
-    setCStudentId(0);
-    setCDate(todayIso());
-    setCSessionNum(1);
-    setCServiceType('Individu');
-    setCReferral('Datang Sendiri');
-    setCSymptoms('');
-    setCDiagnosis('');
-    setCApproach(COUNSELING_APPROACHES[0].name);
-    setCTechnique('');
-    setCSummary('');
-    setCFollowUp('');
-    setCNextDate('');
-  }
-
-  function handlePickCounselingStudent(studentId: number) {
-    setCStudentId(studentId);
-    if (!editingCounselingId && studentId > 0) {
-      const prevCount = counselingRecords.filter((r) => r.student_id === studentId).length;
-      setCSessionNum(prevCount + 1);
-    }
-  }
-
   useEffect(() => {
     if (!prefillCounseling) return;
     setTab('konseling');
-    setEditingCounselingId(undefined);
-    setCStudentId(prefillCounseling.studentId);
-    const prevCount = counselingRecords.filter(
-      (r) => r.student_id === prefillCounseling.studentId,
-    ).length;
-    setCSessionNum(prevCount + 1);
-    setCServiceType(prefillCounseling.serviceType ?? 'Individu');
-    setCReferral(prefillCounseling.referral ?? 'Hasil Asesmen AKPD');
-    setCSymptoms(prefillCounseling.symptoms ?? '');
-    setCNextDate(prefillCounseling.nextDate ?? todayIso());
+    setCounselingDraft({
+      kind: 'prefill',
+      studentId: prefillCounseling.studentId,
+      serviceType: prefillCounseling.serviceType ?? 'Individu',
+      referral: prefillCounseling.referral ?? 'Hasil Asesmen AKPD',
+      symptoms: prefillCounseling.symptoms ?? '',
+      nextDate: prefillCounseling.nextDate ?? todayIso(),
+      nonce: Date.now(),
+    });
     onClearPrefillCounseling?.();
-  }, [prefillCounseling, counselingRecords, onClearPrefillCounseling]);
-
-  async function handleSaveCounseling(e: React.FormEvent) {
-    e.preventDefault();
-    if (!cStudentId) {
-      notify('error', 'Pilih siswa konseli terlebih dahulu.');
-      return;
-    }
-    setSavingCounseling(true);
-    try {
-      const approachValue = cTechnique ? `${cApproach} — Teknik: ${cTechnique}` : cApproach;
-      await saveCounselingRecord(db, {
-        id: editingCounselingId,
-        student_id: cStudentId,
-        session_date: cDate,
-        session_number: cSessionNum,
-        service_type: cServiceType,
-        referral_source: cReferral,
-        symptoms: cSymptoms,
-        diagnosis: cDiagnosis,
-        counseling_approach: approachValue,
-        summary: cSummary,
-        follow_up_plan: cFollowUp,
-        next_session_date: cNextDate,
-      });
-      await onReload();
-      resetCounselingForm();
-      notify('success', 'Rekam sesi konseling berhasil disimpan secara rahasia.');
-    } finally {
-      setSavingCounseling(false);
-    }
-  }
+  }, [prefillCounseling, onClearPrefillCounseling]);
 
   function resolveInboxStudent(item: StudentInboxItem): {
     student?: Student;
@@ -311,12 +238,13 @@ export function ServicesCasesPage({
 
   function startCounselingFromInbox(item: StudentInboxItem) {
     const resolved = resolveInboxStudent(item);
-    resetCounselingForm();
-    if (resolved.student) {
-      handlePickCounselingStudent(resolved.student.id);
-    }
-    setCReferral(`Kotak Masalah (${item.student_name} / ${item.class_name})`);
-    setCSymptoms(`[${item.category}] ${item.message}`);
+    setCounselingDraft({
+      kind: 'prefill',
+      studentId: resolved.student?.id,
+      referral: `Kotak Masalah (${item.student_name} / ${item.class_name})`,
+      symptoms: `[${item.category}] ${item.message}`,
+      nonce: Date.now(),
+    });
     setTab('konseling');
     if (resolved.ambiguous) {
       notify(
@@ -367,7 +295,7 @@ export function ServicesCasesPage({
         );
       }
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal mengimpor respons Kotak Masalah.');
+      notify('error', formatInvokeError(err, 'Gagal mengimpor respons Kotak Masalah.'));
     } finally {
       setImportingInbox(false);
     }
@@ -407,7 +335,7 @@ export function ServicesCasesPage({
       const dataUrl = await imageFileToPngDataUrl(file);
       setHvPhoto(dataUrl);
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal membaca foto dokumentasi.');
+      notify('error', formatInvokeError(err, 'Gagal membaca foto dokumentasi.'));
     }
   }
 
@@ -630,186 +558,16 @@ export function ServicesCasesPage({
       {/* ==================== 5.1 REKAM KONSELING ==================== */}
       {tab === 'konseling' && (
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-5">
-          <Card className="p-5 xl:col-span-2">
-            <h2 className="text-base font-semibold text-[#0F172A]">
-              {editingCounselingId ? 'Edit Rekam Konseling' : 'Catat Sesi Layanan Konseling'}
-            </h2>
-            <form onSubmit={handleSaveCounseling} className="mt-4 space-y-3">
-              <div>
-                <label htmlFor="c-student" className={labelCls}>Konseli / Siswa *</label>
-                <select
-                  id="c-student"
-                  required
-                  className={inputCls}
-                  value={cStudentId}
-                  onChange={(e) => handlePickCounselingStudent(Number(e.target.value))}
-                >
-                  <option value={0}>-- Pilih siswa --</option>
-                  {activeStudents.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {formatStudentOptionLabel(s, duplicateNameClassSet)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <div className="col-span-2">
-                  <label htmlFor="c-date" className={labelCls}>Tanggal Sesi</label>
-                  <input
-                    id="c-date"
-                    type="date"
-                    required
-                    className={inputCls}
-                    value={cDate}
-                    onChange={(e) => setCDate(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <label htmlFor="c-num" className={labelCls}>Sesi Ke-</label>
-                  <input
-                    id="c-num"
-                    type="number"
-                    min={1}
-                    className={`${inputCls} tabular-nums`}
-                    value={cSessionNum}
-                    onChange={(e) => setCSessionNum(Math.max(1, Number(e.target.value) || 1))}
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label htmlFor="c-type" className={labelCls}>Jenis Layanan</label>
-                  <select
-                    id="c-type"
-                    className={inputCls}
-                    value={cServiceType}
-                    onChange={(e) => setCServiceType(e.target.value as CounselingServiceType)}
-                  >
-                    <option value="Individu">Konseling Individu</option>
-                    <option value="Kelompok">Konseling Kelompok</option>
-                    <option value="Konsultasi">Konsultasi</option>
-                    <option value="Mediasi">Mediasi</option>
-                    <option value="Advokasi">Advokasi</option>
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="c-ref" className={labelCls}>Sumber Rujukan</label>
-                  <input
-                    id="c-ref"
-                    className={inputCls}
-                    value={cReferral}
-                    onChange={(e) => setCReferral(e.target.value)}
-                    placeholder="Datang Sendiri / Wali Kelas"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label htmlFor="c-sym" className={labelCls}>Deskripsi Gejala / Masalah</label>
-                <textarea
-                  id="c-sym"
-                  rows={2}
-                  className={inputCls}
-                  value={cSymptoms}
-                  onChange={(e) => setCSymptoms(e.target.value)}
-                  placeholder="Keluhan yang disampaikan konseli..."
-                />
-              </div>
-
-              <div>
-                <label htmlFor="c-diag" className={labelCls}>Analisis Diagnosis</label>
-                <input
-                  id="c-diag"
-                  className={inputCls}
-                  value={cDiagnosis}
-                  onChange={(e) => setCDiagnosis(e.target.value)}
-                  placeholder="Akar penyebab & faktor pemicu..."
-                />
-              </div>
-
-              <div>
-                <label htmlFor="c-approach" className={labelCls}>Pendekatan Konseling (BK Instruments)</label>
-                <select
-                  id="c-approach"
-                  className={inputCls}
-                  value={cApproach}
-                  onChange={(e) => {
-                    setCApproach(e.target.value);
-                    setCTechnique('');
-                  }}
-                >
-                  {COUNSELING_APPROACHES.map((ap) => (
-                    <option key={ap.name} value={ap.name}>
-                      {ap.name}
-                    </option>
-                  ))}
-                </select>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {selectedApproachObj.techniques.map((tech) => (
-                    <button
-                      key={tech}
-                      type="button"
-                      onClick={() => setCTechnique((cur) => (cur === tech ? '' : tech))}
-                      className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
-                        cTechnique === tech
-                          ? 'border-[#0F766E] bg-[#0F766E] text-white'
-                          : 'border-[#CBD5E1] bg-[#F8FAFC] text-[#334155] hover:bg-slate-100'
-                      }`}
-                    >
-                      {tech}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label htmlFor="c-sum" className={labelCls}>Kesepakatan / Komitmen Hasil</label>
-                <textarea
-                  id="c-sum"
-                  rows={2}
-                  className={inputCls}
-                  value={cSummary}
-                  onChange={(e) => setCSummary(e.target.value)}
-                />
-              </div>
-
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <div>
-                  <label htmlFor="c-plan" className={labelCls}>Rencana Tindak Lanjut</label>
-                  <input
-                    id="c-plan"
-                    className={inputCls}
-                    value={cFollowUp}
-                    onChange={(e) => setCFollowUp(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <label htmlFor="c-next" className={labelCls}>Jadwal Sesi Berikutnya</label>
-                  <input
-                    id="c-next"
-                    type="date"
-                    className={inputCls}
-                    value={cNextDate}
-                    onChange={(e) => setCNextDate(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              <div className="flex gap-2 pt-1">
-                {editingCounselingId && (
-                  <button type="button" onClick={resetCounselingForm} className={btnSecondary}>
-                    Batal Edit
-                  </button>
-                )}
-                <button type="submit" disabled={savingCounseling} className={`${btnPrimary} flex-1`}>
-                  <Save className="h-4 w-4" aria-hidden="true" />
-                  <span>{savingCounseling ? 'Menyimpan...' : 'Simpan Rekam Konseling'}</span>
-                </button>
-              </div>
-            </form>
-          </Card>
+          <CounselingFormCard
+            db={db}
+            activeStudents={activeStudents}
+            duplicateNameClassSet={duplicateNameClassSet}
+            counselingRecords={counselingRecords}
+            draft={counselingDraft}
+            onClearDraft={clearCounselingDraft}
+            onReload={onReload}
+            notify={notify}
+          />
 
           <Card className="p-5 xl:col-span-3">
             <h2 className="text-base font-semibold text-[#0F172A]">Riwayat Layanan Konseling</h2>
@@ -845,22 +603,7 @@ export function ServicesCasesPage({
                         <div className="flex gap-1.5">
                           <button
                             type="button"
-                            onClick={() => {
-                              setEditingCounselingId(rec.id);
-                              setCStudentId(rec.student_id);
-                              setCDate(rec.session_date);
-                              setCSessionNum(rec.session_number);
-                              setCServiceType(rec.service_type);
-                              setCReferral(rec.referral_source);
-                              setCSymptoms(rec.symptoms);
-                              setCDiagnosis(rec.diagnosis);
-                              const [baseAp, techPart] = rec.counseling_approach.split(' — Teknik: ');
-                              setCApproach(baseAp || COUNSELING_APPROACHES[0].name);
-                              setCTechnique(techPart ?? '');
-                              setCSummary(rec.summary);
-                              setCFollowUp(rec.follow_up_plan);
-                              setCNextDate(rec.next_session_date);
-                            }}
+                            onClick={() => setCounselingDraft({ kind: 'edit', record: rec, nonce: Date.now() })}
                             aria-label="Edit sesi konseling"
                             className={`${btnSecondary} px-2.5 py-1.5 text-xs`}
                           >
@@ -1619,10 +1362,13 @@ export function ServicesCasesPage({
                       <button
                         type="button"
                         onClick={() => {
-                          resetCounselingForm();
-                          handlePickCounselingStudent(rec.student_id);
-                          setCServiceType(rec.service_type);
-                          setCReferral(`Tindak Lanjut Sesi #${rec.session_number}`);
+                          setCounselingDraft({
+                            kind: 'prefill',
+                            studentId: rec.student_id,
+                            serviceType: rec.service_type,
+                            referral: `Tindak Lanjut Sesi #${rec.session_number}`,
+                            nonce: Date.now(),
+                          });
                           setTab('konseling');
                         }}
                         className={btnSecondary}

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zeroize::Zeroizing;
 
 use crate::db::{
     DbPaths, create_consistent_db_snapshot, is_plaintext_file,
@@ -357,8 +358,9 @@ pub fn restore_backup_archive(
     slot: &mut Option<Connection>,
     paths: &DbPaths,
     archive_path: &Path,
-    pin: String,
+    pin: impl Into<Zeroizing<String>>,
 ) -> Result<BackupManifest, String> {
+    let pin = pin.into();
     if slot.is_none() {
         return Err(
             "Brankas database masih terkunci. Buka kunci dengan PIN terlebih dahulu sebelum memulihkan cadangan."
@@ -380,10 +382,11 @@ pub fn restore_backup_archive_checked(
     slot: &mut Option<Connection>,
     paths: &DbPaths,
     archive_path: &Path,
-    pin: String,
+    pin: impl Into<Zeroizing<String>>,
     cleanup_after: Option<bool>,
     allowed_staging_path: &Path,
 ) -> Result<BackupManifest, String> {
+    let pin = pin.into();
     if slot.is_none() {
         return Err(
             "Brankas database masih terkunci. Buka kunci dengan PIN terlebih dahulu sebelum memulihkan cadangan."

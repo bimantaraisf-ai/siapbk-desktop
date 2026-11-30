@@ -26,6 +26,7 @@ import {
   labelCls,
 } from '../components/ui';
 import { changeDbPin, isTauriRuntime, type DbStatus, type SqlExecutor } from '../db/client';
+import { formatInvokeError } from '../lib/db';
 import { updateHideDonationPref, updatePinHash, updateSchoolSettings } from '../db/queries';
 import { imageFileToPngDataUrl } from '../lib/files';
 import { hashPin, isValidPinFormat, verifyPin } from '../lib/security';
@@ -119,7 +120,7 @@ export function SettingsPage({
       setForm((prev) => ({ ...prev, logo_base64: pngDataUrl }));
       notify('info', 'Logo sekolah siap disimpan. Klik "Simpan Identitas Sekolah".');
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal memproses gambar logo.');
+      notify('error', formatInvokeError(err, 'Gagal memproses gambar logo.'));
     }
   }
 
@@ -138,7 +139,7 @@ export function SettingsPage({
       await onSettingsChanged();
       notify('success', 'Identitas sekolah & pengaturan kop berhasil disimpan.');
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal menyimpan pengaturan.');
+      notify('error', formatInvokeError(err, 'Gagal menyimpan pengaturan.'));
     } finally {
       setSaving(false);
     }
@@ -187,7 +188,7 @@ export function SettingsPage({
           : 'PIN keamanan 6 digit berhasil diperbarui.',
       );
     } catch (err) {
-      setPinError(err instanceof Error ? err.message : 'Gagal memperbarui PIN.');
+      setPinError(formatInvokeError(err, 'Gagal memperbarui PIN.'));
     }
   }
 

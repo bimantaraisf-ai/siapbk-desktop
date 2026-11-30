@@ -19,6 +19,7 @@ import {
   type ByoiInstrumentType,
 } from '../data/bkInstruments';
 import type { SqlExecutor } from '../db/client';
+import { formatInvokeError } from '../lib/db';
 import {
   activateCustomInstrument,
   deleteCustomInstrument,
@@ -505,7 +506,7 @@ export function ByoiInstrumentPanel({
     } catch (err) {
       notify(
         'error',
-        err instanceof Error ? err.message : `Gagal memproses berkas hasil ${instrumentType}.`,
+        formatInvokeError(err, `Gagal memproses berkas hasil ${instrumentType}.`),
       );
     } finally {
       setImportingResults(false);

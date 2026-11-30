@@ -1,35 +1,59 @@
 import { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { formatInvokeError } from '../db/client';
 import { isValidPinFormat } from '../lib/security';
-import { btnPrimary, inputCls } from './ui';
+import { btnDanger, btnPrimary, inputCls } from './ui';
 
 export type PinScreenMode = 'setup' | 'unlock' | 'migrate_pin';
+
+function computePinBackoffSeconds(failures: number): number {
+  if (failures < 5) return 0;
+  return Math.min(300, 15 * 2 ** (failures - 5));
+}
 
 export function PinLockScreen({
   mode = 'unlock',
   schoolName,
   needsMigration = false,
   onSubmitPin,
+  onResetVault,
 }: {
   mode?: PinScreenMode;
   schoolName: string;
   needsMigration?: boolean;
   onSubmitPin: (pin: string) => Promise<void>;
+  onResetVault?: () => Promise<void>;
 }) {
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [showPin, setShowPin] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [failedAttempts, setFailedAttempts] = useState(0);
+  const [cooldownSecs, setCooldownSecs] = useState(0);
+  const [showResetPanel, setShowResetPanel] = useState(false);
+  const [resetAck, setResetAck] = useState(false);
+  const [resetPhrase, setResetPhrase] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setPin('');
     setConfirmPin('');
     setError('');
+    setShowResetPanel(false);
+    setResetAck(false);
+    setResetPhrase('');
     inputRef.current?.focus();
   }, [mode]);
+
+  useEffect(() => {
+    if (cooldownSecs <= 0) return;
+    const timer = window.setInterval(() => {
+      setCooldownSecs((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [cooldownSecs]);
 
   const title =
     mode === 'setup'
@@ -62,6 +86,7 @@ export function PinLockScreen({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (cooldownSecs > 0) return;
     setError('');
     const cleanPin = pin.trim();
     if (!isValidPinFormat(cleanPin)) {
@@ -76,14 +101,42 @@ export function PinLockScreen({
     setBusy(true);
     try {
       await onSubmitPin(cleanPin);
+      setFailedAttempts(0);
+      setCooldownSecs(0);
       setPin('');
       setConfirmPin('');
     } catch (err) {
+      if (mode !== 'setup') {
+        const nextFailures = failedAttempts + 1;
+        setFailedAttempts(nextFailures);
+        const waitSecs = computePinBackoffSeconds(nextFailures);
+        if (waitSecs > 0) {
+          setCooldownSecs(waitSecs);
+        }
+      }
       setError(
         formatInvokeError(err, 'PIN tidak sesuai atau gagal membuka kunci brankas data.'),
       );
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleResetVaultConfirm() {
+    if (!onResetVault || !resetAck || resetPhrase.trim().toUpperCase() !== 'RESET') return;
+    setResetBusy(true);
+    setError('');
+    try {
+      await onResetVault();
+      setFailedAttempts(0);
+      setCooldownSecs(0);
+      setShowResetPanel(false);
+      setResetAck(false);
+      setResetPhrase('');
+    } catch (err) {
+      setError(formatInvokeError(err, 'Gagal mereset brankas data lokal.'));
+    } finally {
+      setResetBusy(false);
     }
   }
 
@@ -114,6 +167,7 @@ export function PinLockScreen({
                 maxLength={6}
                 autoComplete={mode === 'setup' ? 'new-password' : 'current-password'}
                 value={pin}
+                disabled={busy || cooldownSecs > 0}
                 onChange={(e) => {
                   setPin(e.target.value.replace(/\D/g, '').slice(0, 6));
                   if (error) setError('');
@@ -157,15 +211,29 @@ export function PinLockScreen({
             </div>
           )}
 
+          {cooldownSecs > 0 && (
+            <p
+              role="status"
+              className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900"
+            >
+              Terlalu banyak percobaan PIN salah ({failedAttempts}x). Tunggu{' '}
+              <span className="font-bold tabular-nums">{cooldownSecs}</span> detik sebelum mencoba lagi.
+            </p>
+          )}
+
           {error && (
             <p id="unlock-pin-error" role="alert" className="text-xs font-medium text-[#DC2626]">
               {error}
             </p>
           )}
 
-          <button type="submit" disabled={busy} className={`${btnPrimary} w-full py-2.5`}>
+          <button
+            type="submit"
+            disabled={busy || cooldownSecs > 0}
+            className={`${btnPrimary} w-full py-2.5`}
+          >
             <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-            <span>{submitLabel}</span>
+            <span>{cooldownSecs > 0 ? `Tunggu ${cooldownSecs} dtk...` : submitLabel}</span>
           </button>
         </form>
 
@@ -181,6 +249,68 @@ export function PinLockScreen({
             </>
           )}
         </p>
+
+        {mode !== 'setup' && onResetVault && (
+          <div className="mt-4 border-t border-slate-200 pt-3 text-center">
+            <button
+              type="button"
+              onClick={() => {
+                setShowResetPanel((prev) => !prev);
+                setResetAck(false);
+                setResetPhrase('');
+              }}
+              className="text-xs font-medium text-[#64748B] underline-offset-2 hover:text-[#DC2626] hover:underline"
+            >
+              {showResetPanel ? 'Tutup Opsi Reset Brankas' : 'Lupa PIN / Reset Brankas?'}
+            </button>
+
+            {showResetPanel && (
+              <div className="mt-3 space-y-3 rounded-xl border border-red-200 bg-red-50/70 p-3.5 text-left text-xs text-[#0F172A]">
+                <div className="flex items-start gap-2 text-[#991B1B]">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  <p className="leading-relaxed">
+                    <strong>Peringatan:</strong> Reset brankas akan{' '}
+                    <strong>menghapus permanen</strong> berkas{' '}
+                    <code className="font-mono">sigurubk.db</code> dan{' '}
+                    <code className="font-mono">sigurubk.salt</code> lokal di komputer ini. Data
+                    tidak dapat dipulihkan kecuali Anda memiliki berkas cadangan{' '}
+                    <code className="font-mono">.sigurubk</code>.
+                  </p>
+                </div>
+                <label className="flex cursor-pointer items-start gap-2 text-[#334155]">
+                  <input
+                    type="checkbox"
+                    checked={resetAck}
+                    onChange={(e) => setResetAck(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#DC2626] focus:ring-[#DC2626]"
+                  />
+                  <span>Saya memahami seluruh data lokal akan dihapus permanen.</span>
+                </label>
+                <div>
+                  <label htmlFor="reset-vault-phrase" className="mb-1 block font-semibold text-[#334155]">
+                    Ketik <span className="font-mono text-[#DC2626]">RESET</span> untuk konfirmasi:
+                  </label>
+                  <input
+                    id="reset-vault-phrase"
+                    type="text"
+                    value={resetPhrase}
+                    onChange={(e) => setResetPhrase(e.target.value)}
+                    placeholder="RESET"
+                    className={`${inputCls} text-xs`}
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={resetBusy || !resetAck || resetPhrase.trim().toUpperCase() !== 'RESET'}
+                  onClick={() => void handleResetVaultConfirm()}
+                  className={`${btnDanger} w-full py-2 text-xs`}
+                >
+                  {resetBusy ? 'Menghapus Brankas...' : 'Hapus Permanen & Reset Brankas'}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </section>
     </main>
   );

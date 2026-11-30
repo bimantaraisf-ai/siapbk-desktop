@@ -248,7 +248,7 @@ export function WifiSyncModal({
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-4 w-4 shrink-0 text-[#0F766E]" aria-hidden="true" />
             <span>
-              Pastikan kedua laptop terhubung pada jaringan Wi-Fi yang sama. Data baru atau berubah bertukar otomatis tanpa menggandakan baris.
+              Pastikan kedua laptop terhubung pada jaringan Wi-Fi yang sama. Data baru atau berubah bertukar otomatis tanpa menggandakan baris. (Dokumen RPL &amp; jadwal kalender belum termasuk sinkronisasi Wi-Fi.)
             </span>
           </div>
           <StatusBadge tone="teal">Riwayat: {syncState.logs.length}/{SYNC_LOG_MAX_ENTRIES}</StatusBadge>

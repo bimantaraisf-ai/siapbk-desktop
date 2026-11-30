@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { isTauriRuntime, type SqlExecutor } from '../db/client';
 import {
   computeAkpdScores,
@@ -880,7 +881,7 @@ export async function saveCounselingRecord(
       `UPDATE counseling_records SET
         student_id = $1, session_date = $2, session_number = $3, service_type = $4,
         referral_source = $5, symptoms = $6, diagnosis = $7, counseling_approach = $8,
-        summary = $9, follow_up_plan = $10, next_session_date = $11
+        summary = $9, follow_up_plan = $10, next_session_date = $11, updated_at = datetime('now')
       WHERE id = $12;`,
       [
         input.student_id,
@@ -902,8 +903,8 @@ export async function saveCounselingRecord(
   const res = await db.execute(
     `INSERT INTO counseling_records (
       student_id, session_date, session_number, service_type, referral_source,
-      symptoms, diagnosis, counseling_approach, summary, follow_up_plan, next_session_date
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11);`,
+      symptoms, diagnosis, counseling_approach, summary, follow_up_plan, next_session_date, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,datetime('now'));`,
     [
       input.student_id,
       input.session_date,
@@ -937,8 +938,8 @@ export async function createStudentInboxItem(
 ): Promise<number> {
   const res = await db.execute(
     `INSERT INTO student_inbox (
-      student_name, class_name, nisn, nis, category, message, urgency, contact, reported_at, preferred_time, status
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'Baru');`,
+      student_name, class_name, nisn, nis, category, message, urgency, contact, reported_at, preferred_time, status, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'Baru', datetime('now'));`,
     [
       input.student_name.trim(),
       input.class_name.trim(),
@@ -1051,7 +1052,10 @@ export async function updateStudentInboxStatus(
   id: number,
   status: StudentInboxStatus,
 ): Promise<void> {
-  await db.execute('UPDATE student_inbox SET status = $1 WHERE id = $2;', [status, id]);
+  await db.execute("UPDATE student_inbox SET status = $1, updated_at = datetime('now') WHERE id = $2;", [
+    status,
+    id,
+  ]);
 }
 
 export async function deleteStudentInboxItem(db: SqlExecutor, id: number): Promise<void> {
@@ -1067,8 +1071,8 @@ export async function saveBehaviorLog(
   input: Omit<BehaviorLog, 'id'>,
 ): Promise<number> {
   const res = await db.execute(
-    `INSERT INTO behavior_logs (student_id, log_date, category, description, points, action_taken)
-     VALUES ($1, $2, $3, $4, $5, $6);`,
+    `INSERT INTO behavior_logs (student_id, log_date, category, description, points, action_taken, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, datetime('now'));`,
     [input.student_id, input.log_date, input.category, input.description, input.points, input.action_taken],
   );
   return res.lastInsertId ?? 0;
@@ -1087,8 +1091,8 @@ export async function saveHomeVisit(
   input: Omit<HomeVisit, 'id'>,
 ): Promise<number> {
   const res = await db.execute(
-    `INSERT INTO home_visits (student_id, visit_date, attendees, family_condition, findings, agreement, photo_path)
-     VALUES ($1, $2, $3, $4, $5, $6, $7);`,
+    `INSERT INTO home_visits (student_id, visit_date, attendees, family_condition, findings, agreement, photo_path, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, datetime('now'));`,
     [
       input.student_id,
       input.visit_date,
@@ -1115,8 +1119,8 @@ export async function saveGuestBookEntry(
   input: Omit<GuestBookEntry, 'id'>,
 ): Promise<number> {
   const res = await db.execute(
-    `INSERT INTO guest_book (visit_date, visitor_name, visitor_role, related_student_id, purpose, follow_up)
-     VALUES ($1, $2, $3, $4, $5, $6);`,
+    `INSERT INTO guest_book (visit_date, visitor_name, visitor_role, related_student_id, purpose, follow_up, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, datetime('now'));`,
     [
       input.visit_date,
       input.visitor_name,
@@ -1157,8 +1161,8 @@ export async function createGeneratedLetter(
     [input.nextCounter],
   );
   const res = await db.execute(
-    `INSERT INTO generated_letters (letter_number, letter_type, student_id, issue_date, content_json)
-     VALUES ($1, $2, $3, $4, $5);`,
+    `INSERT INTO generated_letters (letter_number, letter_type, student_id, issue_date, content_json, updated_at)
+     VALUES ($1, $2, $3, $4, $5, datetime('now'));`,
     [input.letter_number, input.letter_type, input.student_id, input.issue_date, input.content_json],
   );
   return res.lastInsertId ?? 0;
@@ -1201,10 +1205,94 @@ export async function exportAllTables(db: SqlExecutor): Promise<BackupSnapshot> 
   }
   return {
     exportedAt: new Date().toISOString(),
-    appVersion: '0.1.0',
+    appVersion: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.1',
     tables,
   };
 }
+
+const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<string>> = {
+  school_settings: new Set([
+    'id', 'department_name', 'school_name', 'npsn', 'education_level', 'address',
+    'phone_email', 'logo_base64', 'principal_name', 'principal_nip', 'coordinator_name',
+    'counselor_name', 'counselor_nip', 'counselors_json', 'pin_hash',
+    'auto_lock_minutes', 'letter_counter', 'confirm_student_delete',
+    'hide_sidebar_donation', 'updated_at',
+  ]),
+  students: new Set([
+    'id', 'nisn', 'nis', 'full_name', 'gender', 'class_name', 'grade_level',
+    'cohort_year', 'birth_place_date', 'address', 'parent_name', 'parent_phone',
+    'family_condition', 'is_kip', 'risk_flag', 'status', 'intervention_status',
+    'intervention_updated_at', 'synced_at', 'created_at', 'updated_at',
+  ]),
+  akpd_questions: new Set([
+    'id', 'package_key', 'level', 'grade_level', 'domain', 'item_number',
+    'statement', 'skkpd_aspect', 'default_rpl_topic', 'recommended_component', 'is_critical',
+  ]),
+  akpd_responses: new Set([
+    'id', 'academic_year', 'student_id', 'package_key', 'answers_json',
+    'score_pribadi', 'score_sosial', 'score_belajar', 'score_karier', 'submitted_at', 'synced_at',
+  ]),
+  sociometry_sessions: new Set([
+    'id', 'academic_year', 'class_name', 'criteria_question', 'max_choices',
+    'weighting_mode', 'negative_enabled', 'negative_criteria', 'max_negative',
+    'choices_json', 'synced_at', 'created_at',
+  ]),
+  other_assessments: new Set([
+    'id', 'student_id', 'assessment_type', 'result_summary', 'detail_json', 'taken_at', 'synced_at',
+  ]),
+  custom_instruments: new Set([
+    'id', 'instrument_type', 'title', 'mode', 'scale_mode', 'is_active',
+    'item_count', 'open_questions_json', 'updated_at',
+  ]),
+  custom_instrument_items: new Set([
+    'id', 'instrument_id', 'item_number', 'domain_code', 'domain_label',
+    'statement', 'scoring_direction', 'option_a_label', 'option_b_label', 'option_c_label',
+  ]),
+  rpl_documents: new Set([
+    'id', 'academic_year', 'semester', 'target_class', 'service_component',
+    'komponen_pop', 'service_domain', 'topic', 'skkpd_goal', 'purpose',
+    'method', 'media', 'steps_json', 'lkpd_text', 'evaluation_json', 'status',
+    'tanggal_rencana', 'waktu_mulai', 'waktu_selesai', 'tanggal_realisasi',
+    'catatan_evaluasi', 'google_event_id', 'last_synced_at', 'created_at',
+  ]),
+  counseling_records: new Set([
+    'id', 'student_id', 'session_date', 'session_number', 'service_type',
+    'referral_source', 'symptoms', 'diagnosis', 'counseling_approach', 'summary',
+    'follow_up_plan', 'next_session_date', 'synced_at', 'updated_at',
+  ]),
+  student_inbox: new Set([
+    'id', 'student_name', 'class_name', 'nisn', 'nis', 'category', 'message',
+    'urgency', 'contact', 'reported_at', 'preferred_time', 'status', 'synced_at',
+    'created_at', 'updated_at',
+  ]),
+  behavior_logs: new Set([
+    'id', 'student_id', 'log_date', 'category', 'description', 'points',
+    'action_taken', 'synced_at', 'updated_at',
+  ]),
+  home_visits: new Set([
+    'id', 'student_id', 'visit_date', 'attendees', 'family_condition',
+    'findings', 'agreement', 'photo_path', 'synced_at', 'updated_at',
+  ]),
+  guest_book: new Set([
+    'id', 'visit_date', 'visitor_name', 'visitor_role', 'related_student_id',
+    'purpose', 'follow_up', 'synced_at', 'updated_at',
+  ]),
+  generated_letters: new Set([
+    'id', 'letter_number', 'letter_type', 'student_id', 'issue_date',
+    'content_json', 'synced_at', 'updated_at',
+  ]),
+  calendar_events: new Set([
+    'id', 'title', 'description', 'category', 'source_table', 'source_id',
+    'start_at', 'end_at', 'all_day', 'location', 'status', 'google_event_id',
+    'external_uid', 'sync_status', 'updated_at',
+  ]),
+  calendar_integrations: new Set([
+    'id', 'mode', 'credential_source', 'credential_url', 'credential_json',
+    'client_id', 'client_secret', 'calendar_id', 'ical_url', 'oauth_tokens_enc',
+    'account_email', 'connected', 'auto_sync_enabled', 'last_sync_at',
+    'last_sync_error', 'updated_at',
+  ]),
+};
 
 async function writeBackupSnapshot(db: SqlExecutor, snapshot: BackupSnapshot): Promise<void> {
   const deleteOrder = [...BACKUP_TABLES].reverse();
@@ -1215,10 +1303,16 @@ async function writeBackupSnapshot(db: SqlExecutor, snapshot: BackupSnapshot): P
   }
 
   for (const table of insertOrder) {
+    const allowedCols = BACKUP_TABLE_COLUMNS[table];
     const rows = snapshot.tables[table] ?? [];
     for (const row of rows) {
       const cols = Object.keys(row);
       if (cols.length === 0) continue;
+      for (const col of cols) {
+        if (!allowedCols.has(col)) {
+          throw new Error(`Kolom tidak dikenal '${col}' pada tabel '${table}'.`);
+        }
+      }
       const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(', ');
       const values = cols.map((c) => row[c]);
       await db.execute(
@@ -1240,12 +1334,14 @@ export async function restoreAllTables(db: SqlExecutor, snapshot: BackupSnapshot
     throw new Error('Struktur isi cadangan tidak valid atau kosong.');
   }
 
+  if (isTauriRuntime()) {
+    await invoke('db_restore_snapshot', { snapshot });
+    return;
+  }
+
   const previous = await exportAllTables(db);
   try {
     await writeBackupSnapshot(db, snapshot);
-    if (isTauriRuntime()) {
-      await updatePinHash(db, 'encrypted:argon2id');
-    }
   } catch (err) {
     await writeBackupSnapshot(db, previous).catch(() => {});
     throw err;

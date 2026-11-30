@@ -561,8 +561,8 @@ export async function getDbStatus(): Promise<DbStatus> {
     hasLegacyPin: false,
     schoolName: '',
     dbDir: 'Penyimpanan Peramban Web',
-    appVersion: '0.1.0',
-    schemaVersion: 5,
+    appVersion: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.1',
+    schemaVersion: 7,
   };
 }
 
@@ -582,6 +582,17 @@ export async function lockDb(): Promise<void> {
   if (isTauriRuntime()) {
     await invoke('db_lock');
   }
+}
+
+export async function resetDbVault(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('db_reset_vault');
+    return;
+  }
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem(STORAGE_KEY);
+  }
+  dbPromise = null;
 }
 
 export async function verifyDbPin(pin: string): Promise<boolean> {

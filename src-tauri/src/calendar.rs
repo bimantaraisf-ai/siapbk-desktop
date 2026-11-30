@@ -1208,7 +1208,7 @@ fn days_to_ymd(days: i64) -> (i64, u32, u32) {
     (year, m, d)
 }
 
-fn shift_ymd_days(ymd: &str, delta_days: i64) -> Option<String> {
+pub(crate) fn shift_ymd_days(ymd: &str, delta_days: i64) -> Option<String> {
     let clean = ymd.trim().chars().take(10).collect::<String>();
     let parts: Vec<&str> = clean.split('-').collect();
     if parts.len() != 3 {

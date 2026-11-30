@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
   CalendarRange,
-  CheckCircle2,
   Clock,
   FileDown,
   FilePlus2,
@@ -21,10 +20,10 @@ import {
   type ServiceComponent,
   type ServiceDomain,
 } from '../data/bkInstruments';
+import { RplTrackerDialogs } from '../components/RplTrackerDialogs';
 import {
   Card,
   EmptyState,
-  Modal,
   SectionHeader,
   StatusBadge,
   btnDanger,
@@ -144,13 +143,7 @@ export function ProgramRplPage({
 
   // Dialog ringan untuk mengubah status menjadi Terjadwal atau Terlaksana
   const [scheduleDialogDoc, setScheduleDialogDoc] = useState<RplDocument | null>(null);
-  const [schedPlanDate, setSchedPlanDate] = useState(todayIsoDate());
-  const [schedStartTime, setSchedStartTime] = useState('08:00');
-  const [schedEndTime, setSchedEndTime] = useState('08:45');
-
   const [realizeDialogDoc, setRealizeDialogDoc] = useState<RplDocument | null>(null);
-  const [realizeDate, setRealizeDate] = useState(todayIsoDate());
-  const [realizeNote, setRealizeNote] = useState('');
 
   // Editor RPL
   const [editingId, setEditingId] = useState<number | undefined>(undefined);
@@ -513,16 +506,10 @@ export function ProgramRplPage({
 
   function requestTrackerStatusChange(doc: RplDocument, nextStatus: RplTrackerStatus) {
     if (nextStatus === 'terjadwal' && !(doc.tanggal_rencana ?? '').trim()) {
-      setSchedPlanDate(todayIsoDate());
-      setSchedStartTime((doc.waktu_mulai ?? '').trim() || '08:00');
-      setSchedEndTime((doc.waktu_selesai ?? '').trim() || '08:45');
       setScheduleDialogDoc(doc);
       return;
     }
     if (nextStatus === 'terlaksana') {
-      const ev = parseRplEval(doc.evaluation_json);
-      setRealizeDate((doc.tanggal_realisasi ?? '').trim() || todayIsoDate());
-      setRealizeNote((doc.catatan_evaluasi ?? ev.revisionNote ?? '').trim());
       setRealizeDialogDoc(doc);
       return;
     }
@@ -1642,193 +1629,23 @@ export function ProgramRplPage({
         </div>
       )}
 
-      {/* Dialog Jadwalkan Layanan RPL (Otomatis ke Kalender Internal) */}
-      <Modal
-        open={Boolean(scheduleDialogDoc)}
-        onClose={() => setScheduleDialogDoc(null)}
-        title="Jadwalkan Layanan RPL"
-        maxWidthClass="max-w-md"
-      >
-        {scheduleDialogDoc && (
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!schedPlanDate.trim()) return;
-              const target = scheduleDialogDoc;
-              setScheduleDialogDoc(null);
-              await applyTrackerUpdate(target, {
-                status: 'terjadwal',
-                tanggalRencana: schedPlanDate,
-                waktuMulai: schedStartTime || null,
-                waktuSelesai: schedEndTime || null,
-              });
-            }}
-            className="space-y-4"
-          >
-            <p className="text-xs leading-relaxed text-[#475569]">
-              Jadwal pelaksanaan untuk <strong>{scheduleDialogDoc.topic}</strong> (Kelas{' '}
-              <strong>{scheduleDialogDoc.target_class}</strong>) akan otomatis muncul di{' '}
-              <strong>Kalender & Agenda BK</strong>.
-            </p>
-            <div>
-              <label htmlFor="modal-sched-date" className={labelCls}>Tanggal Pelaksanaan *</label>
-              <input
-                id="modal-sched-date"
-                type="date"
-                required
-                className={inputCls}
-                value={schedPlanDate}
-                onChange={(e) => setSchedPlanDate(e.target.value)}
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label htmlFor="modal-sched-start" className={labelCls}>Jam Mulai</label>
-                <input
-                  id="modal-sched-start"
-                  type="time"
-                  className={inputCls}
-                  value={schedStartTime}
-                  onChange={(e) => setSchedStartTime(e.target.value)}
-                />
-              </div>
-              <div>
-                <label htmlFor="modal-sched-end" className={labelCls}>Jam Selesai</label>
-                <input
-                  id="modal-sched-end"
-                  type="time"
-                  className={inputCls}
-                  value={schedEndTime}
-                  onChange={(e) => setSchedEndTime(e.target.value)}
-                />
-              </div>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setScheduleDialogDoc(null)}
-                className={btnSecondary}
-              >
-                Batal
-              </button>
-              <button type="submit" className={btnPrimary}>
-                <Calendar className="h-4 w-4" aria-hidden="true" />
-                <span>Simpan & Sinkron ke Kalender</span>
-              </button>
-            </div>
-          </form>
-        )}
-      </Modal>
-
-      {/* Dialog Ringan Realisasi & Evaluasi (Siap ke Laporan & e-Kinerja) */}
-      <Modal
-        open={Boolean(realizeDialogDoc)}
-        onClose={() => setRealizeDialogDoc(null)}
-        title="Catat Realisasi & Evaluasi RPL"
-        maxWidthClass="max-w-md"
-      >
-        {realizeDialogDoc && (
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              const target = realizeDialogDoc;
-              setRealizeDialogDoc(null);
-              await applyTrackerUpdate(target, {
-                status: 'terlaksana',
-                tanggalRealisasi: realizeDate || todayIsoDate(),
-                catatanEvaluasi: realizeNote.trim() || null,
-              });
-            }}
-            className="space-y-4"
-          >
-            <p className="text-xs leading-relaxed text-[#475569]">
-              Catat tanggal pelaksanaan dan ringkasan evaluasi untuk{' '}
-              <strong>{realizeDialogDoc.topic}</strong> agar otomatis tercatat pada{' '}
-              <strong>Laporan & e-Kinerja</strong>.
-            </p>
-            <div>
-              <label htmlFor="modal-realize-date" className={labelCls}>Tanggal Realisasi</label>
-              <input
-                id="modal-realize-date"
-                type="date"
-                className={inputCls}
-                value={realizeDate}
-                onChange={(e) => setRealizeDate(e.target.value)}
-              />
-            </div>
-            <div>
-              <label htmlFor="modal-realize-note" className={labelCls}>
-                Catatan Evaluasi Singkat (Proses & Hasil, Opsional)
-              </label>
-              <textarea
-                id="modal-realize-note"
-                rows={3}
-                className={inputCls}
-                placeholder="Misal: 90% siswa antusias menyusun jadwal belajar pribadi; 2 siswa ditindaklanjuti konseling individu."
-                value={realizeNote}
-                onChange={(e) => setRealizeNote(e.target.value)}
-              />
-            </div>
-            <div className="flex flex-wrap justify-end gap-2">
-              <button
-                type="button"
-                onClick={async () => {
-                  const target = realizeDialogDoc;
-                  setRealizeDialogDoc(null);
-                  await applyTrackerUpdate(target, {
-                    status: 'terlaksana',
-                    tanggalRealisasi: todayIsoDate(),
-                  });
-                }}
-                className={btnSecondary}
-              >
-                Lewati & Tandai Terlaksana
-              </button>
-              <button type="submit" className={btnPrimary}>
-                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                <span>Simpan Realisasi</span>
-              </button>
-            </div>
-          </form>
-        )}
-      </Modal>
-
-      {/* Dialog Konfirmasi Hapus RPL */}
-      <Modal
-        open={Boolean(deleteTargetDoc)}
-        onClose={() => setDeleteTargetDoc(null)}
-        title="Hapus Dokumen RPL"
-        maxWidthClass="max-w-md"
-      >
-        {deleteTargetDoc && (
-          <div className="space-y-4">
-            <p className="text-sm text-[#334155]">
-              Hapus rencana layanan <strong>{deleteTargetDoc.topic}</strong> untuk kelas{' '}
-              <strong>{deleteTargetDoc.target_class}</strong>?
-            </p>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setDeleteTargetDoc(null)} className={btnSecondary}>
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const id = deleteTargetDoc.id;
-                  await deleteRplDocument(db, id);
-                  if (editingId === id) setEditingId(undefined);
-                  setDeleteTargetDoc(null);
-                  await onReload();
-                  notify('info', 'Dokumen RPL telah dihapus.');
-                }}
-                className={btnDanger}
-              >
-                <Trash2 className="h-4 w-4" aria-hidden="true" />
-                <span>Ya, Hapus</span>
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+      <RplTrackerDialogs
+        scheduleDialogDoc={scheduleDialogDoc}
+        realizeDialogDoc={realizeDialogDoc}
+        deleteTargetDoc={deleteTargetDoc}
+        onCloseSchedule={() => setScheduleDialogDoc(null)}
+        onCloseRealize={() => setRealizeDialogDoc(null)}
+        onCloseDelete={() => setDeleteTargetDoc(null)}
+        onApplyTrackerUpdate={applyTrackerUpdate}
+        onConfirmDelete={async (doc) => {
+          const id = doc.id;
+          await deleteRplDocument(db, id);
+          if (editingId === id) setEditingId(undefined);
+          setDeleteTargetDoc(null);
+          await onReload();
+          notify('info', 'Dokumen RPL telah dihapus.');
+        }}
+      />
     </div>
   );
 }

@@ -41,6 +41,7 @@ import {
   labelCls,
 } from '../components/ui';
 import type { SqlExecutor } from '../db/client';
+import { formatInvokeError } from '../lib/db';
 import {
   createSociometrySession,
   deleteSociometrySession,
@@ -315,7 +316,7 @@ export function AssessmentsPage({
           : `Tanda prioritas EWS untuk ${student.full_name} telah dicabut.`,
       );
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal memperbarui status prioritas siswa.');
+      notify('error', formatInvokeError(err, 'Gagal memperbarui status prioritas siswa.'));
     } finally {
       setBusyStudentId(null);
     }
@@ -429,7 +430,7 @@ export function AssessmentsPage({
         );
       }
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Gagal mengimpor file AKPD.');
+      notify('error', formatInvokeError(err, 'Gagal mengimpor file AKPD.'));
     }
   }
 

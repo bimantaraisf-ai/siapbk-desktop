@@ -15,6 +15,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { RIASEC_CAREER_MAP, VAK_RECOMMENDATIONS } from '../data/bkInstruments';
 import { isTauriRuntime } from '../db/client';
+import { formatInvokeError } from '../lib/db';
 import type {
   AkpdQuestionRow,
   CustomInstrumentItemRow,
@@ -311,7 +312,7 @@ export function LanQrModal({
       onStatusChange(next);
       notify('success', `Layanan asesmen Wi-Fi lokal aktif pada jalur ${next.port} dengan jalur pengamanan.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyalakan layanan asesmen lokal.');
+      setErrorMsg(formatInvokeError(err, 'Gagal menyalakan layanan asesmen lokal.'));
     } finally {
       setBusy(false);
     }
@@ -327,7 +328,7 @@ export function LanQrModal({
       setLargeQr(false);
       notify('info', 'Layanan asesmen lokal dihentikan dan kunci sesi dihapus dari memori.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal menghentikan layanan.');
+      setErrorMsg(formatInvokeError(err, 'Gagal menghentikan layanan.'));
     } finally {
       setBusy(false);
     }

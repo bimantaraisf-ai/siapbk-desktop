@@ -35,6 +35,7 @@ import {
   getDbStatus,
   isTauriRuntime,
   lockDb,
+  resetDbVault,
   setupDbPin,
   unlockDb,
   type DbStatus,
@@ -446,6 +447,17 @@ export function App() {
           }
           setLocked(false);
           setSensitiveUnlocked(true);
+        }}
+        onResetVault={async () => {
+          await resetDbVault();
+          setDb(null);
+          setSettings(null);
+          setDbStatus(await getDbStatus());
+          setLocked(true);
+          setSensitiveUnlocked(false);
+          if (!tauriMode) {
+            window.location.reload();
+          }
         }}
       />
     );

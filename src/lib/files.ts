@@ -1,6 +1,6 @@
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { readFile, readTextFile, writeFile, writeTextFile } from '@tauri-apps/plugin-fs';
-import { openPath, openUrl } from '@tauri-apps/plugin-opener';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { isTauriRuntime } from '../db/client';
 
 export interface FileFilter {
@@ -115,12 +115,6 @@ export async function openExternalUrl(url: string): Promise<void> {
     return;
   }
   window.open(url, '_blank', 'noopener,noreferrer');
-}
-
-export async function openLocalPath(filePath: string): Promise<void> {
-  if (isTauriRuntime()) {
-    await openPath(filePath);
-  }
 }
 
 export async function imageFileToPngDataUrl(file: File): Promise<string> {
