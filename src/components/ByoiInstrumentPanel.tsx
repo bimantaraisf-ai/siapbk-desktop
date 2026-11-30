@@ -34,12 +34,6 @@ import {
   scoreRiasecAssessment,
   scoreVakAssessment,
 } from '../lib/bkLogic';
-import {
-  buildCustomInstrumentTemplateXlsxBytes,
-  buildOtherAssessmentResultTemplateXlsxBytes,
-  parseCustomInstrumentSpreadsheet,
-  parseOtherAssessmentResultsSpreadsheet,
-} from '../lib/excel';
 import { pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import type {
   CustomInstrumentItemRow,
@@ -400,7 +394,8 @@ export function ByoiInstrumentPanel({
   }
 
   async function handleDownloadTemplate() {
-    const bytes = buildCustomInstrumentTemplateXlsxBytes(instrumentType);
+    const { buildCustomInstrumentTemplateXlsxBytes } = await import('../lib/excel');
+    const bytes = await buildCustomInstrumentTemplateXlsxBytes(instrumentType);
     const ok = await saveBinaryFile(`Template_Bank_Soal_${instrumentType}_SI_Guru_BK.xlsx`, bytes, {
       name: 'Excel Workbook',
       extensions: ['xlsx'],
@@ -415,7 +410,8 @@ export function ByoiInstrumentPanel({
     });
     if (!picked) return;
     const id = `BANK-${instrumentType}-${Date.now()}`;
-    const items = parseCustomInstrumentSpreadsheet(picked.data, instrumentType, id);
+    const { parseCustomInstrumentSpreadsheet } = await import('../lib/excel');
+    const items = await parseCustomInstrumentSpreadsheet(picked.data, instrumentType, id);
     if (items.length === 0) {
       notify('error', 'Tidak ada baris valid yang terbaca dari berkas bank soal.');
       return;
@@ -439,7 +435,8 @@ export function ByoiInstrumentPanel({
 
   async function handleDownloadResultTemplate() {
     const activeStudents = students.filter((s) => s.status === 'Aktif');
-    const bytes = buildOtherAssessmentResultTemplateXlsxBytes(
+    const { buildOtherAssessmentResultTemplateXlsxBytes } = await import('../lib/excel');
+    const bytes = await buildOtherAssessmentResultTemplateXlsxBytes(
       instrumentType,
       activeStudents,
       activeItemsList,
@@ -460,7 +457,8 @@ export function ByoiInstrumentPanel({
       });
       if (!picked) return;
 
-      const parsed = parseOtherAssessmentResultsSpreadsheet(
+      const { parseOtherAssessmentResultsSpreadsheet } = await import('../lib/excel');
+      const parsed = await parseOtherAssessmentResultsSpreadsheet(
         picked.data,
         instrumentType,
         students,

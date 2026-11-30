@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   BarChart3,
@@ -61,16 +61,35 @@ import {
 } from './db/queries';
 import { seedDatabase } from './db/seed';
 import { computeEarlyWarnings } from './lib/bkLogic';
-import { AboutPage } from './pages/AboutPage';
-import { AssessmentsPage } from './pages/AssessmentsPage';
 import { BerandaPage } from './pages/BerandaPage';
-import { CalendarPage } from './pages/CalendarPage';
-import { LettersPage } from './pages/LettersPage';
-import { ProgramRplPage, type PrefillRplRequest } from './pages/ProgramRplPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { ServicesCasesPage, type PrefillCounselingRequest } from './pages/ServicesCasesPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { StudentsPage } from './pages/StudentsPage';
+import type { PrefillRplRequest } from './pages/ProgramRplPage';
+import type { PrefillCounselingRequest } from './pages/ServicesCasesPage';
+
+const AboutPage = lazy(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
+const AssessmentsPage = lazy(() =>
+  import('./pages/AssessmentsPage').then((m) => ({ default: m.AssessmentsPage })),
+);
+const CalendarPage = lazy(() =>
+  import('./pages/CalendarPage').then((m) => ({ default: m.CalendarPage })),
+);
+const LettersPage = lazy(() =>
+  import('./pages/LettersPage').then((m) => ({ default: m.LettersPage })),
+);
+const ProgramRplPage = lazy(() =>
+  import('./pages/ProgramRplPage').then((m) => ({ default: m.ProgramRplPage })),
+);
+const ReportsPage = lazy(() =>
+  import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })),
+);
+const ServicesCasesPage = lazy(() =>
+  import('./pages/ServicesCasesPage').then((m) => ({ default: m.ServicesCasesPage })),
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+);
+const StudentsPage = lazy(() =>
+  import('./pages/StudentsPage').then((m) => ({ default: m.StudentsPage })),
+);
 import type {
   AkpdQuestionRow,
   AkpdResponse,
@@ -151,6 +170,7 @@ export function App() {
   const [prefillCounseling, setPrefillCounseling] = useState<PrefillCounselingRequest | null>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const loadDataReqIdRef = useRef(0);
 
   const notify = useCallback((tone: 'success' | 'error' | 'info', text: string) => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
@@ -161,6 +181,7 @@ export function App() {
   }, []);
 
   const loadAllData = useCallback(async (executor: SqlExecutor) => {
+    const reqId = ++loadDataReqIdRef.current;
     const [
       cfg,
       stList,
@@ -194,6 +215,7 @@ export function App() {
       listGuestBook(executor),
       listGeneratedLetters(executor),
     ]);
+    if (reqId !== loadDataReqIdRef.current) return cfg;
     setSettings(cfg);
     setStudents(stList);
     setQuestions(qList);
@@ -238,6 +260,7 @@ export function App() {
   useEffect(() => {
     if (!db || !isTauriRuntime()) return;
     let active = true;
+    let reloadDebounceTimer: number | null = null;
     const unlistenPromise = listen<{ submissionCount?: number }>('lan-assessment-submitted', (event) => {
       if (!active) return;
       const nextCount = event.payload?.submissionCount;
@@ -245,7 +268,11 @@ export function App() {
         ...prev,
         submissionCount: typeof nextCount === 'number' ? nextCount : prev.submissionCount + 1,
       }));
-      void loadAllData(db);
+      if (reloadDebounceTimer !== null) window.clearTimeout(reloadDebounceTimer);
+      reloadDebounceTimer = window.setTimeout(() => {
+        reloadDebounceTimer = null;
+        if (active) void loadAllData(db);
+      }, 400);
     });
     const unlistenStoppedPromise = listen('lan-server-stopped', () => {
       if (!active) return;
@@ -258,6 +285,7 @@ export function App() {
     });
     return () => {
       active = false;
+      if (reloadDebounceTimer !== null) window.clearTimeout(reloadDebounceTimer);
       void unlistenPromise.then((fn) => fn());
       void unlistenStoppedPromise.then((fn) => fn());
       void unlistenVaultLockedPromise.then((fn) => fn());
@@ -319,17 +347,24 @@ export function App() {
         }, minutes * 60_000);
       }
     };
+    let lastMoveResetAt = 0;
+    const resetIdleOnMove = () => {
+      const now = Date.now();
+      if (now - lastMoveResetAt < 1000) return;
+      lastMoveResetAt = now;
+      resetIdle();
+    };
 
     if (minutes > 0) {
       resetIdle();
-      window.addEventListener('mousemove', resetIdle);
+      window.addEventListener('mousemove', resetIdleOnMove, { passive: true });
       window.addEventListener('mousedown', resetIdle);
       window.addEventListener('keydown', resetIdle);
     }
 
     return () => {
       window.removeEventListener('keydown', handleKey);
-      window.removeEventListener('mousemove', resetIdle);
+      window.removeEventListener('mousemove', resetIdleOnMove);
       window.removeEventListener('mousedown', resetIdle);
       window.removeEventListener('keydown', resetIdle);
       if (idleHandle) window.clearTimeout(idleHandle);
@@ -581,7 +616,14 @@ export function App() {
             />
           )}
 
-          {activeTab === 'siswa' && (
+          <Suspense
+            fallback={
+              <Card className="p-8 text-center text-sm text-[var(--text-muted)]">
+                Memuat halaman...
+              </Card>
+            }
+          >
+            {activeTab === 'siswa' && (
             <StudentsPage
               db={db}
               settings={settings}
@@ -744,6 +786,7 @@ export function App() {
               focusDonation={focusDonation}
             />
           )}
+          </Suspense>
         </div>
       </main>
 

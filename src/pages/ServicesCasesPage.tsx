@@ -52,7 +52,6 @@ import {
   formatStudentOptionLabel,
   resolveStudentMatch,
 } from '../lib/bkLogic';
-import { buildInboxTemplateXlsxBytes, parseInboxSpreadsheet } from '../lib/excel';
 import { imageFileToPngDataUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import { verifyPin } from '../lib/security';
 import type {
@@ -330,7 +329,8 @@ export function ServicesCasesPage({
   }
 
   async function handleDownloadInboxTemplate() {
-    const bytes = buildInboxTemplateXlsxBytes();
+    const { buildInboxTemplateXlsxBytes } = await import('../lib/excel');
+    const bytes = await buildInboxTemplateXlsxBytes();
     const saved = await saveBinaryFile('Template_Kotak_Masalah_GoogleForm_SI_Guru_BK.xlsx', bytes, {
       name: 'Excel Workbook',
       extensions: ['xlsx'],
@@ -346,7 +346,8 @@ export function ServicesCasesPage({
         extensions: ['xlsx', 'xls', 'csv'],
       });
       if (!picked) return;
-      const parsed = parseInboxSpreadsheet(picked.data, students);
+      const { parseInboxSpreadsheet } = await import('../lib/excel');
+      const parsed = await parseInboxSpreadsheet(picked.data, students);
       if (parsed.rows.length === 0) {
         notify('error', 'Tidak ditemukan baris masalah/deskripsi valid pada berkas Excel/CSV tersebut.');
         return;

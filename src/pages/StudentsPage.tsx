@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -58,8 +58,6 @@ import {
   normalizeStudentNameToken,
   summarizeStudentAkpdResponse,
 } from '../lib/bkLogic';
-import { buildStudentTemplateXlsxBytes, parseStudentsSpreadsheet } from '../lib/excel';
-import { buildStudentReportPdfBytes } from '../lib/exporters';
 import { openExternalUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import type {
   AkpdQuestionRow,
@@ -260,18 +258,24 @@ export function StudentsPage({
     );
   }, [waStudent, waTemplateId, waDate, waTime, settings.school_name, waCustomReportMode]);
 
+  const profileReqIdRef = useRef(0);
+
   async function openProfile360(studentId: number, initialTab: Profile360Tab = 'ringkasan') {
+    const reqId = ++profileReqIdRef.current;
     try {
       const data = await getStudent360Detail(db, studentId);
+      if (reqId !== profileReqIdRef.current) return;
       setDetailTab(initialTab);
       setDetail360(data);
     } catch (err) {
+      if (reqId !== profileReqIdRef.current) return;
       notify('error', err instanceof Error ? err.message : 'Gagal memuat Profil Siswa 360°.');
     }
   }
 
   async function handleDownloadTemplate() {
-    const bytes = buildStudentTemplateXlsxBytes();
+    const { buildStudentTemplateXlsxBytes } = await import('../lib/excel');
+    const bytes = await buildStudentTemplateXlsxBytes();
     const path = await saveBinaryFile('Template_Impor_Siswa_SI_Guru_BK.xlsx', bytes, {
       name: 'Excel Workbook',
       extensions: ['xlsx'],
@@ -286,7 +290,8 @@ export function StudentsPage({
         extensions: ['xlsx', 'xls', 'csv'],
       });
       if (!picked) return;
-      const rows = parseStudentsSpreadsheet(picked.data);
+      const { parseStudentsSpreadsheet } = await import('../lib/excel');
+      const rows = await parseStudentsSpreadsheet(picked.data);
       if (rows.length === 0) {
         notify('error', 'Tidak ditemukan kolom Nama & Kelas yang valid di berkas tersebut.');
         return;
@@ -411,6 +416,7 @@ export function StudentsPage({
   async function handleDownloadStudentReportPdf(detail: Student360Detail) {
     if (!detail.student) return;
     const safeName = detail.student.full_name.replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const { buildStudentReportPdfBytes } = await import('../lib/exporters');
     const bytes = buildStudentReportPdfBytes(detail, settings, questions);
     const saved = await saveBinaryFile(`Laporan_BK_${safeName}.pdf`, bytes, {
       name: 'PDF Document',

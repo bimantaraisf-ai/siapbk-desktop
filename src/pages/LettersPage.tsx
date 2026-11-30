@@ -28,7 +28,6 @@ import {
   formatStudentOptionLabel,
   generateLetterDefaults,
 } from '../lib/bkLogic';
-import { buildLetterDocxBytes, buildLetterPdfBytes } from '../lib/exporters';
 import { saveBinaryFile } from '../lib/files';
 import type {
   GeneratedLetter,
@@ -122,6 +121,7 @@ export function LettersPage({
     payload: { letterNumber: string; issueDate: string; content: LetterContentPayload },
   ) {
     const safeNum = payload.letterNumber.replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const { buildLetterDocxBytes, buildLetterPdfBytes } = await import('../lib/exporters');
     if (format === 'docx') {
       const bytes = await buildLetterDocxBytes(payload, settings);
       const saved = await saveBinaryFile(`Surat_BK_${safeNum}.docx`, bytes, {

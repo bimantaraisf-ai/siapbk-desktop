@@ -2,7 +2,41 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
+
+async function readTestWorkbook(bytes: Uint8Array): Promise<ExcelJS.Workbook> {
+  const wb = new ExcelJS.Workbook();
+  const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  await wb.xlsx.load(ab);
+  return wb;
+}
+
+function testSheetToJson(sheet: ExcelJS.Worksheet): Record<string, unknown>[] {
+  const headers: Array<[number, string]> = [];
+  sheet.getRow(1).eachCell({ includeEmpty: false }, (cell, colNumber) => {
+    const text = String(cell.value ?? '').trim();
+    if (text) headers.push([colNumber, text]);
+  });
+  const rows: Record<string, unknown>[] = [];
+  for (let r = 2; r <= sheet.rowCount; r += 1) {
+    const row = sheet.getRow(r);
+    const obj: Record<string, unknown> = {};
+    let hasValue = false;
+    for (const [colIdx, key] of headers) {
+      const val = row.getCell(colIdx).value ?? '';
+      if (val !== '') hasValue = true;
+      obj[key] = val;
+    }
+    if (hasValue) rows.push(obj);
+  }
+  return rows;
+}
+
+async function buildTestXlsx(rows: unknown[][], sheetName = 'Sheet1'): Promise<Uint8Array> {
+  const wb = new ExcelJS.Workbook();
+  wb.addWorksheet(sheetName).addRows(rows);
+  return new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+}
 import {
   AKPD_BANK_SOAL,
   AKPD_PACKAGES,
@@ -205,8 +239,8 @@ async function runEndToEndVerification(db: SqlExecutor) {
   assert.equal(await verifyPin('246810', pinHash), true);
   assert.equal(await verifyPin('000000', pinHash), false);
 
-  const tplBytes = buildStudentTemplateXlsxBytes();
-  const parsedSample = parseStudentsSpreadsheet(tplBytes);
+  const tplBytes = await buildStudentTemplateXlsxBytes();
+  const parsedSample = await parseStudentsSpreadsheet(tplBytes);
   assert.equal(parsedSample.length, 1);
   const importRes1 = await importStudentsBatch(db, parsedSample);
   assert.equal(importRes1.inserted, 1);
@@ -278,8 +312,8 @@ async function runEndToEndVerification(db: SqlExecutor) {
     answerIds: ['AKPD-SMA-X-15', 'AKPD-SMA-X-32'],
     questions: smaXQuestions,
   });
-  const akpdTpl = buildAkpdTemplateXlsxBytes(smaXQuestions, students);
-  const parsedAkpd = parseAkpdSpreadsheet(akpdTpl, students, smaXQuestions);
+  const akpdTpl = await buildAkpdTemplateXlsxBytes(smaXQuestions, students);
+  const parsedAkpd = await parseAkpdSpreadsheet(akpdTpl, students, smaXQuestions);
   assert.ok(parsedAkpd.matched.length >= 1);
 
   const responses = await listAkpdResponses(db, '2026/2027');
@@ -820,8 +854,8 @@ test('Scoring BYOI/LJD AUM PTSDL (positif/negatif + openQuestions), Excel BYOI, 
     assert.equal(aumRes.domains.find((d) => d.code === 'T')?.percentage, 0);
     assert.equal(aumRes.openAnswers[2], 'Butuh tutor');
 
-    const tpl = buildCustomInstrumentTemplateXlsxBytes('AUM_PTSDL');
-    const parsedItems = parseCustomInstrumentSpreadsheet(tpl, 'AUM_PTSDL', 'AUM-XLSX');
+    const tpl = await buildCustomInstrumentTemplateXlsxBytes('AUM_PTSDL');
+    const parsedItems = await parseCustomInstrumentSpreadsheet(tpl, 'AUM_PTSDL', 'AUM-XLSX');
     assert.equal(parsedItems.length, 3);
     assert.equal(parsedItems[1].scoring_direction, 'negatif');
   } finally {
@@ -877,15 +911,18 @@ test('Template Excel AKPD memuat 3 sheet + Detail_Aspek 4 aspek (50 butir) & par
       },
     ];
 
-    const tplBytes = buildAkpdTemplateXlsxBytes(smkX, students);
-    const wb = XLSX.read(tplBytes, { type: 'array' });
-    assert.deepEqual(wb.SheetNames, ['Impor_AKPD', 'Daftar_Kode_Soal', 'Detail_Aspek']);
+    const tplBytes = await buildAkpdTemplateXlsxBytes(smkX, students);
+    const wb = await readTestWorkbook(tplBytes);
+    assert.deepEqual(
+      wb.worksheets.map((ws) => ws.name),
+      ['Impor_AKPD', 'Daftar_Kode_Soal', 'Detail_Aspek'],
+    );
 
-    const kodeRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets['Daftar_Kode_Soal']);
+    const kodeRows = testSheetToJson(wb.getWorksheet('Daftar_Kode_Soal')!);
     assert.equal(kodeRows.length, 50);
     assert.ok('Aspek' in kodeRows[0]);
 
-    const aspekRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets['Detail_Aspek']);
+    const aspekRows = testSheetToJson(wb.getWorksheet('Detail_Aspek')!);
     assert.equal(aspekRows.length, 5); // Pribadi, Sosial, Belajar, Karier + Total
     assert.deepEqual(
       aspekRows.slice(0, 4).map((r) => r['Aspek']),
@@ -899,7 +936,7 @@ test('Template Excel AKPD memuat 3 sheet + Detail_Aspek 4 aspek (50 butir) & par
     assert.equal(Number(aspekRows[4]['Jumlah Butir']), 50);
 
     // Template kosong harus memunculkan warning agar 0 jawaban tidak disimpan diam-diam
-    const blankParsed = parseAkpdSpreadsheet(tplBytes, students, smkX);
+    const blankParsed = await parseAkpdSpreadsheet(tplBytes, students, smkX);
     assert.equal(blankParsed.matched.length, 1);
     assert.ok(blankParsed.warning);
 
@@ -926,11 +963,9 @@ test('Template Excel AKPD memuat 3 sheet + Detail_Aspek 4 aspek (50 butir) & par
         return [1, 2, 3, 4, 5, 50].includes(n) ? (n % 2 === 0 ? 'Ya' : '1') : '';
       }),
     ];
-    const customWb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(customWb, XLSX.utils.aoa_to_sheet([customHeaders, customRow]), 'Impor');
-    const customBytes = new Uint8Array(XLSX.write(customWb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+    const customBytes = await buildTestXlsx([customHeaders, customRow], 'Impor');
 
-    const parsed = parseAkpdSpreadsheet(customBytes, students, smkX);
+    const parsed = await parseAkpdSpreadsheet(customBytes, students, smkX);
     assert.equal(parsed.warning, undefined);
     assert.equal(parsed.recognizedColumnsCount, 50);
     assert.equal(parsed.matched.length, 1);
@@ -954,7 +989,6 @@ test('Impor Excel menangani serial tanggal lahir (desimal), format tanggal, nama
   assert.equal(formatExcelDateOrText('19-01-2011'), '2011-01-19');
   assert.equal(formatExcelDateOrText('2011-01-19'), '2011-01-19');
 
-  const wb = XLSX.utils.book_new();
   const rows = [
     [
       'NISN',
@@ -993,10 +1027,9 @@ test('Impor Excel menangani serial tanggal lahir (desimal), format tanggal, nama
       '2024',
     ],
   ];
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), 'Data_Siswa');
-  const bytes = new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+  const bytes = await buildTestXlsx(rows, 'Data_Siswa');
 
-  const parsed = parseStudentsSpreadsheet(bytes);
+  const parsed = await parseStudentsSpreadsheet(bytes);
   assert.equal(parsed.length, 2);
   assert.equal(parsed[0].birth_place_date, 'Sleman, 2011-01-19');
   assert.equal(parsed[0].parent_name, 'Hendra Wijaya');
@@ -1006,18 +1039,11 @@ test('Impor Excel menangani serial tanggal lahir (desimal), format tanggal, nama
   assert.equal(parsed[1].cohort_year, '2024');
 
   // Kolom alternatif Nama Wali & TTL tergabung serial
-  const wb2 = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(
-    wb2,
-    XLSX.utils.aoa_to_sheet([
-      ['Nama Siswa', 'Rombel', 'TTL', 'Nama Wali', 'Pekerjaan Ayah'],
-      ['Rina Kartika', 'VIII-C', 40562.291666666664, 'Ibu Sri Wahyuni', 'Wiraswasta'],
-    ]),
-    'Sheet1',
-  );
-  const parsed2 = parseStudentsSpreadsheet(
-    new Uint8Array(XLSX.write(wb2, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer),
-  );
+  const bytes2 = await buildTestXlsx([
+    ['Nama Siswa', 'Rombel', 'TTL', 'Nama Wali', 'Pekerjaan Ayah'],
+    ['Rina Kartika', 'VIII-C', 40562.291666666664, 'Ibu Sri Wahyuni', 'Wiraswasta'],
+  ]);
+  const parsed2 = await parseStudentsSpreadsheet(bytes2);
   assert.equal(parsed2[0].birth_place_date, '2011-01-19');
   assert.equal(parsed2[0].parent_name, 'Ibu Sri Wahyuni');
 
@@ -1215,9 +1241,12 @@ test('Sinkronisasi Delta Wi-Fi menghindari duplikasi antar perangkat dan membata
 });
 
 test('Kotak Masalah Template, Parser Google Form (Excel/CSV), Deduplikasi Impor, Preferensi Donasi & Tema Gelap/Terang', async () => {
-  const tplBytes = buildInboxTemplateXlsxBytes();
-  const tplWb = XLSX.read(tplBytes, { type: 'array' });
-  assert.deepEqual(tplWb.SheetNames, ['Templat_Kotak_Masalah', 'Panduan_Google_Form']);
+  const tplBytes = await buildInboxTemplateXlsxBytes();
+  const tplWb = await readTestWorkbook(tplBytes);
+  assert.deepEqual(
+    tplWb.worksheets.map((ws) => ws.name),
+    ['Templat_Kotak_Masalah', 'Panduan_Google_Form'],
+  );
 
   const students = [
     {
@@ -1257,7 +1286,6 @@ test('Kotak Masalah Template, Parser Google Form (Excel/CSV), Deduplikasi Impor,
   ];
 
   // Uji format respons khas Google Form + baris belum cocok + baris kosong
-  const gfWb = XLSX.utils.book_new();
   const gfRows = [
     [
       'Cap Waktu',
@@ -1305,10 +1333,9 @@ test('Kotak Masalah Template, Parser Google Form (Excel/CSV), Deduplikasi Impor,
     ],
     ['', '', '', '', '', '', '', '', ''],
   ];
-  XLSX.utils.book_append_sheet(gfWb, XLSX.utils.aoa_to_sheet(gfRows), 'Form Responses 1');
-  const gfBytes = new Uint8Array(XLSX.write(gfWb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+  const gfBytes = await buildTestXlsx(gfRows, 'Form Responses 1');
 
-  const parsed = parseInboxSpreadsheet(gfBytes, students);
+  const parsed = await parseInboxSpreadsheet(gfBytes, students);
   assert.equal(parsed.rows.length, 3);
   assert.equal(parsed.skippedEmpty, 1);
   assert.equal(parsed.unmatchedCount, 1);
@@ -1396,11 +1423,7 @@ test('Kotak Masalah Template, Parser Google Form (Excel/CSV), Deduplikasi Impor,
 
 test('twin same-name same-class students: student/AKPD/inbox resolution, no overwrite, ambiguity warnings & UI labels', async () => {
   const { db, raw } = createSqliteTestExecutor();
-  const makeXlsx = (rows: unknown[][], sheetName = 'Sheet1') => {
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), sheetName);
-    return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
-  };
+  const makeXlsx = buildTestXlsx;
 
   try {
     await seedDatabase(db);
@@ -1408,13 +1431,13 @@ test('twin same-name same-class students: student/AKPD/inbox resolution, no over
     assert.ok(questions.length >= 2);
 
     // 1. Impor Data Siswa awal: 2 siswa bernama persis sama di kelas X-A + 1 teman sekelas beda nama
-    const initialBytes = makeXlsx([
+    const initialBytes = await makeXlsx([
       ['NISN', 'NIS / NIPD', 'Nama Lengkap', 'L/P', 'Kelas', 'Nama Orang Tua/Wali'],
       ['0090001111', '1001', 'Ahmad Fauzi', 'L', 'X-A', 'Pak Hendra'],
       ['0090002222', '1002', 'Ahmad Fauzi', 'L', 'X-A', 'Bu Siti'],
       ['0090003333', '1003', 'Budi Santoso', 'L', 'X-A', 'Pak Joko'],
     ]);
-    const initialParsed = parseStudentsSpreadsheet(initialBytes);
+    const initialParsed = await parseStudentsSpreadsheet(initialBytes);
     assert.equal(initialParsed.length, 3);
     const impInit = await importStudentsBatch(db, initialParsed);
     assert.equal(impInit.inserted, 3);
@@ -1430,13 +1453,13 @@ test('twin same-name same-class students: student/AKPD/inbox resolution, no over
     assert.notEqual(twinA.id, twinB.id);
 
     // 2. Re-impor: update twinB via NIS (tanpa NISN), tambah twinC (tanpa NISN) via NIS baru, dan 1 baris ambigu tanpa NISN/NIS
-    const followUpBytes = makeXlsx([
+    const followUpBytes = await makeXlsx([
       ['NISN', 'NIS / NIPD', 'Nama Lengkap', 'L/P', 'Kelas', 'Nama Orang Tua/Wali'],
       ['', '1002', 'Ahmad Fauzi', 'L', 'X-A', 'Bu Siti (Diperbarui)'],
       ['', '1004', 'Ahmad Fauzi', 'L', 'X-A', 'Pak Dedi'],
       ['', '', 'Ahmad Fauzi', 'L', 'X-A', 'Harus Dilewati'],
     ]);
-    const impFollow = await importStudentsBatch(db, parseStudentsSpreadsheet(followUpBytes));
+    const impFollow = await importStudentsBatch(db, await parseStudentsSpreadsheet(followUpBytes));
     assert.equal(impFollow.inserted, 1);
     assert.equal(impFollow.updated, 1);
     assert.equal(impFollow.skipped, 1);
@@ -1460,13 +1483,13 @@ test('twin same-name same-class students: student/AKPD/inbox resolution, no over
     assert.equal(directRes.student?.id, twinB.id);
 
     // 3. Impor AKPD: pisahkan twinA lewat NISN, twinC lewat NIS, dan flag baris ambigu tanpa NISN/NIS
-    const akpdBytes = makeXlsx([
+    const akpdBytes = await makeXlsx([
       ['NISN', 'NIS', 'Nama Siswa', 'Kelas', questions[0].id, questions[1].id],
       ['0090001111', '', 'Ahmad Fauzi', 'X-A', '1', ''],
       ['', '1004', 'Ahmad Fauzi', 'X-A', '', 'Ya'],
       ['', '', 'Ahmad Fauzi', 'X-A', '1', '1'],
     ], 'Impor_AKPD');
-    const akpdParsed = parseAkpdSpreadsheet(akpdBytes, allStudents, questions);
+    const akpdParsed = await parseAkpdSpreadsheet(akpdBytes, allStudents, questions);
     assert.equal(akpdParsed.warning, undefined);
     assert.equal(akpdParsed.matched.length, 2);
     assert.equal(akpdParsed.matched[0].studentId, twinA.id);
@@ -1477,13 +1500,13 @@ test('twin same-name same-class students: student/AKPD/inbox resolution, no over
     assert.ok(akpdParsed.duplicateNameClassNames.some((d) => d.includes('Ahmad Fauzi (X-A)')));
 
     // 4. Impor Kotak Masalah: pisahkan twinA (NISN) & twinB (NIS) dengan isi identik di hari sama + deteksi baris ambigu
-    const inboxBytes = makeXlsx([
+    const inboxBytes = await makeXlsx([
       ['Cap Waktu', 'NISN', 'NIS', 'Nama Siswa', 'Kelas', 'Kategori', 'Isi Pesan'],
       ['28/11/2026 08:00', '0090001111', '', 'Ahmad Fauzi', 'X-A', 'Belajar', 'Jadwal belajar padat'],
       ['28/11/2026 08:00', '', '1002', 'Ahmad Fauzi', 'X-A', 'Belajar', 'Jadwal belajar padat'],
       ['28/11/2026 09:00', '', '', 'Ahmad Fauzi', 'X-A', 'Pribadi', 'Butuh konsultasi pribadi'],
     ]);
-    const inboxParsed = parseInboxSpreadsheet(inboxBytes, allStudents);
+    const inboxParsed = await parseInboxSpreadsheet(inboxBytes, allStudents);
     assert.equal(inboxParsed.rows.length, 3);
     assert.equal(inboxParsed.rows[0].matched_student_id, twinA.id);
     assert.equal(inboxParsed.rows[1].matched_student_id, twinB.id);
@@ -1709,11 +1732,7 @@ test('Migrasi & status intervensi siswa + lencana Aktif berdampingan EWS + sinkr
 
 test('Template & Impor Hasil Excel VAK, RIASEC, DCM, dan AUM PTSDL (Mode Rekap Bidang & Mode Per Butir)', async () => {
   const { db, raw } = createSqliteTestExecutor();
-  const makeXlsx = (rows: unknown[][], sheetName = 'Data') => {
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), sheetName);
-    return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
-  };
+  const makeXlsx = buildTestXlsx;
 
   try {
     await seedDatabase(db);
@@ -1755,21 +1774,21 @@ test('Template & Impor Hasil Excel VAK, RIASEC, DCM, dan AUM PTSDL (Mode Rekap B
 
     // 1. Cek Template Excel tiap instrumen (NISN & NIS teks '@', 1 baris contoh, sheet Petunjuk)
     for (const instrType of ['VAK', 'RIASEC', 'DCM', 'AUM_PTSDL'] as const) {
-      const bytes = buildOtherAssessmentResultTemplateXlsxBytes(instrType, students);
-      const wb = XLSX.read(bytes, { type: 'array', cellStyles: true });
-      assert.equal(wb.SheetNames.length, 2);
-      assert.equal(wb.SheetNames[1], 'Petunjuk');
-      const sheet = wb.Sheets[wb.SheetNames[0]];
-      assert.equal(sheet['A2']?.z, '@');
-      assert.equal(sheet['B2']?.z, '@');
-      assert.equal(sheet['A2']?.t, 's');
-      assert.equal(sheet['B2']?.t, 's');
-      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet);
+      const bytes = await buildOtherAssessmentResultTemplateXlsxBytes(instrType, students);
+      const wb = await readTestWorkbook(bytes);
+      assert.equal(wb.worksheets.length, 2);
+      assert.equal(wb.worksheets[1].name, 'Petunjuk');
+      const sheet = wb.worksheets[0];
+      assert.equal(sheet.getCell('A2').numFmt, '@');
+      assert.equal(sheet.getCell('B2').numFmt, '@');
+      assert.equal(typeof sheet.getCell('A2').value, 'string');
+      assert.equal(typeof sheet.getCell('B2').value, 'string');
+      const rows = testSheetToJson(sheet);
       assert.equal(rows.length, 1);
     }
 
     // 2. Uji Mode Rekap Skor untuk VAK & RIASEC & DCM & AUM_PTSDL + validasi baris gagal/ambigu
-    const vakRekapBytes = makeXlsx([
+    const vakRekapBytes = await makeXlsx([
       ['NISN', 'NIS', 'Nama Siswa', 'Kelas', 'Tanggal Asesmen', 'Visual', 'Auditori', 'Kinestetik'],
       ['0081110001', '', 'Citra Dewi', 'X-A', '2026-11-28', 18, 8, 4],
       ['', '3002', 'Citra Dewi', 'X-A', '2026-11-28', 6, 15, 9],
@@ -1777,7 +1796,7 @@ test('Template & Impor Hasil Excel VAK, RIASEC, DCM, dan AUM PTSDL (Mode Rekap B
       ['0099999999', '', 'Tidak Ada', 'X-Z', '2026-11-28', 12, 9, 8], // tidak cocok DB
       ['0081110001', '', 'Citra Dewi', 'X-A', '2026-11-28', '', '', ''], // nilai kosong
     ]);
-    const vakRekap = parseOtherAssessmentResultsSpreadsheet(vakRekapBytes, 'VAK', students);
+    const vakRekap = await parseOtherAssessmentResultsSpreadsheet(vakRekapBytes, 'VAK', students);
     assert.equal(vakRekap.detectedFormat, 'rekap');
     assert.equal(vakRekap.matched.length, 2);
     assert.equal(vakRekap.matched[0].studentId, idTwin1);
@@ -1787,33 +1806,33 @@ test('Template & Impor Hasil Excel VAK, RIASEC, DCM, dan AUM PTSDL (Mode Rekap B
     assert.equal(vakRekap.ambiguousCount, 1);
     assert.equal(vakRekap.skippedReasons.length, 3);
 
-    const riasecRekapBytes = makeXlsx([
+    const riasecRekapBytes = await makeXlsx([
       ['NISN', 'NIS', 'Nama Siswa', 'Kelas', 'Tanggal Asesmen', 'R', 'I', 'A', 'S', 'E', 'C'],
       ['', '3002', 'Citra Dewi', 'X-A', '2026-11-28', 4, 15, 11, 13, 6, 3],
     ]);
-    const riasecRekap = parseOtherAssessmentResultsSpreadsheet(riasecRekapBytes, 'RIASEC', students);
+    const riasecRekap = await parseOtherAssessmentResultsSpreadsheet(riasecRekapBytes, 'RIASEC', students);
     assert.equal(riasecRekap.detectedFormat, 'rekap');
     assert.equal(riasecRekap.matched[0].studentId, idTwin2);
     assert.match(riasecRekap.matched[0].resultSummary, /Kode Holland ISA/);
 
-    const dcmRekapBytes = buildOtherAssessmentResultTemplateXlsxBytes('DCM', students);
-    const dcmRekap = parseOtherAssessmentResultsSpreadsheet(dcmRekapBytes, 'DCM', students);
+    const dcmRekapBytes = await buildOtherAssessmentResultTemplateXlsxBytes('DCM', students);
+    const dcmRekap = await parseOtherAssessmentResultsSpreadsheet(dcmRekapBytes, 'DCM', students);
     assert.equal(dcmRekap.detectedFormat, 'rekap');
     assert.equal(dcmRekap.matched.length, 1);
     assert.match(dcmRekap.matched[0].resultSummary, /Total 4 butir/);
 
-    const aumRekapBytes = buildOtherAssessmentResultTemplateXlsxBytes('AUM_PTSDL', students);
-    const aumRekap = parseOtherAssessmentResultsSpreadsheet(aumRekapBytes, 'AUM_PTSDL', students);
+    const aumRekapBytes = await buildOtherAssessmentResultTemplateXlsxBytes('AUM_PTSDL', students);
+    const aumRekap = await parseOtherAssessmentResultsSpreadsheet(aumRekapBytes, 'AUM_PTSDL', students);
     assert.equal(aumRekap.detectedFormat, 'rekap');
     assert.equal(aumRekap.matched.length, 1);
     assert.match(aumRekap.matched[0].resultSummary, /P:75 T:80 S:70 D:68 L:82/);
 
     // 3. Uji Mode Jawaban per Nomor Butir untuk VAK (A/B/C), RIASEC (1/0/Ya), DCM (1/0/Ya/V), AUM_PTSDL (J/K/S/U/SL & 1-5 +/-)
-    const vakItemBytes = makeXlsx([
+    const vakItemBytes = await makeXlsx([
       ['NISN', 'Nama Siswa', 'Kelas', '1', '2', '3', '4'],
       ['0081110001', 'Citra Dewi', 'X-A', 'C', 'C', 'A', 'C'],
     ]);
-    const vakItemsParsed = parseOtherAssessmentResultsSpreadsheet(vakItemBytes, 'VAK', students);
+    const vakItemsParsed = await parseOtherAssessmentResultsSpreadsheet(vakItemBytes, 'VAK', students);
     assert.equal(vakItemsParsed.detectedFormat, 'butir');
     assert.equal(vakItemsParsed.matched.length, 1);
     assert.match(vakItemsParsed.matched[0].resultSummary, /Dominan Kinestetik/);
@@ -1823,11 +1842,11 @@ test('Template & Impor Hasil Excel VAK, RIASEC, DCM, dan AUM PTSDL (Mode Rekap B
       { id: 'RI-2', instrument_id: 'RI', item_number: 2, domain_code: 'E', domain_label: 'Enterprising', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
       { id: 'RI-3', instrument_id: 'RI', item_number: 3, domain_code: 'A', domain_label: 'Artistic', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
     ];
-    const riasecItemBytes = makeXlsx([
+    const riasecItemBytes = await makeXlsx([
       ['NIS', 'Nama Siswa', 'Kelas', '1', '2', '3'],
       ['3002', 'Citra Dewi', 'X-A', 'Ya', 5, '0'],
     ]);
-    const riasecItemParsed = parseOtherAssessmentResultsSpreadsheet(riasecItemBytes, 'RIASEC', students, riasecBank);
+    const riasecItemParsed = await parseOtherAssessmentResultsSpreadsheet(riasecItemBytes, 'RIASEC', students, riasecBank);
     assert.equal(riasecItemParsed.detectedFormat, 'butir');
     assert.equal(riasecItemParsed.matched[0].studentId, idTwin2);
     assert.match(riasecItemParsed.matched[0].resultSummary, /Kode Holland ES/);
@@ -1836,11 +1855,11 @@ test('Template & Impor Hasil Excel VAK, RIASEC, DCM, dan AUM PTSDL (Mode Rekap B
       { id: 'D-1', instrument_id: 'DC', item_number: 1, domain_code: '1. Kesehatan', domain_label: '1. Kesehatan', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
       { id: 'D-2', instrument_id: 'DC', item_number: 2, domain_code: '7. Kebiasaan Belajar', domain_label: '7. Kebiasaan Belajar', statement: '', scoring_direction: 'positif', option_a_label: '', option_b_label: '', option_c_label: '' },
     ];
-    const dcmItemBytes = makeXlsx([
+    const dcmItemBytes = await makeXlsx([
       ['NISN', 'Nama Siswa', 'Kelas', 'No 1', 'No 2'],
       ['0081110001', 'Citra Dewi', 'X-A', '0', 'V'],
     ]);
-    const dcmItemParsed = parseOtherAssessmentResultsSpreadsheet(dcmItemBytes, 'DCM', students, dcmBank);
+    const dcmItemParsed = await parseOtherAssessmentResultsSpreadsheet(dcmItemBytes, 'DCM', students, dcmBank);
     assert.equal(dcmItemParsed.detectedFormat, 'butir');
     assert.match(dcmItemParsed.matched[0].resultSummary, /1\/2 butir — Fokus: 7\. Kebiasaan Belajar/);
 
@@ -1849,11 +1868,11 @@ test('Template & Impor Hasil Excel VAK, RIASEC, DCM, dan AUM PTSDL (Mode Rekap B
       { id: 'AU-2', instrument_id: 'AU', item_number: 2, domain_code: 'T', domain_label: 'T', statement: '', scoring_direction: 'negatif', option_a_label: '', option_b_label: '', option_c_label: '' },
     ];
     // Uji campuran huruf (SL=4) & angka skala 1-5 (5 => 4, negatif dibalik => 0), jadi total 4/8 = 50%
-    const aumItemBytes = makeXlsx([
+    const aumItemBytes = await makeXlsx([
       ['NISN', 'Nama Siswa', 'Kelas', '1', '2'],
       ['0081110001', 'Citra Dewi', 'X-A', 'SL', 5],
     ]);
-    const aumItemParsed = parseOtherAssessmentResultsSpreadsheet(aumItemBytes, 'AUM_PTSDL', students, aumBank);
+    const aumItemParsed = await parseOtherAssessmentResultsSpreadsheet(aumItemBytes, 'AUM_PTSDL', students, aumBank);
     assert.equal(aumItemParsed.detectedFormat, 'butir');
     assert.match(aumItemParsed.matched[0].resultSummary, /50% \(4\/8\)/);
 
@@ -1867,7 +1886,7 @@ test('Template & Impor Hasil Excel VAK, RIASEC, DCM, dan AUM PTSDL (Mode Rekap B
     });
     assert.equal((await getStudent360Detail(db, idTwin1)).otherAssessments.length, 1);
 
-    const invalidFileRes = parseOtherAssessmentResultsSpreadsheet(
+    const invalidFileRes = await parseOtherAssessmentResultsSpreadsheet(
       new Uint8Array([1, 2, 3, 4]),
       'VAK',
       students,

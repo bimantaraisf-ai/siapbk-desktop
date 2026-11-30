@@ -27,7 +27,6 @@ import {
 } from '../components/ui';
 import { aggregateLapelprog, calculateWorkload24Jp } from '../lib/bkLogic';
 import { formatPercentId, getEffectiveRplStatus } from '../lib/calendar';
-import { buildLapelprogDocxBytes, buildLapelprogPdfBytes } from '../lib/exporters';
 import { saveBinaryFile } from '../lib/files';
 import type {
   BehaviorLog,
@@ -132,6 +131,7 @@ export function ReportsPage({
       mode === 'Bulanan'
         ? monthKey
         : `${academicYear.replace('/', '-')}_${semester}`;
+    const { buildLapelprogDocxBytes, buildLapelprogPdfBytes } = await import('../lib/exporters');
     if (format === 'docx') {
       const bytes = await buildLapelprogDocxBytes(report, workload, settings);
       const saved = await saveBinaryFile(`Lapelprog_eKinerja_${slug}.docx`, bytes, {

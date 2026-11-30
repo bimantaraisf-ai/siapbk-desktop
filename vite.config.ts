@@ -8,6 +8,28 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig(() => ({
   plugins: [react(), tailwindcss()],
   clearScreen: false,
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (
+            id.includes('node_modules/recharts') ||
+            id.includes('node_modules/d3-') ||
+            id.includes('node_modules/victory-vendor')
+          ) {
+            return 'vendor-charts';
+          }
+          if (
+            id.includes('node_modules/jspdf') ||
+            id.includes('node_modules/docx') ||
+            id.includes('node_modules/exceljs')
+          ) {
+            return 'vendor-export';
+          }
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

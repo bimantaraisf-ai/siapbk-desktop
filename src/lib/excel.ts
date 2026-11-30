@@ -1,4 +1,4 @@
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import {
   DCM_DEFAULT_DOMAINS,
   type AumScaleCode,
@@ -23,6 +23,147 @@ import type {
 } from '../types/models';
 
 export type StudentImportRow = Omit<Student, 'id' | 'created_at' | 'updated_at'>;
+
+function unwrapCellValue(value: ExcelJS.CellValue): unknown {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'object') {
+    if (value instanceof Date) return value;
+    if ('richText' in value && Array.isArray(value.richText)) {
+      return value.richText.map((part) => part.text).join('');
+    }
+    if ('result' in value) {
+      return value.result ?? '';
+    }
+    if ('text' in value && typeof value.text === 'string') {
+      return value.text;
+    }
+    if ('error' in value) {
+      return '';
+    }
+  }
+  return value;
+}
+
+function parseCsvRows(text: string): string[][] {
+  const clean = text.replace(/^\uFEFF/, '');
+  if (!clean.trim()) return [];
+  const firstLine = clean.split(/\r?\n/, 1)[0] ?? '';
+  const delimiter = firstLine.includes(';') && !firstLine.includes(',') ? ';' : ',';
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"' && clean[i + 1] === '"') {
+        field += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && clean[i + 1] === '\n') i += 1;
+      row.push(field);
+      if (row.some((cell) => cell.trim() !== '')) rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  row.push(field);
+  if (row.some((cell) => cell.trim() !== '')) rows.push(row);
+  return rows;
+}
+
+async function readWorkbookFromBytes(bytes: Uint8Array): Promise<ExcelJS.Workbook> {
+  const wb = new ExcelJS.Workbook();
+  const isZip = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+  if (isZip) {
+    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    await wb.xlsx.load(ab);
+    return wb;
+  }
+  const text = new TextDecoder('utf-8').decode(bytes);
+  const csvRows = parseCsvRows(text);
+  if (csvRows.length > 0) {
+    const ws = wb.addWorksheet('Sheet1');
+    ws.addRows(csvRows);
+  }
+  return wb;
+}
+
+function worksheetToJsonRows(
+  sheet: ExcelJS.Worksheet,
+  includeEmptyRows = false,
+): Record<string, unknown>[] {
+  let headerRowIdx = 0;
+  const headerEntries: Array<[number, string]> = [];
+  for (let r = 1; r <= sheet.rowCount; r += 1) {
+    const row = sheet.getRow(r);
+    const cols: Array<[number, string]> = [];
+    row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+      const text = String(unwrapCellValue(cell.value) ?? '').trim();
+      if (text) cols.push([colNumber, text]);
+    });
+    if (cols.length > 0) {
+      headerRowIdx = r;
+      headerEntries.push(...cols);
+      break;
+    }
+  }
+  if (headerRowIdx === 0 || headerEntries.length === 0) return [];
+
+  const result: Record<string, unknown>[] = [];
+  for (let r = headerRowIdx + 1; r <= sheet.rowCount; r += 1) {
+    const row = sheet.getRow(r);
+    const obj: Record<string, unknown> = {};
+    let hasAnyValue = false;
+    for (const [colIdx, key] of headerEntries) {
+      const val = unwrapCellValue(row.getCell(colIdx).value);
+      if (val !== '' && val !== null && val !== undefined) {
+        hasAnyValue = true;
+      }
+      obj[key] = val ?? '';
+    }
+    if (hasAnyValue || includeEmptyRows) result.push(obj);
+  }
+  return result;
+}
+
+function appendAoaSheet(
+  wb: ExcelJS.Workbook,
+  name: string,
+  rows: unknown[][],
+  colWidths?: number[],
+): ExcelJS.Worksheet {
+  const sheet = wb.addWorksheet(name);
+  if (rows.length > 0) {
+    sheet.addRows(rows);
+  }
+  if (colWidths) {
+    colWidths.forEach((width, idx) => {
+      sheet.getColumn(idx + 1).width = width;
+    });
+  }
+  return sheet;
+}
+
+async function writeWorkbookBytes(wb: ExcelJS.Workbook): Promise<Uint8Array> {
+  const buffer = await wb.xlsx.writeBuffer();
+  return new Uint8Array(buffer as ArrayBuffer);
+}
 
 const PARENT_EXCLUDE_TERMS = [
   'hp',
@@ -207,7 +348,7 @@ function collectDuplicateNameClassLabels(
     .map((v) => `${v.label} ×${v.count}`);
 }
 
-export function buildStudentTemplateXlsxBytes(): Uint8Array {
+export async function buildStudentTemplateXlsxBytes(): Promise<Uint8Array> {
   const headers = [
     'NISN',
     'NIS / NIPD',
@@ -238,19 +379,21 @@ export function buildStudentTemplateXlsxBytes(): Uint8Array {
     'Tinggal bersama orang tua lengkap',
     'Tidak',
   ];
-  const sheet = XLSX.utils.aoa_to_sheet([headers, sample]);
-  sheet['!cols'] = headers.map((h) => ({ wch: Math.max(16, h.length + 4) }));
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, sheet, 'Template_Siswa');
-  return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+  const wb = new ExcelJS.Workbook();
+  appendAoaSheet(
+    wb,
+    'Template_Siswa',
+    [headers, sample],
+    headers.map((h) => Math.max(16, h.length + 4)),
+  );
+  return writeWorkbookBytes(wb);
 }
 
-export function parseStudentsSpreadsheet(bytes: Uint8Array): StudentImportRow[] {
-  const wb = XLSX.read(bytes, { type: 'array' });
-  const firstSheetName = wb.SheetNames[0];
-  if (!firstSheetName) return [];
-  const sheet = wb.Sheets[firstSheetName];
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+export async function parseStudentsSpreadsheet(bytes: Uint8Array): Promise<StudentImportRow[]> {
+  const wb = await readWorkbookFromBytes(bytes);
+  const sheet = wb.worksheets[0];
+  if (!sheet) return [];
+  const rawRows = worksheetToJsonRows(sheet, true);
 
   const parsed: StudentImportRow[] = [];
   for (const row of rawRows) {
@@ -398,10 +541,10 @@ function resolveAkpdColumnQuestionId(
   return undefined;
 }
 
-export function buildAkpdTemplateXlsxBytes(
+export async function buildAkpdTemplateXlsxBytes(
   questions: AkpdQuestionRow[],
   students: Student[],
-): Uint8Array {
+): Promise<Uint8Array> {
   const headers = ['NISN', 'NIS', 'Nama Siswa', 'Kelas', ...questions.map((q) => q.id)];
   const sampleRows = (students.length > 0 ? students.slice(0, 5) : []).map((s) => [
     s.nisn,
@@ -419,10 +562,13 @@ export function buildAkpdTemplateXlsxBytes(
       ...questions.map((_, idx) => (idx % 5 === 0 ? '1' : '')),
     ]);
   }
-  const sheet = XLSX.utils.aoa_to_sheet([headers, ...sampleRows]);
-  sheet['!cols'] = headers.map((h) => ({ wch: h.startsWith('AKPD-') ? 16 : 20 }));
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, sheet, 'Impor_AKPD');
+  const wb = new ExcelJS.Workbook();
+  appendAoaSheet(
+    wb,
+    'Impor_AKPD',
+    [headers, ...sampleRows],
+    headers.map((h) => (h.startsWith('AKPD-') ? 16 : 20)),
+  );
 
   const legendRows = [
     ['Kode Butir', 'Paket', 'Nomor', 'Aspek', 'Jenjang', 'Pernyataan', 'Keterangan Pengisian'],
@@ -436,17 +582,7 @@ export function buildAkpdTemplateXlsxBytes(
       'Isi 1 atau Ya pada sheet Impor_AKPD (header kolom boleh AKPD-..., 1–50, No_1, No 1, No.1, #1, atau Q1)',
     ]),
   ];
-  const legendSheet = XLSX.utils.aoa_to_sheet(legendRows);
-  legendSheet['!cols'] = [
-    { wch: 18 },
-    { wch: 12 },
-    { wch: 8 },
-    { wch: 11 },
-    { wch: 10 },
-    { wch: 56 },
-    { wch: 52 },
-  ];
-  XLSX.utils.book_append_sheet(wb, legendSheet, 'Daftar_Kode_Soal');
+  appendAoaSheet(wb, 'Daftar_Kode_Soal', legendRows, [18, 12, 8, 11, 10, 56, 52]);
 
   const aspectRows: Array<Array<string | number>> = [
     ['No', 'Aspek', 'Nomor Butir', 'Jumlah Butir', 'Fokus Kebutuhan', 'Rekomendasi Layanan BK'],
@@ -472,18 +608,9 @@ export function buildAkpdTemplateXlsxBytes(
       'Dasar pemetaan prioritas Prota, Promes, dan RPL BK',
     ],
   ];
-  const aspectSheet = XLSX.utils.aoa_to_sheet(aspectRows);
-  aspectSheet['!cols'] = [
-    { wch: 6 },
-    { wch: 12 },
-    { wch: 28 },
-    { wch: 14 },
-    { wch: 52 },
-    { wch: 56 },
-  ];
-  XLSX.utils.book_append_sheet(wb, aspectSheet, 'Detail_Aspek');
+  appendAoaSheet(wb, 'Detail_Aspek', aspectRows, [6, 12, 28, 14, 52, 56]);
 
-  return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+  return writeWorkbookBytes(wb);
 }
 
 export interface ParsedAkpdImportRow {
@@ -492,21 +619,21 @@ export interface ParsedAkpdImportRow {
   answerIds: string[];
 }
 
-export function parseAkpdSpreadsheet(
+export async function parseAkpdSpreadsheet(
   bytes: Uint8Array,
   students: Student[],
   questions: AkpdQuestionRow[],
-): {
+): Promise<{
   matched: ParsedAkpdImportRow[];
   unmatchedNames: string[];
   ambiguousNames: string[];
   duplicateNameClassNames: string[];
   recognizedColumnsCount: number;
   warning?: string;
-} {
-  const wb = XLSX.read(bytes, { type: 'array' });
-  const sheetName = wb.SheetNames[0];
-  if (!sheetName) {
+}> {
+  const wb = await readWorkbookFromBytes(bytes);
+  const sheet = wb.worksheets[0];
+  if (!sheet) {
     return {
       matched: [],
       unmatchedNames: [],
@@ -515,7 +642,7 @@ export function parseAkpdSpreadsheet(
       recognizedColumnsCount: 0,
     };
   }
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[sheetName], { defval: '' });
+  const rawRows = worksheetToJsonRows(sheet, true);
 
   const validQuestionIds = new Set(questions.map((q) => q.id.toUpperCase()));
   const byNumber = new Map(questions.map((q) => [String(q.item_number), q.id]));
@@ -600,26 +727,16 @@ export function parseAkpdSpreadsheet(
   };
 }
 
-function formatSheetTextColumns(sheet: XLSX.WorkSheet, colIndices: number[], totalRows: number) {
-  const rangeEnd = Math.max(totalRows, 25);
-  for (let r = 0; r <= rangeEnd; r += 1) {
-    for (const c of colIndices) {
-      const ref = XLSX.utils.encode_cell({ r, c });
-      const existing = sheet[ref] as XLSX.CellObject | undefined;
-      if (existing) {
-        existing.t = 's';
-        existing.v = String(existing.v ?? '');
-        existing.z = '@';
-      } else {
-        sheet[ref] = { t: 's', v: '', z: '@' };
-      }
+function formatSheetTextColumns(sheet: ExcelJS.Worksheet, colIndices: number[], totalRows: number) {
+  for (const c of colIndices) {
+    const col = sheet.getColumn(c + 1);
+    col.numFmt = '@';
+    for (let r = 1; r <= totalRows; r += 1) {
+      const cell = sheet.getRow(r).getCell(c + 1);
+      cell.numFmt = '@';
+      cell.value = String(unwrapCellValue(cell.value) ?? '');
     }
   }
-  const maxRef = XLSX.utils.decode_range(sheet['!ref'] ?? 'A1');
-  sheet['!ref'] = XLSX.utils.encode_range({
-    s: { r: 0, c: 0 },
-    e: { r: Math.max(maxRef.e.r, totalRows - 1), c: maxRef.e.c },
-  });
 }
 
 function getDcmDomainsForExcel(activeItems: CustomInstrumentItemRow[] = []): string[] {
@@ -635,11 +752,11 @@ function getDcmDomainsForExcel(activeItems: CustomInstrumentItemRow[] = []): str
   return custom.length > 0 ? custom : [...DCM_DEFAULT_DOMAINS];
 }
 
-export function buildOtherAssessmentResultTemplateXlsxBytes(
+export async function buildOtherAssessmentResultTemplateXlsxBytes(
   type: ByoiInstrumentType,
   students: Student[] = [],
   activeItems: CustomInstrumentItemRow[] = [],
-): Uint8Array {
+): Promise<Uint8Array> {
   const dcmDomains = type === 'DCM' ? getDcmDomainsForExcel(activeItems) : [];
   const scoreHeaders =
     type === 'VAK'
@@ -667,14 +784,14 @@ export function buildOtherAssessmentResultTemplateXlsxBytes(
           ? [75, 80, 70, 68, 82]
           : dcmDomains.map((_, idx) => (idx === 0 || idx === 6 ? 2 : 0));
 
-  const dataSheet = XLSX.utils.aoa_to_sheet([
-    headers,
-    [sampleNisn, sampleNis, sampleName, sampleClass, sampleDate, ...sampleScores],
-  ]);
+  const wb = new ExcelJS.Workbook();
+  const dataSheet = appendAoaSheet(
+    wb,
+    `Impor_Hasil_${type}`,
+    [headers, [sampleNisn, sampleNis, sampleName, sampleClass, sampleDate, ...sampleScores]],
+    headers.map((h, idx) => (idx <= 1 ? 16 : idx === 2 ? 26 : Math.max(14, Math.min(28, h.length + 4)))),
+  );
   formatSheetTextColumns(dataSheet, [0, 1], 2);
-  dataSheet['!cols'] = headers.map((h, idx) => ({
-    wch: idx <= 1 ? 16 : idx === 2 ? 26 : Math.max(14, Math.min(28, h.length + 4)),
-  }));
 
   const guideRows = [
     ['Panduan Pengisian Impor Hasil Asesmen', `Instrumen: ${type}`],
@@ -702,13 +819,9 @@ export function buildOtherAssessmentResultTemplateXlsxBytes(
     ],
     ['5. Catatan Impor Ulang', 'Unggahan impor hasil tidak memodifikasi Bank Soal maupun kunci jawaban sekolah.'],
   ];
-  const guideSheet = XLSX.utils.aoa_to_sheet(guideRows);
-  guideSheet['!cols'] = [{ wch: 36 }, { wch: 78 }];
+  appendAoaSheet(wb, 'Petunjuk', guideRows, [36, 78]);
 
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, dataSheet, `Impor_Hasil_${type}`);
-  XLSX.utils.book_append_sheet(wb, guideSheet, 'Petunjuk');
-  return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+  return writeWorkbookBytes(wb);
 }
 
 export interface ParsedOtherAssessmentImportRow {
@@ -836,15 +949,15 @@ function resolveByoiItemCol(
   return { itemNumber: num, item: itemsByNum.get(num) };
 }
 
-export function parseOtherAssessmentResultsSpreadsheet(
+export async function parseOtherAssessmentResultsSpreadsheet(
   bytes: Uint8Array,
   type: ByoiInstrumentType,
   students: Student[],
   activeItems: CustomInstrumentItemRow[] = [],
-): OtherAssessmentImportParseResult {
-  let wb: XLSX.WorkBook;
+): Promise<OtherAssessmentImportParseResult> {
+  let wb: ExcelJS.Workbook;
   try {
-    wb = XLSX.read(bytes, { type: 'array' });
+    wb = await readWorkbookFromBytes(bytes);
   } catch {
     return {
       matched: [],
@@ -855,10 +968,10 @@ export function parseOtherAssessmentResultsSpreadsheet(
     };
   }
 
-  const dataSheetName =
-    wb.SheetNames.find((n) => !normHeader(n).includes('petunjuk') && !normHeader(n).includes('panduan')) ??
-    wb.SheetNames[0];
-  if (!dataSheetName) {
+  const dataSheet =
+    wb.worksheets.find((ws) => !normHeader(ws.name).includes('petunjuk') && !normHeader(ws.name).includes('panduan')) ??
+    wb.worksheets[0];
+  if (!dataSheet) {
     return {
       matched: [],
       skippedReasons: ['Tidak ditemukan lembar kerja data pada berkas Excel tersebut.'],
@@ -868,7 +981,7 @@ export function parseOtherAssessmentResultsSpreadsheet(
     };
   }
 
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[dataSheetName], { defval: '' });
+  const rawRows = worksheetToJsonRows(dataSheet);
   if (rawRows.length === 0) {
     return {
       matched: [],
@@ -1243,7 +1356,9 @@ export function parseOtherAssessmentResultsSpreadsheet(
   };
 }
 
-export function buildCustomInstrumentTemplateXlsxBytes(type: ByoiInstrumentType): Uint8Array {
+export async function buildCustomInstrumentTemplateXlsxBytes(
+  type: ByoiInstrumentType,
+): Promise<Uint8Array> {
   const headers = [
     'Nomor',
     'Bidang / Kode',
@@ -1278,31 +1393,20 @@ export function buildCustomInstrumentTemplateXlsxBytes(type: ByoiInstrumentType)
               [2, '7. Kebiasaan Belajar', '7. Kebiasaan Belajar', '', 'positif', '', '', ''],
             ];
 
-  const sheet = XLSX.utils.aoa_to_sheet([headers, ...sampleRows]);
-  sheet['!cols'] = [
-    { wch: 10 },
-    { wch: 22 },
-    { wch: 26 },
-    { wch: 44 },
-    { wch: 22 },
-    { wch: 22 },
-    { wch: 22 },
-    { wch: 22 },
-  ];
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, sheet, `Bank_${type}`);
-  return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+  const wb = new ExcelJS.Workbook();
+  appendAoaSheet(wb, `Bank_${type}`, [headers, ...sampleRows], [10, 22, 26, 44, 22, 22, 22, 22]);
+  return writeWorkbookBytes(wb);
 }
 
-export function parseCustomInstrumentSpreadsheet(
+export async function parseCustomInstrumentSpreadsheet(
   bytes: Uint8Array,
   type: ByoiInstrumentType,
   instrumentId: string,
-): Omit<CustomInstrumentItemRow, 'instrument_id'>[] {
-  const wb = XLSX.read(bytes, { type: 'array' });
-  const sheetName = wb.SheetNames[0];
-  if (!sheetName) return [];
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[sheetName], { defval: '' });
+): Promise<Omit<CustomInstrumentItemRow, 'instrument_id'>[]> {
+  const wb = await readWorkbookFromBytes(bytes);
+  const sheet = wb.worksheets[0];
+  if (!sheet) return [];
+  const rawRows = worksheetToJsonRows(sheet, true);
   const items: Omit<CustomInstrumentItemRow, 'instrument_id'>[] = [];
   rawRows.forEach((row, idx) => {
     const numRaw = Number(pickCol(row, ['nomor', 'no', 'item']));
@@ -1409,7 +1513,7 @@ function formatInboxTimestamp(raw: unknown): string {
   return formatExcelDateOrText(text);
 }
 
-export function buildInboxTemplateXlsxBytes(): Uint8Array {
+export async function buildInboxTemplateXlsxBytes(): Promise<Uint8Array> {
   const headers = [
     'Tanggal / Timestamp',
     'NISN',
@@ -1434,31 +1538,36 @@ export function buildInboxTemplateXlsxBytes(): Uint8Array {
     '081234567890',
     'Jam Istirahat',
   ];
-  const sheet1 = XLSX.utils.aoa_to_sheet([headers, sample]);
-  sheet1['!cols'] = headers.map((h) => ({ wch: Math.max(18, h.length + 4) }));
 
-  const guide = XLSX.utils.aoa_to_sheet([
-    ['Panduan Impor Kotak Masalah (Google Form -> Excel/CSV)'],
-    ['1. Unduh hasil respons Google Form dalam format .xlsx atau .csv dari Google Sheets / Responses.'],
-    ['2. Nama kolom seperti Timestamp, NISN, NIS, Nama Siswa, Kelas, Kategori/Topik, Deskripsi/Cerita Masalah, Tingkat Urgensi, dan Kontak otomatis dicocokkan.'],
-    ['3. Prioritas pencocokan identitas: NISN -> NIS -> Nama + Kelas. Jika ada nama kembar di kelas tanpa NISN/NIS, baris tetap disimpan dan ditandai peringatan verifikasi.'],
-    ['4. Pengimporan ulang file yang sama otomatis melewatkan entri duplikat.'],
-  ]);
-  guide['!cols'] = [{ wch: 96 }];
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, sheet1, 'Templat_Kotak_Masalah');
-  XLSX.utils.book_append_sheet(wb, guide, 'Panduan_Google_Form');
-  return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer);
+  const wb = new ExcelJS.Workbook();
+  appendAoaSheet(
+    wb,
+    'Templat_Kotak_Masalah',
+    [headers, sample],
+    headers.map((h) => Math.max(18, h.length + 4)),
+  );
+  appendAoaSheet(
+    wb,
+    'Panduan_Google_Form',
+    [
+      ['Panduan Impor Kotak Masalah (Google Form -> Excel/CSV)'],
+      ['1. Unduh hasil respons Google Form dalam format .xlsx atau .csv dari Google Sheets / Responses.'],
+      ['2. Nama kolom seperti Timestamp, NISN, NIS, Nama Siswa, Kelas, Kategori/Topik, Deskripsi/Cerita Masalah, Tingkat Urgensi, dan Kontak otomatis dicocokkan.'],
+      ['3. Prioritas pencocokan identitas: NISN -> NIS -> Nama + Kelas. Jika ada nama kembar di kelas tanpa NISN/NIS, baris tetap disimpan dan ditandai peringatan verifikasi.'],
+      ['4. Pengimporan ulang file yang sama otomatis melewatkan entri duplikat.'],
+    ],
+    [96],
+  );
+  return writeWorkbookBytes(wb);
 }
 
-export function parseInboxSpreadsheet(
+export async function parseInboxSpreadsheet(
   bytes: Uint8Array,
   students: Student[],
-): InboxSpreadsheetParseResult {
-  const wb = XLSX.read(bytes, { type: 'array' });
-  const sheetName = wb.SheetNames[0];
-  if (!sheetName) {
+): Promise<InboxSpreadsheetParseResult> {
+  const wb = await readWorkbookFromBytes(bytes);
+  const sheet = wb.worksheets[0];
+  if (!sheet) {
     return {
       rows: [],
       skippedEmpty: 0,
@@ -1469,7 +1578,7 @@ export function parseInboxSpreadsheet(
       duplicateNameClassNames: [],
     };
   }
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[sheetName], { defval: '' });
+  const rawRows = worksheetToJsonRows(sheet, true);
 
   const fileIdentities: Array<{ fullName: string; className: string }> = [];
   for (const row of rawRows) {

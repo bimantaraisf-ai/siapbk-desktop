@@ -63,7 +63,6 @@ import {
   validateSociometryChoice,
   type AkpdTopicRank,
 } from '../lib/bkLogic';
-import { buildAkpdTemplateXlsxBytes, parseAkpdSpreadsheet } from '../lib/excel';
 import { pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import type {
   AkpdQuestionRow,
@@ -361,7 +360,8 @@ export function AssessmentsPage({
   }
 
   async function handleDownloadAkpdTemplate() {
-    const bytes = buildAkpdTemplateXlsxBytes(visibleQuestions, activeStudents);
+    const { buildAkpdTemplateXlsxBytes } = await import('../lib/excel');
+    const bytes = await buildAkpdTemplateXlsxBytes(visibleQuestions, activeStudents);
     const saved = await saveBinaryFile(`Template_AKPD_${activePackageKey}_SI_Guru_BK.xlsx`, bytes, {
       name: 'Excel Workbook',
       extensions: ['xlsx'],
@@ -376,13 +376,14 @@ export function AssessmentsPage({
         extensions: ['xlsx', 'xls', 'csv'],
       });
       if (!picked) return;
+      const { parseAkpdSpreadsheet } = await import('../lib/excel');
       const {
         matched,
         unmatchedNames,
         ambiguousNames,
         duplicateNameClassNames,
         warning,
-      } = parseAkpdSpreadsheet(picked.data, activeStudents, visibleQuestions);
+      } = await parseAkpdSpreadsheet(picked.data, activeStudents, visibleQuestions);
       if (matched.length === 0) {
         notify(
           'error',

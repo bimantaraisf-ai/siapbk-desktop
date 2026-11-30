@@ -52,12 +52,6 @@ import {
   getRplStatusBadgeMeta,
   updateRplTrackerStatus,
 } from '../lib/calendar';
-import {
-  buildProtaDocxBytes,
-  buildProtaPdfBytes,
-  buildRplDocxBytes,
-  buildRplPdfBytes,
-} from '../lib/exporters';
 import { saveBinaryFile } from '../lib/files';
 import type {
   AkpdQuestionRow,
@@ -583,6 +577,7 @@ export function ProgramRplPage({
 
   async function handleExportRplDocx(doc = currentRplAsModel()) {
     const safeName = (doc.topic || 'RPL_BK').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40);
+    const { buildRplDocxBytes } = await import('../lib/exporters');
     const bytes = await buildRplDocxBytes(doc, settings);
     const saved = await saveBinaryFile(`RPL_${safeName}.docx`, bytes, {
       name: 'Microsoft Word Document',
@@ -593,6 +588,7 @@ export function ProgramRplPage({
 
   async function handleExportRplPdf(doc = currentRplAsModel()) {
     const safeName = (doc.topic || 'RPL_BK').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40);
+    const { buildRplPdfBytes } = await import('../lib/exporters');
     const bytes = buildRplPdfBytes(doc, settings);
     const saved = await saveBinaryFile(`RPL_${safeName}.pdf`, bytes, {
       name: 'Dokumen PDF',
@@ -608,6 +604,7 @@ export function ProgramRplPage({
           ? 'Semua Kelas'
           : `Angkatan ${protaCohort}`
         : `Kelas ${protaClass}`;
+    const { buildProtaDocxBytes, buildProtaPdfBytes } = await import('../lib/exporters');
     if (format === 'docx') {
       const bytes = await buildProtaDocxBytes(
         displayedProta,
