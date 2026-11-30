@@ -1,11 +1,11 @@
 {
-    "version":  "0.2.1",
-    "notes":  "v0.2.1: Perbaikan buka kunci PIN \u0026 migrasi skema database lama ke v7, Tracker Progres Program \u0026 RPL, Kalender Internal dengan sinkronisasi Google Calendar/iCal, serta 5 Variasi Diagram AKPD.",
-    "pub_date":  "2026-11-29T19:03:37Z",
+    "version":  "0.3.0",
+    "notes":  "v0.3.0: Penguatan keamanan Wi-Fi Sync \u0026 Portal QR, CSP ketat WebView, transaksi migrasi \u0026 restore atomik, optimasi kecepatan startup, serta pembaruan ekspor Excel.",
+    "pub_date":  "2026-11-30T09:14:48Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYnFBMkVrZWtwUFd5OXZqNUU1NmVReFpMZ3UyS2kxQkVKbFg5WitHODZrK1JtMkdNNUV5V0FaTWNIZVBKSDM1bFJ3L1BuVTM0WFMzR1A0QnFON0h1Umd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTc5MDE3CWZpbGU6U0kgR3VydSBCS18wLjIuMV94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjEKMkpucGtVZVM4VGJCdVpBSFV4czlWcSttTkNyUUdicG1OZkwxNnY1SGo3TjBDTmwvSmg5dXg2ei9tZ2NCNTNqN0Z5YkovVm9GNTJHeC9Zb2FTdFluQmc9PQo=",
-                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.2.1/SI.Guru.BK_0.2.1_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYnA3dTRSRDVIckNlSkZIeWNvVmlyV1kzK3A1eUdEbUdLZHFGQ1lpWlJTUCtGaFdkb2lUMVlZSkM0cFFrQmowS081VEgvcHlmWVhaNUduVXJhVFFjOVFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDMwMDg3CWZpbGU6U0kgR3VydSBCS18wLjMuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4zLjAKKys0eHQ0LzRrU3dJM0pCenpBbGpxQVpxUTBYYVlsMUg0MjJYSFVvdFZpWWdQaXlqZW5PM0lWKzNITXpDczhPOU03Uy9vSDA4S2pMbzdDcFlYdEdGQWc9PQo=",
+                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.3.0/SI.Guru.BK_0.3.0_x64-setup.exe"
                                          }
                   }
 }
