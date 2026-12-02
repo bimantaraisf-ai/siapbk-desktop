@@ -19,7 +19,8 @@ use crate::backup::{
     BackupManifest, MAX_DB_ARCHIVE_BYTES, TempDirGuard, create_backup_archive,
     format_utc_filename_stamp, format_utc_iso, inspect_backup_archive, now_unix_secs,
 };
-use crate::db::DbPaths;
+use crate::db::{DbPaths, DbState};
+use crate::local_ai::ensure_db_unlocked;
 
 const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
@@ -448,6 +449,15 @@ impl GdriveState {
         }
     }
 
+    pub fn status_when_unlocked(
+        &self,
+        db_state: &DbState,
+        app_dir: &Path,
+    ) -> Result<GdriveStatus, String> {
+        ensure_db_unlocked(db_state)?;
+        Ok(self.status(app_dir))
+    }
+
     pub fn set_auto_backup(&self, app_dir: &Path, enabled: bool) -> Result<GdriveStatus, String> {
         {
             let _guard = self.prefs_lock.lock();
@@ -456,6 +466,16 @@ impl GdriveState {
             write_prefs_locked(app_dir, &prefs)?;
         }
         Ok(self.status(app_dir))
+    }
+
+    pub fn set_auto_backup_when_unlocked(
+        &self,
+        db_state: &DbState,
+        app_dir: &Path,
+        enabled: bool,
+    ) -> Result<GdriveStatus, String> {
+        ensure_db_unlocked(db_state)?;
+        self.set_auto_backup(app_dir, enabled)
     }
 
     fn update_prefs<F: FnOnce(&mut GdrivePrefs)>(&self, app_dir: &Path, f: F) {
@@ -1088,12 +1108,14 @@ where
 
 pub async fn connect_google_drive<F>(
     state: &GdriveState,
+    db_state: &DbState,
     app_dir: &Path,
     open_browser: F,
 ) -> Result<GdriveStatus, String>
 where
     F: FnOnce(&str) -> Result<(), String>,
 {
+    ensure_db_unlocked(db_state)?;
     let cfg = read_google_oauth_config(app_dir).ok_or_else(|| {
         "GOOGLE_CLIENT_ID belum dikonfigurasi. Tambahkan kredensial Desktop OAuth di berkas .env terlebih dahulu."
             .to_string()
@@ -1124,7 +1146,12 @@ where
     Ok(state.status(app_dir))
 }
 
-pub async fn disconnect_google_drive(state: &GdriveState, app_dir: &Path) -> Result<GdriveStatus, String> {
+pub async fn disconnect_google_drive(
+    state: &GdriveState,
+    db_state: &DbState,
+    app_dir: &Path,
+) -> Result<GdriveStatus, String> {
+    ensure_db_unlocked(db_state)?;
     let _op = state.op_lock.lock().await;
     let existing = {
         let _guard = state.prefs_lock.lock();
@@ -1249,8 +1276,10 @@ pub async fn run_google_drive_backup(
 
 pub async fn list_google_drive_backups(
     state: &GdriveState,
+    db_state: &DbState,
     app_dir: &Path,
 ) -> Result<Vec<DriveBackupItem>, String> {
+    ensure_db_unlocked(db_state)?;
     let cfg = read_google_oauth_config(app_dir)
         .ok_or_else(|| "GOOGLE_CLIENT_ID belum dikonfigurasi.".to_string())?;
     let _op = state.op_lock.lock().await;
@@ -1262,10 +1291,12 @@ pub async fn list_google_drive_backups(
 
 pub async fn prepare_restore_from_drive(
     state: &GdriveState,
+    db_state: &DbState,
     app_dir: &Path,
     file_id: String,
     file_name: String,
 ) -> Result<PreparedDriveRestore, String> {
+    ensure_db_unlocked(db_state)?;
     if file_id.trim().is_empty() {
         return Err("ID berkas Google Drive tidak valid.".to_string());
     }
@@ -1490,6 +1521,71 @@ mod tests {
                 Some("emb-sec"),
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn locked_db_rejects_gdrive_commands() {
+        let dir = TempDirGuard::in_dir(&std::env::temp_dir(), "gdrive_locked").unwrap();
+        let locked_db = DbState::new();
+        let gdrive_state = GdriveState::new();
+
+        assert!(
+            gdrive_state
+                .status_when_unlocked(&locked_db, &dir.0)
+                .err()
+                .unwrap()
+                .contains("terkunci")
+        );
+        assert!(
+            gdrive_state
+                .set_auto_backup_when_unlocked(&locked_db, &dir.0, true)
+                .err()
+                .unwrap()
+                .contains("terkunci")
+        );
+        assert!(
+            tauri::async_runtime::block_on(connect_google_drive(
+                &gdrive_state,
+                &locked_db,
+                &dir.0,
+                |_| Ok(()),
+            ))
+            .err()
+            .unwrap()
+            .contains("terkunci")
+        );
+        assert!(
+            tauri::async_runtime::block_on(disconnect_google_drive(
+                &gdrive_state,
+                &locked_db,
+                &dir.0,
+            ))
+            .err()
+            .unwrap()
+            .contains("terkunci")
+        );
+        assert!(
+            tauri::async_runtime::block_on(list_google_drive_backups(
+                &gdrive_state,
+                &locked_db,
+                &dir.0,
+            ))
+            .err()
+            .unwrap()
+            .contains("terkunci")
+        );
+        assert!(
+            tauri::async_runtime::block_on(prepare_restore_from_drive(
+                &gdrive_state,
+                &locked_db,
+                &dir.0,
+                "file-1".to_string(),
+                "bak.sigurubk".to_string(),
+            ))
+            .err()
+            .unwrap()
+            .contains("terkunci")
         );
     }
 }

@@ -288,7 +288,7 @@ function formatModelDisplayName(raw: string | null | undefined): string {
   const base = trimmed.split(/[\\/]/).pop()?.trim() ?? trimmed;
   const withoutGguf = base.toLowerCase().endsWith('.gguf') ? base.slice(0, -5) : base;
   if (withoutGguf.toLowerCase() === 'qwen2.5-1.5b-instruct-q4_k_m') {
-    return 'Qwen2.5 1.5B Lokal';
+    return 'Qwen2.5 1.5B (Ringan)';
   }
   return withoutGguf;
 }
@@ -400,6 +400,7 @@ export function LocalAiDrawer({
 
   const chatEndRef = useRef<HTMLDivElement>(null);
   const autoStartOnReadyRef = useRef(false);
+  const lastInstallModelIdRef = useRef<string | null>(null);
 
   const activePresetMeta = useMemo(
     () => PROVIDER_PRESETS.find((p) => p.id === selectedPreset) ?? PROVIDER_PRESETS[0],
@@ -596,6 +597,7 @@ export function LocalAiDrawer({
         return;
       }
       const targetId = modelIdOverride ?? selectedInstallPresetId;
+      lastInstallModelIdRef.current = targetId;
       autoStartOnReadyRef.current = !managedStatus?.running;
       setInstalling(true);
       setCancellingInstall(false);
@@ -622,8 +624,11 @@ export function LocalAiDrawer({
         });
         await syncManagedStatus(status);
         if (!status.installing && status.installed && !status.running) {
+          const shouldAutoStart = autoStartOnReadyRef.current;
           autoStartOnReadyRef.current = false;
-          await handleStartManaged();
+          if (shouldAutoStart) {
+            await handleStartManaged();
+          }
         }
       } catch (err) {
         autoStartOnReadyRef.current = false;
@@ -1151,7 +1156,55 @@ export function LocalAiDrawer({
                   </button>
                 </div>
               </div>
-            ) : !isManagedInstalled ? (
+            ) : (
+              <>
+                {installError && (
+                  <div
+                    role="alert"
+                    className="space-y-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-3.5 text-xs text-[#B91C1C]"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="font-medium">{installError}</p>
+                        <p className="text-[11px] text-[#991B1B]">
+                          {isIntegrityOrCancelError
+                            ? 'Berkas sementara dibersihkan demi keamanan.'
+                            : 'Progres unduhan tersimpan sementara dan dapat dilanjutkan tanpa mengulang dari awal.'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setInstallError('')}
+                        aria-label="Tutup galat unduhan"
+                        className="rounded p-0.5 hover:bg-black/5"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleManagedInstall(lastInstallModelIdRef.current ?? undefined)
+                        }
+                        className={`${btnPrimary} px-3 py-1.5 text-xs`}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>
+                          {(presetCatalog.find(
+                            (p) =>
+                              p.id === (lastInstallModelIdRef.current ?? selectedInstallPreset.id),
+                          )?.hasIncompleteDownload ?? false) && !isIntegrityOrCancelError
+                            ? 'Lanjutkan Unduhan'
+                            : 'Coba Unduh Ulang'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {!isManagedInstalled ? (
               /* Mode Instan — Belum Terpasang */
               <div className="space-y-3 rounded-xl border border-[#E2E8F0] bg-white p-4 shadow-xs">
                 <div className="flex items-start justify-between gap-3">
@@ -1223,61 +1276,26 @@ export function LocalAiDrawer({
                   })}
                 </div>
 
-                {installError && (
-                  <div
-                    role="alert"
-                    className="space-y-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-xs text-[#B91C1C]"
-                  >
-                    <div className="flex items-start gap-2">
-                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                      <div className="space-y-1">
-                        <p className="font-medium">{installError}</p>
-                        <p className="text-[11px] text-[#991B1B]">
-                          {isIntegrityOrCancelError
-                            ? 'Berkas sementara dibersihkan demi keamanan.'
-                            : 'Progres unduhan tersimpan sementara dan dapat dilanjutkan tanpa mengulang dari awal.'}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        onClick={() => void handleManagedInstall()}
-                        className={`${btnPrimary} px-3 py-1.5 text-xs`}
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>
-                          {selectedInstallPreset.hasIncompleteDownload && !isIntegrityOrCancelError
-                            ? 'Lanjutkan Unduhan'
-                            : 'Coba Unduh Ulang'}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  {!installError && (
-                    <button
-                      type="button"
-                      disabled={startingRuntime || importingModel}
-                      onClick={() => void handleManagedInstall()}
-                      className={`${btnPrimary} px-4 py-2 text-xs`}
-                    >
-                      {startingRuntime ? (
-                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Download className="h-4 w-4" aria-hidden="true" />
-                      )}
-                      <span>
-                        {startingRuntime
-                          ? 'Menyalakan AI...'
-                          : selectedInstallPreset.hasIncompleteDownload
-                            ? 'Lanjutkan Unduhan'
-                            : 'Unduh & Aktifkan Model Terpilih'}
-                      </span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    disabled={startingRuntime || importingModel}
+                    onClick={() => void handleManagedInstall()}
+                    className={`${btnPrimary} px-4 py-2 text-xs`}
+                  >
+                    {startingRuntime ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Download className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    <span>
+                      {startingRuntime
+                        ? 'Menyalakan AI...'
+                        : selectedInstallPreset.hasIncompleteDownload
+                          ? 'Lanjutkan Unduhan'
+                          : 'Unduh & Aktifkan Model Terpilih'}
+                    </span>
+                  </button>
 
                   <button
                     type="button"
@@ -1522,6 +1540,8 @@ export function LocalAiDrawer({
                   </button>
                 </div>
               </div>
+            )}
+              </>
             )}
 
             {/* Mode Lanjutan (Terlipat) */}

@@ -32,7 +32,7 @@ pub const QWEN_MODEL_SHA256: &str =
 const DEFAULT_MODEL_ID: &str = "qwen2.5-1.5b";
 pub const BINARY_ONLY_MODEL_ID: &str = "binary-only";
 const DEFAULT_MODEL_FILENAME: &str = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
-pub const DEFAULT_MODEL_DISPLAY_NAME: &str = "Qwen2.5 1.5B Lokal";
+pub const DEFAULT_MODEL_DISPLAY_NAME: &str = "Qwen2.5 1.5B (Ringan)";
 const LLAMA_ARCHIVE_FILENAME: &str = "llama-b12927-bin-win-cpu-x64.zip";
 const CONFIG_FILENAME: &str = "config.json";
 const GGUF_MAGIC: [u8; 4] = [0x47, 0x47, 0x55, 0x46];
@@ -115,9 +115,46 @@ struct InstallTrackingState {
 #[derive(Default)]
 struct AiManagedProcessInner {
     process: Mutex<ManagedProcessSlot>,
+    lifecycle_lock: tauri::async_runtime::Mutex<()>,
     install_tracking: Mutex<InstallTrackingState>,
     cancel_install: Arc<AtomicBool>,
     installing: AtomicBool,
+}
+
+fn clear_process_slot(guard: &mut ManagedProcessSlot) {
+    guard.child = None;
+    guard.port = None;
+    guard.model_name = None;
+    guard.model_filename = None;
+    guard.session_api_key = None;
+    #[cfg(test)]
+    {
+        guard.test_active = false;
+    }
+}
+
+fn refresh_running_slot_locked(guard: &mut ManagedProcessSlot) -> Option<u16> {
+    let still_running = {
+        #[cfg(test)]
+        if guard.test_active {
+            true
+        } else {
+            match guard.child.as_mut() {
+                Some(child) => matches!(child.try_wait(), Ok(None)),
+                None => false,
+            }
+        }
+        #[cfg(not(test))]
+        match guard.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
+    };
+    if !still_running {
+        clear_process_slot(guard);
+        return None;
+    }
+    guard.port
 }
 
 impl AiManagedProcessInner {
@@ -132,14 +169,7 @@ impl AiManagedProcessInner {
             }
             let _ = child.wait();
         }
-        guard.port = None;
-        guard.model_name = None;
-        guard.model_filename = None;
-        guard.session_api_key = None;
-        #[cfg(test)]
-        {
-            guard.test_active = false;
-        }
+        clear_process_slot(&mut guard);
         Ok(())
     }
 }
@@ -170,33 +200,14 @@ impl AiManagedProcessState {
             .process
             .lock()
             .map_err(|_| "Kunci internal proses AI tidak tersedia.".to_string())?;
-        let still_running = {
-            #[cfg(test)]
-            if guard.test_active {
-                true
-            } else {
-                match guard.child.as_mut() {
-                    Some(child) => matches!(child.try_wait(), Ok(None)),
-                    None => false,
-                }
-            }
-            #[cfg(not(test))]
-            match guard.child.as_mut() {
-                Some(child) => matches!(child.try_wait(), Ok(None)),
-                None => false,
-            }
-        };
-        if !still_running {
-            guard.child = None;
-            guard.port = None;
-            guard.model_name = None;
-            guard.model_filename = None;
-            guard.session_api_key = None;
+        let Some(port) = refresh_running_slot_locked(&mut guard) else {
             return Ok(None);
-        }
-        Ok(guard
-            .port
-            .map(|p| (p, guard.model_name.clone(), guard.model_filename.clone())))
+        };
+        Ok(Some((
+            port,
+            guard.model_name.clone(),
+            guard.model_filename.clone(),
+        )))
     }
 
     pub(crate) fn session_api_key_for_url(
@@ -204,31 +215,7 @@ impl AiManagedProcessState {
         normalized_base_url: &str,
     ) -> Option<Zeroizing<String>> {
         let mut guard = self.inner.process.lock().ok()?;
-        let still_running = {
-            #[cfg(test)]
-            if guard.test_active {
-                true
-            } else {
-                match guard.child.as_mut() {
-                    Some(child) => matches!(child.try_wait(), Ok(None)),
-                    None => false,
-                }
-            }
-            #[cfg(not(test))]
-            match guard.child.as_mut() {
-                Some(child) => matches!(child.try_wait(), Ok(None)),
-                None => false,
-            }
-        };
-        if !still_running {
-            guard.child = None;
-            guard.port = None;
-            guard.model_name = None;
-            guard.model_filename = None;
-            guard.session_api_key = None;
-            return None;
-        }
-        let port = guard.port?;
+        let port = refresh_running_slot_locked(&mut guard)?;
         let managed_base = format!("http://127.0.0.1:{port}/v1");
         if normalized_base_url == managed_base {
             guard.session_api_key.clone()
@@ -1463,7 +1450,14 @@ where
 {
     ensure_db_unlocked(db_state)?;
     if proc_state.is_installing() {
-        return get_managed_status_in_dir(db_state, proc_state, app_dir).map(|s| (s, None));
+        let (_, _, active_id) = proc_state.install_tracking_snapshot();
+        if active_id.as_deref() == Some(sources.tracking_id.as_str()) {
+            return get_managed_status_in_dir(db_state, proc_state, app_dir).map(|s| (s, None));
+        }
+        let active_label = active_id.unwrap_or_else(|| "AI lokal".to_string());
+        return Err(format!(
+            "Pengunduhan '{active_label}' sedang berlangsung. Tunggu atau batalkan unduhan tersebut terlebih dahulu."
+        ));
     }
 
     let paths = RuntimePaths::from_app_dir(app_dir);
@@ -1666,33 +1660,26 @@ fn build_llama_server_args(
     ]
 }
 
-pub async fn start_managed_runtime_in_dir(
-    db_state: &DbState,
+enum SpawnWaitOutcome {
+    Ready,
+    ExitedBeforeReady,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_and_wait_llama_server(
     proc_state: &AiManagedProcessState,
-    app_dir: &Path,
-) -> Result<AiManagedStatus, String> {
-    ensure_db_unlocked(db_state)?;
-    if proc_state.active_process_info()?.is_some() {
-        return get_managed_status_in_dir(db_state, proc_state, app_dir);
-    }
-
-    let paths = RuntimePaths::from_app_dir(app_dir);
-    let bin_path = find_server_binary_in(&paths.bin_dir).ok_or_else(|| {
-        "Runtime llama-server belum terpasang. Unduh runtime AI terlebih dahulu.".to_string()
-    })?;
-    let abs_bin_path = fs::canonicalize(&bin_path).unwrap_or(bin_path);
-    let abs_bin_dir = fs::canonicalize(&paths.bin_dir).unwrap_or_else(|_| paths.bin_dir.clone());
-    let (model_filename, model_path) = resolve_active_model(&paths).ok_or_else(|| {
-        "Berkas model .gguf belum terpasang. Unduh atau impor model AI terlebih dahulu.".to_string()
-    })?;
-
-    let port = find_available_loopback_port(PREFERRED_PORT)?;
+    abs_bin_path: &Path,
+    abs_bin_dir: &Path,
+    model_filename: &str,
+    model_path: &Path,
+    port: u16,
+) -> Result<SpawnWaitOutcome, String> {
     let api_key = Zeroizing::new(generate_session_api_key()?);
-    let model_name = format_model_display_name(&model_filename);
+    let model_name = format_model_display_name(model_filename);
 
-    let mut cmd = Command::new(&abs_bin_path);
-    cmd.args(build_llama_server_args(&model_path, port, api_key.as_str()))
-        .current_dir(&abs_bin_dir)
+    let mut cmd = Command::new(abs_bin_path);
+    cmd.args(build_llama_server_args(model_path, port, api_key.as_str()))
+        .current_dir(abs_bin_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1713,10 +1700,16 @@ pub async fn start_managed_runtime_in_dir(
             .process
             .lock()
             .map_err(|_| "Kunci internal proses AI tidak tersedia.".to_string())?;
+        if let Some(mut old_child) = guard.child.take() {
+            if let Ok(None) = old_child.try_wait() {
+                let _ = old_child.kill();
+            }
+            let _ = old_child.wait();
+        }
         guard.child = Some(child);
         guard.port = Some(port);
         guard.model_name = Some(model_name);
-        guard.model_filename = Some(model_filename);
+        guard.model_filename = Some(model_filename.to_string());
         guard.session_api_key = Some(api_key.clone());
     }
 
@@ -1727,7 +1720,7 @@ pub async fn start_managed_runtime_in_dir(
 
     loop {
         if proc_state.active_process_info()?.is_none() {
-            return Err("Proses llama-server berhenti sebelum siap menerima permintaan.".to_string());
+            return Ok(SpawnWaitOutcome::ExitedBeforeReady);
         }
 
         if let Ok(resp) = health_client
@@ -1737,7 +1730,7 @@ pub async fn start_managed_runtime_in_dir(
             .await
             && resp.status().is_success()
         {
-            return get_managed_status_in_dir(db_state, proc_state, app_dir);
+            return Ok(SpawnWaitOutcome::Ready);
         }
 
         if started_at.elapsed() >= HEALTH_TIMEOUT {
@@ -1753,12 +1746,79 @@ pub async fn start_managed_runtime_in_dir(
     }
 }
 
-pub fn stop_managed_runtime_in_dir(
+async fn start_managed_runtime_locked(
+    db_state: &DbState,
+    proc_state: &AiManagedProcessState,
+    app_dir: &Path,
+) -> Result<AiManagedStatus, String> {
+    if proc_state.active_process_info()?.is_some() {
+        return get_managed_status_in_dir(db_state, proc_state, app_dir);
+    }
+
+    let paths = RuntimePaths::from_app_dir(app_dir);
+    let bin_path = find_server_binary_in(&paths.bin_dir).ok_or_else(|| {
+        "Runtime llama-server belum terpasang. Unduh runtime AI terlebih dahulu.".to_string()
+    })?;
+    let abs_bin_path = fs::canonicalize(&bin_path).unwrap_or(bin_path);
+    let abs_bin_dir = fs::canonicalize(&paths.bin_dir).unwrap_or_else(|_| paths.bin_dir.clone());
+    let (model_filename, model_path) = resolve_active_model(&paths).ok_or_else(|| {
+        "Berkas model .gguf belum terpasang. Unduh atau impor model AI terlebih dahulu.".to_string()
+    })?;
+
+    let first_port = find_available_loopback_port(PREFERRED_PORT)?;
+    match spawn_and_wait_llama_server(
+        proc_state,
+        &abs_bin_path,
+        &abs_bin_dir,
+        &model_filename,
+        &model_path,
+        first_port,
+    )
+    .await?
+    {
+        SpawnWaitOutcome::Ready => get_managed_status_in_dir(db_state, proc_state, app_dir),
+        SpawnWaitOutcome::ExitedBeforeReady if first_port == PREFERRED_PORT => {
+            // Retry 1x dengan port dinamis bila port 8080 kebetulan terpakai di jendela TOCTOU.
+            let retry_port = find_available_loopback_port(0)?;
+            match spawn_and_wait_llama_server(
+                proc_state,
+                &abs_bin_path,
+                &abs_bin_dir,
+                &model_filename,
+                &model_path,
+                retry_port,
+            )
+            .await?
+            {
+                SpawnWaitOutcome::Ready => get_managed_status_in_dir(db_state, proc_state, app_dir),
+                SpawnWaitOutcome::ExitedBeforeReady => Err(
+                    "Proses llama-server berhenti sebelum siap menerima permintaan.".to_string(),
+                ),
+            }
+        }
+        SpawnWaitOutcome::ExitedBeforeReady => {
+            Err("Proses llama-server berhenti sebelum siap menerima permintaan.".to_string())
+        }
+    }
+}
+
+pub async fn start_managed_runtime_in_dir(
     db_state: &DbState,
     proc_state: &AiManagedProcessState,
     app_dir: &Path,
 ) -> Result<AiManagedStatus, String> {
     ensure_db_unlocked(db_state)?;
+    let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
+    start_managed_runtime_locked(db_state, proc_state, app_dir).await
+}
+
+pub async fn stop_managed_runtime_in_dir(
+    db_state: &DbState,
+    proc_state: &AiManagedProcessState,
+    app_dir: &Path,
+) -> Result<AiManagedStatus, String> {
+    ensure_db_unlocked(db_state)?;
+    let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     proc_state.stop_sync()?;
     get_managed_status_in_dir(db_state, proc_state, app_dir)
 }
@@ -1770,6 +1830,7 @@ pub async fn select_managed_model_in_dir(
     model_filename: String,
 ) -> Result<AiManagedStatus, String> {
     ensure_db_unlocked(db_state)?;
+    let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     if proc_state.is_installing() {
         return Err("Tunggu atau batalkan pengunduhan sebelum mengganti model aktif.".to_string());
     }
@@ -1788,20 +1849,21 @@ pub async fn select_managed_model_in_dir(
             .is_some_and(|r| r.eq_ignore_ascii_case(&validated));
         if !same_running {
             proc_state.stop_sync()?;
-            return start_managed_runtime_in_dir(db_state, proc_state, app_dir).await;
+            return start_managed_runtime_locked(db_state, proc_state, app_dir).await;
         }
     }
 
     get_managed_status_in_dir(db_state, proc_state, app_dir)
 }
 
-pub fn delete_managed_model_in_dir(
+pub async fn delete_managed_model_in_dir(
     db_state: &DbState,
     proc_state: &AiManagedProcessState,
     app_dir: &Path,
     model_filename: String,
 ) -> Result<AiManagedUninstallResult, String> {
     ensure_db_unlocked(db_state)?;
+    let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     if proc_state.is_installing() {
         return Err(
             "Batalkan proses pengunduhan sebelum menghapus berkas model AI.".to_string(),
@@ -1858,6 +1920,7 @@ pub async fn import_local_model_in_dir(
     source_path: String,
 ) -> Result<AiManagedStatus, String> {
     ensure_db_unlocked(db_state)?;
+    let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     if proc_state.is_installing() {
         return Err(
             "Tunggu atau batalkan proses pengunduhan sebelum mengimpor model lokal.".to_string(),
@@ -1960,18 +2023,19 @@ pub async fn import_local_model_in_dir(
             .is_some_and(|r| r.eq_ignore_ascii_case(&dest_filename))
     {
         proc_state.stop_sync()?;
-        return start_managed_runtime_in_dir(db_state, proc_state, app_dir).await;
+        return start_managed_runtime_locked(db_state, proc_state, app_dir).await;
     }
 
     get_managed_status_in_dir(db_state, proc_state, app_dir)
 }
 
-pub fn uninstall_managed_runtime_in_dir(
+pub async fn uninstall_managed_runtime_in_dir(
     db_state: &DbState,
     proc_state: &AiManagedProcessState,
     app_dir: &Path,
 ) -> Result<AiManagedUninstallResult, String> {
     ensure_db_unlocked(db_state)?;
+    let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     if proc_state.is_installing() {
         return Err(
             "Batalkan proses pengunduhan yang sedang berjalan sebelum menghapus runtime AI."
@@ -2090,11 +2154,11 @@ mod tests {
             format_model_display_name(
                 r"C:\Users\Administrator\AppData\Roaming\siapbk\ai-runtime\models\qwen2.5-1.5b-instruct-q4_k_m.gguf"
             ),
-            "Qwen2.5 1.5B Lokal"
+            "Qwen2.5 1.5B (Ringan)"
         );
         assert_eq!(
             format_model_display_name("/home/guru/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"),
-            "Qwen2.5 1.5B Lokal"
+            "Qwen2.5 1.5B (Ringan)"
         );
         assert_eq!(
             format_model_display_name(r"D:\Models\gemma-2-2b-it-Q4_K_M.GGUF"),
@@ -2380,7 +2444,12 @@ mod tests {
         assert!(db_paths.salt_path.is_file());
         let db_size_before = fs::metadata(&db_paths.db_path).unwrap().len();
 
-        let res = uninstall_managed_runtime_in_dir(&db_state, &proc_state, &dir.0).unwrap();
+        let res = tauri::async_runtime::block_on(uninstall_managed_runtime_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+        ))
+        .unwrap();
         assert_eq!(res.freed_bytes, 1600);
         assert!(!paths.root_dir.exists());
         assert!(!res.status.installed);
@@ -2430,14 +2499,22 @@ mod tests {
             .contains("terkunci")
         );
         assert!(
-            stop_managed_runtime_in_dir(&locked_db, &proc_state, &dir.0)
-                .unwrap_err()
-                .contains("terkunci")
+            tauri::async_runtime::block_on(stop_managed_runtime_in_dir(
+                &locked_db,
+                &proc_state,
+                &dir.0,
+            ))
+            .unwrap_err()
+            .contains("terkunci")
         );
         assert!(
-            uninstall_managed_runtime_in_dir(&locked_db, &proc_state, &dir.0)
-                .unwrap_err()
-                .contains("terkunci")
+            tauri::async_runtime::block_on(uninstall_managed_runtime_in_dir(
+                &locked_db,
+                &proc_state,
+                &dir.0,
+            ))
+            .unwrap_err()
+            .contains("terkunci")
         );
         assert!(
             tauri::async_runtime::block_on(select_managed_model_in_dir(
@@ -2450,12 +2527,12 @@ mod tests {
             .contains("terkunci")
         );
         assert!(
-            delete_managed_model_in_dir(
+            tauri::async_runtime::block_on(delete_managed_model_in_dir(
                 &locked_db,
                 &proc_state,
                 &dir.0,
                 DEFAULT_MODEL_FILENAME.to_string(),
-            )
+            ))
             .unwrap_err()
             .contains("terkunci")
         );
@@ -2484,6 +2561,7 @@ mod tests {
         fs::write(&part_path, &partial_bytes).unwrap();
 
         proc_state.inner.installing.store(true, Ordering::SeqCst);
+        proc_state.set_installing_model_id(Some(DEFAULT_MODEL_ID.to_string()));
         proc_state.set_last_progress(Some(AiRuntimeProgress {
             stage: "downloading_model".to_string(),
             percent: Some(42),
@@ -3088,12 +3166,12 @@ mod tests {
         save_active_model_filename(&paths, Some(MODEL_PRESETS[1].filename.to_string())).unwrap();
         proc_state.set_test_running_model(8080, MODEL_PRESETS[1].filename);
 
-        let res = delete_managed_model_in_dir(
+        let res = tauri::async_runtime::block_on(delete_managed_model_in_dir(
             &db_state,
             &proc_state,
             &dir.0,
             MODEL_PRESETS[1].filename.to_string(),
-        )
+        ))
         .unwrap();
 
         // Hanya model2 + .part yang terhapus (350 + 50 = 400 byte); biner & model1 utuh
@@ -3109,6 +3187,116 @@ mod tests {
             res.status.active_model_filename.as_deref(),
             Some(MODEL_PRESETS[0].filename)
         );
+    }
+
+    #[test]
+    fn delete_last_model_clears_active_and_keeps_binary() {
+        let (dir, db_state) = setup_unlocked_db("delete_last_model");
+        let proc_state = AiManagedProcessState::new();
+        let paths = RuntimePaths::from_app_dir(&dir.0);
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        fs::create_dir_all(&paths.models_dir).unwrap();
+
+        let bin_path = paths.bin_dir.join(SERVER_BIN_NAME);
+        let model_path = paths.models_dir.join(MODEL_PRESETS[0].filename);
+        fs::write(&bin_path, b"llama-bin").unwrap();
+        fs::write(&model_path, vec![1u8; 150]).unwrap();
+        save_active_model_filename(&paths, Some(MODEL_PRESETS[0].filename.to_string())).unwrap();
+
+        let res = tauri::async_runtime::block_on(delete_managed_model_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            MODEL_PRESETS[0].filename.to_string(),
+        ))
+        .unwrap();
+
+        assert_eq!(res.freed_bytes, 150);
+        assert!(!model_path.exists());
+        assert!(bin_path.is_file());
+        assert!(res.status.binary_installed);
+        assert!(!res.status.installed);
+        assert!(res.status.active_model_filename.is_none());
+    }
+
+    #[test]
+    fn import_local_model_rejects_empty_and_under_4_bytes() {
+        let (dir, db_state) = setup_unlocked_db("import_tiny");
+        let proc_state = AiManagedProcessState::new();
+        let src_dir = TempDirGuard::new("import_tiny_src");
+
+        let empty_file = src_dir.0.join("empty.gguf");
+        fs::write(&empty_file, b"").unwrap();
+        let err_empty = tauri::async_runtime::block_on(import_local_model_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            empty_file.to_string_lossy().into_owned(),
+        ))
+        .unwrap_err();
+        assert!(err_empty.contains("kosong"));
+
+        let short_file = src_dir.0.join("short.gguf");
+        fs::write(&short_file, b"GGU").unwrap();
+        let err_short = tauri::async_runtime::block_on(import_local_model_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            short_file.to_string_lossy().into_owned(),
+        ))
+        .unwrap_err();
+        assert!(err_short.contains("GGUF"));
+    }
+
+    #[test]
+    fn select_model_stops_running_process_and_attempts_restart_for_different_model() {
+        let (dir, db_state) = setup_unlocked_db("select_restart");
+        let proc_state = AiManagedProcessState::new();
+        let paths = RuntimePaths::from_app_dir(&dir.0);
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        fs::create_dir_all(&paths.models_dir).unwrap();
+        fs::write(paths.bin_dir.join(SERVER_BIN_NAME), b"not-a-real-exe").unwrap();
+        fs::write(paths.models_dir.join(MODEL_PRESETS[0].filename), b"GGUF1").unwrap();
+        fs::write(paths.models_dir.join(MODEL_PRESETS[1].filename), b"GGUF2").unwrap();
+
+        proc_state.set_test_running_model(8080, MODEL_PRESETS[0].filename);
+        let res = tauri::async_runtime::block_on(select_managed_model_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            MODEL_PRESETS[1].filename.to_string(),
+        ));
+
+        // Proses lama dihentikan dan config persisten berpindah ke model baru,
+        // lalu spawn dummy binary gagal saat mencoba restart.
+        assert!(res.is_err());
+        assert!(proc_state.active_process_info().unwrap().is_none());
+        let status = get_managed_status_in_dir(&db_state, &proc_state, &dir.0).unwrap();
+        assert_eq!(
+            status.active_model_filename.as_deref(),
+            Some(MODEL_PRESETS[1].filename)
+        );
+    }
+
+    #[test]
+    fn install_rejects_different_model_when_another_download_is_active() {
+        let (dir, db_state) = setup_unlocked_db("install_conflict");
+        let proc_state = AiManagedProcessState::new();
+        proc_state.inner.installing.store(true, Ordering::SeqCst);
+        proc_state.set_installing_model_id(Some("qwen2.5-1.5b".to_string()));
+
+        let err = tauri::async_runtime::block_on(install_managed_runtime_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            Some("qwen2.5-3b".to_string()),
+            |_| {},
+        ))
+        .unwrap_err();
+        assert!(err.contains("sedang berlangsung"));
+
+        proc_state.set_installing_model_id(None);
+        proc_state.inner.installing.store(false, Ordering::SeqCst);
     }
 
     #[test]

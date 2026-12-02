@@ -26,7 +26,7 @@ mod commands {
         RplTrackerFilter, RplTrackerRow, RplTrackerStats, SaveCalendarIntegrationInput,
         UpdateRplTrackerInput, UpsertCalendarEventInput, connect_google_calendar,
         delete_calendar_event_and_remote, disconnect_google_calendar,
-        export_calendar_ics_on_conn, fetch_credential_json_from_url,
+        export_calendar_ics_on_conn, fetch_credential_json_from_url_when_unlocked,
         get_calendar_integration_status_on_conn, get_rpl_tracker_stats_on_conn,
         list_unified_calendar_events_on_conn, save_calendar_integration,
         sync_google_calendar_now, sync_ical_feed, update_rpl_tracker_on_conn,
@@ -45,13 +45,13 @@ mod commands {
     };
     use crate::lan_server::{
         DiscoveredSyncHost, LanIpOption, LanServerState, LanSessionStatus, StartLanSessionInput,
-        StopCallback, SubmitCallback, WifiSyncExchangeSummary, detect_lan_ips,
-        discover_sync_hosts, exchange_and_merge_wifi_sync_with_peer,
+        StopCallback, SubmitCallback, WifiSyncExchangeSummary, discover_sync_hosts,
+        exchange_and_merge_wifi_sync_with_peer, list_ips_when_unlocked,
     };
     use crate::local_ai::{
         AiApplyActionResult, AiChatRequest, AiChatResponse, AiProposedAction,
         DetectedLocalProvider, LocalConnectionStatus, apply_ai_action, check_local_connection,
-        detect_local_servers, run_ai_chat,
+        detect_local_servers, ensure_db_unlocked, run_ai_chat,
     };
     use crate::local_ai_manager::{
         AiManagedProcessState, AiManagedStatus, AiManagedUninstallResult,
@@ -296,20 +296,22 @@ mod commands {
     #[tauri::command]
     pub fn gdrive_status(
         app: AppHandle,
+        db_state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
     ) -> Result<GdriveStatus, String> {
         let app_dir = resolve_app_data_dir(&app)?;
-        Ok(gdrive_state.status(&app_dir))
+        gdrive_state.status_when_unlocked(&db_state, &app_dir)
     }
 
     #[tauri::command]
     pub async fn gdrive_connect(
         app: AppHandle,
+        db_state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
     ) -> Result<GdriveStatus, String> {
         let app_dir = resolve_app_data_dir(&app)?;
         let app_for_browser = app.clone();
-        connect_google_drive(&gdrive_state, &app_dir, move |url| {
+        connect_google_drive(&gdrive_state, &db_state, &app_dir, move |url| {
             app_for_browser
                 .opener()
                 .open_url(url, None::<&str>)
@@ -321,20 +323,22 @@ mod commands {
     #[tauri::command]
     pub async fn gdrive_disconnect(
         app: AppHandle,
+        db_state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
     ) -> Result<GdriveStatus, String> {
         let app_dir = resolve_app_data_dir(&app)?;
-        disconnect_google_drive(&gdrive_state, &app_dir).await
+        disconnect_google_drive(&gdrive_state, &db_state, &app_dir).await
     }
 
     #[tauri::command]
     pub fn gdrive_set_auto_backup(
         app: AppHandle,
+        db_state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
         enabled: bool,
     ) -> Result<GdriveStatus, String> {
         let app_dir = resolve_app_data_dir(&app)?;
-        gdrive_state.set_auto_backup(&app_dir, enabled)
+        gdrive_state.set_auto_backup_when_unlocked(&db_state, &app_dir, enabled)
     }
 
     #[tauri::command]
@@ -360,31 +364,36 @@ mod commands {
     #[tauri::command]
     pub async fn gdrive_list_backups(
         app: AppHandle,
+        db_state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
     ) -> Result<Vec<DriveBackupItem>, String> {
         let app_dir = resolve_app_data_dir(&app)?;
-        list_google_drive_backups(&gdrive_state, &app_dir).await
+        list_google_drive_backups(&gdrive_state, &db_state, &app_dir).await
     }
 
     #[tauri::command]
     pub async fn gdrive_prepare_restore(
         app: AppHandle,
+        db_state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
         file_id: String,
         file_name: String,
     ) -> Result<PreparedDriveRestore, String> {
         let app_dir = resolve_app_data_dir(&app)?;
-        prepare_restore_from_drive(&gdrive_state, &app_dir, file_id, file_name).await
+        prepare_restore_from_drive(&gdrive_state, &db_state, &app_dir, file_id, file_name).await
     }
 
     #[tauri::command]
-    pub fn lan_list_ips() -> Vec<LanIpOption> {
-        detect_lan_ips()
+    pub fn lan_list_ips(state: State<'_, DbState>) -> Result<Vec<LanIpOption>, String> {
+        list_ips_when_unlocked(&state)
     }
 
     #[tauri::command]
-    pub fn lan_server_status(state: State<'_, LanServerState>) -> Result<LanSessionStatus, String> {
-        state.status()
+    pub fn lan_server_status(
+        db_state: State<'_, DbState>,
+        state: State<'_, LanServerState>,
+    ) -> Result<LanSessionStatus, String> {
+        state.status_when_unlocked(&db_state)
     }
 
     #[tauri::command]
@@ -406,9 +415,11 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn lan_stop_server(lan_state: State<'_, LanServerState>) -> Result<(), String> {
-        lan_state.stop_sync();
-        Ok(())
+    pub fn lan_stop_server(
+        db_state: State<'_, DbState>,
+        lan_state: State<'_, LanServerState>,
+    ) -> Result<(), String> {
+        lan_state.stop_when_unlocked(&db_state)
     }
 
     #[tauri::command]
@@ -433,7 +444,10 @@ mod commands {
     }
 
     #[tauri::command]
-    pub async fn lan_discover_sync_hosts() -> Result<Vec<DiscoveredSyncHost>, String> {
+    pub async fn lan_discover_sync_hosts(
+        state: State<'_, DbState>,
+    ) -> Result<Vec<DiscoveredSyncHost>, String> {
+        ensure_db_unlocked(&state)?;
         tauri::async_runtime::spawn_blocking(discover_sync_hosts)
             .await
             .map_err(|_| "Gagal menjalankan pemindaian perangkat Wi-Fi.".to_string())?
@@ -568,9 +582,11 @@ mod commands {
     }
 
     #[tauri::command]
-    pub async fn calendar_fetch_credential_url(url: String) -> Result<String, String> {
-        let (raw, _parsed) = fetch_credential_json_from_url(&url).await?;
-        Ok(raw)
+    pub async fn calendar_fetch_credential_url(
+        state: State<'_, DbState>,
+        url: String,
+    ) -> Result<String, String> {
+        fetch_credential_json_from_url_when_unlocked(&state, &url).await
     }
 
     #[tauri::command]
@@ -707,23 +723,23 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn ai_managed_stop(
+    pub async fn ai_managed_stop(
         app: AppHandle,
         state: State<'_, DbState>,
         proc_state: State<'_, AiManagedProcessState>,
     ) -> Result<AiManagedStatus, String> {
         let app_dir = resolve_app_data_dir(&app)?;
-        stop_managed_runtime_in_dir(&state, &proc_state, &app_dir)
+        stop_managed_runtime_in_dir(&state, &proc_state, &app_dir).await
     }
 
     #[tauri::command]
-    pub fn ai_managed_uninstall(
+    pub async fn ai_managed_uninstall(
         app: AppHandle,
         state: State<'_, DbState>,
         proc_state: State<'_, AiManagedProcessState>,
     ) -> Result<AiManagedUninstallResult, String> {
         let app_dir = resolve_app_data_dir(&app)?;
-        uninstall_managed_runtime_in_dir(&state, &proc_state, &app_dir)
+        uninstall_managed_runtime_in_dir(&state, &proc_state, &app_dir).await
     }
 
     #[tauri::command]
@@ -738,14 +754,14 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn ai_managed_delete_model(
+    pub async fn ai_managed_delete_model(
         app: AppHandle,
         state: State<'_, DbState>,
         proc_state: State<'_, AiManagedProcessState>,
         model_filename: String,
     ) -> Result<AiManagedUninstallResult, String> {
         let app_dir = resolve_app_data_dir(&app)?;
-        delete_managed_model_in_dir(&state, &proc_state, &app_dir, model_filename)
+        delete_managed_model_in_dir(&state, &proc_state, &app_dir, model_filename).await
     }
 
     #[tauri::command]

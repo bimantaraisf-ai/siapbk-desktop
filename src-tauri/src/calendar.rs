@@ -22,6 +22,7 @@ use crate::gdrive::{
     read_google_oauth_config, read_response_text_capped, refresh_access_token,
     run_google_pkce_login, unprotect_bytes,
 };
+use crate::local_ai::ensure_db_unlocked;
 
 const CALENDAR_OAUTH_SCOPE: &str =
     "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email";
@@ -1643,6 +1644,15 @@ fn build_safe_remote_http_client(
         .map_err(|_| "Gagal menginisialisasi klien HTTPS yang aman.".to_string())
 }
 
+pub async fn fetch_credential_json_from_url_when_unlocked(
+    db_state: &DbState,
+    url: &str,
+) -> Result<String, String> {
+    ensure_db_unlocked(db_state)?;
+    let (raw, _parsed) = fetch_credential_json_from_url(url).await?;
+    Ok(raw)
+}
+
 pub async fn fetch_credential_json_from_url(
     url: &str,
 ) -> Result<(String, ParsedGoogleCredential), String> {
@@ -1813,6 +1823,7 @@ pub async fn save_calendar_integration(
     app_dir: &Path,
     input: SaveCalendarIntegrationInput,
 ) -> Result<CalendarIntegrationStatus, String> {
+    ensure_db_unlocked(db_state)?;
     let mode = match input.mode.trim() {
         "oauth_credential" => "oauth_credential",
         "ical_link" => "ical_link",
@@ -3501,5 +3512,38 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.contains("sedang berjalan"));
+    }
+
+    #[test]
+    fn locked_db_rejects_fetch_credential_and_save_integration_before_network() {
+        let dir = TempDirGuard::new("cal_locked");
+        let locked_db = DbState::new();
+
+        // URL sengaja invalid (HTTP) untuk membuktikan ensure_db_unlocked menolak SEBELUM validasi/fetch jaringan.
+        let fetch_err = tauri::async_runtime::block_on(fetch_credential_json_from_url_when_unlocked(
+            &locked_db,
+            "http://127.0.0.1:9/cred.json",
+        ))
+        .unwrap_err();
+        assert!(fetch_err.contains("terkunci"));
+
+        let save_err = tauri::async_runtime::block_on(save_calendar_integration(
+            &locked_db,
+            &dir.0,
+            SaveCalendarIntegrationInput {
+                mode: "oauth_credential".to_string(),
+                credential_source: Some("url".to_string()),
+                credential_url: Some("http://127.0.0.1:9/cred.json".to_string()),
+                credential_json: None,
+                client_id: None,
+                client_secret: None,
+                clear_client_secret: None,
+                calendar_id: None,
+                ical_url: None,
+                auto_sync_enabled: None,
+            },
+        ))
+        .unwrap_err();
+        assert!(save_err.contains("terkunci"));
     }
 }

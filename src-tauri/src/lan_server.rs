@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::backup::{format_utc_iso, now_unix_secs};
 use crate::calendar::shift_ymd_days;
 use crate::db::DbState;
+use crate::local_ai::ensure_db_unlocked;
 
 const STUDENT_PORTAL_HTML: &str = include_str!("student_portal.html");
 const ASSESSMENT_HKDF_INFO: &[u8] = b"sigurubk-assessment-v1";
@@ -355,6 +356,17 @@ impl LanServerState {
         {
             srv.shutdown();
         }
+    }
+
+    pub fn status_when_unlocked(&self, db_state: &DbState) -> Result<LanSessionStatus, String> {
+        ensure_db_unlocked(db_state)?;
+        self.status()
+    }
+
+    pub fn stop_when_unlocked(&self, db_state: &DbState) -> Result<(), String> {
+        ensure_db_unlocked(db_state)?;
+        self.stop_sync();
+        Ok(())
     }
 }
 
@@ -913,6 +925,18 @@ fn directed_broadcast_targets(ips: &[LanIpOption]) -> Vec<SocketAddr> {
         }
     }
     targets
+}
+
+pub fn list_ips_when_unlocked(db_state: &DbState) -> Result<Vec<LanIpOption>, String> {
+    ensure_db_unlocked(db_state)?;
+    Ok(detect_lan_ips())
+}
+
+pub fn discover_sync_hosts_when_unlocked(
+    db_state: &DbState,
+) -> Result<Vec<DiscoveredSyncHost>, String> {
+    ensure_db_unlocked(db_state)?;
+    discover_sync_hosts()
 }
 
 pub fn discover_sync_hosts() -> Result<Vec<DiscoveredSyncHost>, String> {
@@ -4923,5 +4947,38 @@ mod tests {
         // Tanggal lokal 2026-11-30 tetap cocok meski since UTC sudah 2026-12-01 00:30:00 (toleransi 1 hari)
         assert!(sync_ts_matches("2026-11-30", "2026-12-01 00:30:00", true));
         assert!(!sync_ts_matches("2026-11-29", "2026-12-01 00:30:00", true));
+    }
+
+    #[test]
+    fn locked_db_rejects_lan_commands() {
+        let locked_db = DbState::new();
+        let lan_state = LanServerState::new();
+
+        assert!(
+            list_ips_when_unlocked(&locked_db)
+                .err()
+                .unwrap()
+                .contains("terkunci")
+        );
+        assert!(
+            lan_state
+                .status_when_unlocked(&locked_db)
+                .err()
+                .unwrap()
+                .contains("terkunci")
+        );
+        assert!(
+            lan_state
+                .stop_when_unlocked(&locked_db)
+                .err()
+                .unwrap()
+                .contains("terkunci")
+        );
+        assert!(
+            discover_sync_hosts_when_unlocked(&locked_db)
+                .err()
+                .unwrap()
+                .contains("terkunci")
+        );
     }
 }

@@ -3335,7 +3335,7 @@ mod tests {
             &proc_state,
             AiChatRequest {
                 base_url,
-                model: "Qwen2.5 1.5B Lokal".to_string(),
+                model: "Qwen2.5 1.5B (Ringan)".to_string(),
                 messages: req_msgs,
             },
         ))
@@ -3372,6 +3372,6 @@ mod tests {
         .unwrap();
         handle.join().unwrap();
 
-        assert_eq!(status.models, vec!["Qwen2.5 1.5B Lokal"]);
+        assert_eq!(status.models, vec!["Qwen2.5 1.5B (Ringan)"]);
     }
 }
