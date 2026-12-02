@@ -3,6 +3,7 @@ pub mod calendar;
 pub mod db;
 pub mod gdrive;
 pub mod lan_server;
+pub mod local_ai;
 
 #[cfg(not(test))]
 mod commands {
@@ -45,6 +46,11 @@ mod commands {
         DiscoveredSyncHost, LanIpOption, LanServerState, LanSessionStatus, StartLanSessionInput,
         StopCallback, SubmitCallback, WifiSyncExchangeSummary, detect_lan_ips,
         discover_sync_hosts, exchange_and_merge_wifi_sync_with_peer,
+    };
+    use crate::local_ai::{
+        AiApplyActionResult, AiChatRequest, AiChatResponse, AiProposedAction,
+        DetectedLocalProvider, LocalConnectionStatus, apply_ai_action, check_local_connection,
+        detect_local_servers, run_ai_chat,
     };
 
     pub fn resolve_db_paths(app: &AppHandle) -> Result<DbPaths, String> {
@@ -610,6 +616,40 @@ mod commands {
         gdrive_state.mark_dirty();
         Ok(res)
     }
+
+    #[tauri::command]
+    pub async fn ai_detect_local_servers(
+        state: State<'_, DbState>,
+    ) -> Result<Vec<DetectedLocalProvider>, String> {
+        detect_local_servers(&state).await
+    }
+
+    #[tauri::command]
+    pub async fn ai_check_connection(
+        state: State<'_, DbState>,
+        base_url: String,
+    ) -> Result<LocalConnectionStatus, String> {
+        check_local_connection(&state, base_url).await
+    }
+
+    #[tauri::command]
+    pub async fn ai_chat(
+        state: State<'_, DbState>,
+        request: AiChatRequest,
+    ) -> Result<AiChatResponse, String> {
+        run_ai_chat(&state, request).await
+    }
+
+    #[tauri::command]
+    pub fn ai_apply_action(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        action: AiProposedAction,
+    ) -> Result<AiApplyActionResult, String> {
+        let res = apply_ai_action(&state, action)?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
 }
 
 #[cfg(not(test))]
@@ -760,6 +800,10 @@ pub fn run() {
             commands::calendar_google_connect,
             commands::calendar_google_disconnect,
             commands::calendar_google_sync_now,
+            commands::ai_detect_local_servers,
+            commands::ai_check_connection,
+            commands::ai_chat,
+            commands::ai_apply_action,
         ])
         .build(tauri::generate_context!())
     {
