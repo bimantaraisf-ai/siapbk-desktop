@@ -221,7 +221,7 @@ fn next_action_id() -> String {
     format!("ai_act_{}_{}", now_unix_secs(), seq)
 }
 
-fn ensure_db_unlocked(db_state: &DbState) -> Result<(), String> {
+pub(crate) fn ensure_db_unlocked(db_state: &DbState) -> Result<(), String> {
     let guard = db_state.lock_conn()?;
     if guard.is_none() {
         return Err(

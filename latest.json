@@ -1,10 +1,10 @@
 {
     "version":  "0.4.0",
-    "notes":  "v0.4.0: Asisten AI Lokal (Ollama, LM Studio, llama-server) dengan konfirmasi perubahan aman \u0026 100% offline, serta dukungan penuh jenjang MA (Madrasah Aliyah).",
-    "pub_date":  "2026-12-02T11:31:48Z",
+    "notes":  "v0.4.0: Asisten AI Lokal (Ollama, LM Studio, llama-server) dengan konfirmasi perubahan aman \u0026 100% offline, dukungan penuh jenjang MA, serta notifikasi pembaruan non-blocking.",
+    "pub_date":  "2026-12-02T11:55:45Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYmsyL25LZ3h2eVZlNmE2aGFaQ1NPY0NkYTczaGhRRk15WWo5Z20wMDJoenpmdkJDUlBQaXptTXMxOHBWTVp0ZEk2MVJTNlFnTG1FYjVIRVYyaU9Ub2c0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjExMTA3CWZpbGU6U0kgR3VydSBCS18wLjQuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC40LjAKbVVhT0pPOTN6OGhLSWVha25MLzV2ZzZaYTBGN1pjaFR6RXlINFpoNkxWUU9UWHk3VXp0UEFzeWt0MThVQ1d4b0FRSTQvdzBXRmR6aGUxVmlDZlY4Q1E9PQo=",
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYnZNdTgyRlVuOVhmTGJDNEdocVhmMlVQWjQ2d2xjZzNDZWNER052MFN1Sk8vdzRiVFhxb0YxMEw1WDNxaTVZSTAyYks2QzJTTWZ1SWNpVjV2ZXdHUFFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjEyNTQ1CWZpbGU6U0kgR3VydSBCS18wLjQuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC40LjAKMnlwV0ZFT3hsb0lPUjU4cjVCN01xYUdtZ1cwWGtIZHNNOWJKMGdsYjJtRHl5ejFveXJqSVBMS2tJbEZGN0xJNFFmSTAxZ2htYkE0Tk5CVm90SjdKQ3c9PQo=",
                                              "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.4.0/SI.Guru.BK_0.4.0_x64-setup.exe"
                                          }
                   }

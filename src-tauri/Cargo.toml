@@ -38,7 +38,7 @@ base64 = "0.22"
 tiny_http = "0.12"
 local-ip-address = "0.6"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "form", "query", "http2", "charset", "system-proxy"] }
-zip = { version = "9.8", default-features = false }
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 url = "2"
 
 [target.'cfg(windows)'.dependencies]

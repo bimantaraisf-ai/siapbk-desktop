@@ -4,6 +4,7 @@ pub mod db;
 pub mod gdrive;
 pub mod lan_server;
 pub mod local_ai;
+pub mod local_ai_manager;
 
 #[cfg(not(test))]
 mod commands {
@@ -51,6 +52,11 @@ mod commands {
         AiApplyActionResult, AiChatRequest, AiChatResponse, AiProposedAction,
         DetectedLocalProvider, LocalConnectionStatus, apply_ai_action, check_local_connection,
         detect_local_servers, run_ai_chat,
+    };
+    use crate::local_ai_manager::{
+        AiManagedProcessState, AiManagedStatus, AiManagedUninstallResult,
+        cancel_managed_install_in_dir, get_managed_status_in_dir, install_managed_runtime_in_dir,
+        start_managed_runtime_in_dir, stop_managed_runtime_in_dir, uninstall_managed_runtime_in_dir,
     };
 
     pub fn resolve_db_paths(app: &AppHandle) -> Result<DbPaths, String> {
@@ -650,6 +656,70 @@ mod commands {
         gdrive_state.mark_dirty();
         Ok(res)
     }
+
+    #[tauri::command]
+    pub fn ai_managed_status(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
+    ) -> Result<AiManagedStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        get_managed_status_in_dir(&state, &proc_state, &app_dir)
+    }
+
+    #[tauri::command]
+    pub async fn ai_managed_install(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
+    ) -> Result<AiManagedStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        let app_for_emit = app.clone();
+        install_managed_runtime_in_dir(&state, &proc_state, &app_dir, move |progress| {
+            let _ = app_for_emit.emit("ai-runtime-progress", progress);
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub fn ai_managed_cancel_install(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
+    ) -> Result<(), String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        cancel_managed_install_in_dir(&state, &proc_state, &app_dir)
+    }
+
+    #[tauri::command]
+    pub async fn ai_managed_start(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
+    ) -> Result<AiManagedStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        start_managed_runtime_in_dir(&state, &proc_state, &app_dir).await
+    }
+
+    #[tauri::command]
+    pub fn ai_managed_stop(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
+    ) -> Result<AiManagedStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        stop_managed_runtime_in_dir(&state, &proc_state, &app_dir)
+    }
+
+    #[tauri::command]
+    pub fn ai_managed_uninstall(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
+    ) -> Result<AiManagedUninstallResult, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        uninstall_managed_runtime_in_dir(&state, &proc_state, &app_dir)
+    }
 }
 
 #[cfg(not(test))]
@@ -691,6 +761,7 @@ pub fn run() {
         .manage(gdrive::GdriveState::new())
         .manage(calendar::CalendarState::new())
         .manage(lan_server::LanServerState::new())
+        .manage(local_ai_manager::AiManagedProcessState::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
@@ -804,6 +875,12 @@ pub fn run() {
             commands::ai_check_connection,
             commands::ai_chat,
             commands::ai_apply_action,
+            commands::ai_managed_status,
+            commands::ai_managed_install,
+            commands::ai_managed_cancel_install,
+            commands::ai_managed_start,
+            commands::ai_managed_stop,
+            commands::ai_managed_uninstall,
         ])
         .build(tauri::generate_context!())
     {
@@ -865,8 +942,11 @@ pub fn run() {
                 });
             }
         }
-        RunEvent::Exit => {
+        RunEvent::ExitRequested { .. } | RunEvent::Exit => {
             app_handle.state::<gdrive::GdriveState>().signal_stop();
+            let _ = app_handle
+                .state::<local_ai_manager::AiManagedProcessState>()
+                .stop_sync();
         }
         _ => {}
     });
