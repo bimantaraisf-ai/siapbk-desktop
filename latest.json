@@ -1,11 +1,11 @@
 {
-    "version":  "0.5.0",
-    "notes":  "v0.5.0: Asisten AI Lokal Mode Instan 1-Klik (unduh otomatis \u0026 jalan senyap di background dengan proteksi anti-korup), dukungan penuh jenjang MA, serta notifikasi pembaruan non-blocking.",
-    "pub_date":  "2026-12-02T12:46:32Z",
+    "version":  "0.5.1",
+    "notes":  "v0.5.1: Perbaikan stabilitas unduhan Asisten AI Lokal (mirror permanen + fallback terkunci), verifikasi integritas SHA-256, proteksi API key acak per sesi lokal, dan penyempurnaan antarmuka panel AI.",
+    "pub_date":  "2026-12-02T17:00:10Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYmp2UEU0Z2pKVjBBQzNHWGxsbjVUVU4zNXNINHNYN0Y1VzV1aVhFODAzVlh1K2ppc3lLQ2tjbitDYmZxdVJGd0JCY3Rvc1lSU2xSVWI5QUY4UHQxckFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjE1NTkxCWZpbGU6U0kgR3VydSBCS18wLjUuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC41LjAKMEJvWXRuOXJtZHNBZW5Na3hUM3dOQVorRHNkRGtzWlMxSS8rWG9Oa0hRWjlFbXd2MktVbkdoVEdhOCs3SmE3dDZtSmh6cHJDU0hBc2NSelRsUyt0QXc9PQo=",
-                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.5.0/SI.Guru.BK_0.5.0_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYmh3TWtJOFdpVlJ3QTY0OGE1VG5TbXVtaTNtb0Q5NjltRlZacm82THdEOW9EUURNRmRKd3Y5TldNMlNZS0hneWM3b1FWV2JFdzZodFZKaG9HWlROQlFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjMwODA5CWZpbGU6U0kgR3VydSBCS18wLjUuMV94NjQtc2V0dXAuZXhlCXZlcnNpb246MC41LjEKdXhwV0hKRjRjb0o3TWVjbFRoR0VRZmF4ZkNvcUsybG1vZ0NtZXAzQUdxUmRDTGo0cVhxWmdDRGx2OXQ2YnhRMVBvNmtad29zZFl0S29ERnE0dEJWQUE9PQo=",
+                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.5.1/SI.Guru.BK_0.5.1_x64-setup.exe"
                                          }
                   }
 }
