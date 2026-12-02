@@ -34,6 +34,7 @@ import {
   calcDownloadProgressPercent,
   formatReleaseSummary,
   formatUpdaterErrorMessage,
+  type AvailableAppUpdate,
 } from '../lib/updater';
 import type { AppTheme } from '../lib/theme';
 import type { NavKey, SchoolSettings } from '../types/models';
@@ -50,6 +51,9 @@ export function AboutPage({
   onNavigate,
   notify,
   focusDonation = false,
+  appAvailableUpdate = null,
+  onAppUpdateDetected,
+  onOpenAppUpdateDialog,
 }: {
   db: SqlExecutor;
   dbStatus: DbStatus | null;
@@ -60,6 +64,9 @@ export function AboutPage({
   onNavigate: (tab: NavKey) => void;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
   focusDonation?: boolean;
+  appAvailableUpdate?: AvailableAppUpdate | null;
+  onAppUpdateDetected?: (update: AvailableAppUpdate) => void;
+  onOpenAppUpdateDialog?: () => void;
 }) {
   const tauriMode = isTauriRuntime();
   const appVersion = dbStatus?.appVersion || (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.1');
@@ -101,10 +108,26 @@ export function AboutPage({
   }, [focusDonation]);
 
   useEffect(() => {
+    if (appAvailableUpdate && updateStage === 'idle') {
+      pendingUpdateRef.current = appAvailableUpdate.update;
+      setAvailableUpdateInfo({
+        version: appAvailableUpdate.version,
+        date: appAvailableUpdate.date,
+        body: appAvailableUpdate.body,
+      });
+      setUpdateStage('available');
+    }
+  }, [appAvailableUpdate, updateStage]);
+
+  useEffect(() => {
     return () => {
-      void releasePendingUpdate();
+      if (pendingUpdateRef.current && pendingUpdateRef.current !== appAvailableUpdate?.update) {
+        void releasePendingUpdate();
+      } else {
+        pendingUpdateRef.current = null;
+      }
     };
-  }, []);
+  }, [appAvailableUpdate]);
 
   async function handleCheckForUpdate() {
     if (!tauriMode) {
@@ -131,12 +154,14 @@ export function AboutPage({
         return;
       }
       pendingUpdateRef.current = update;
-      setAvailableUpdateInfo({
+      const detectedInfo = {
         version: update.version,
         date: update.date,
         body: formatReleaseSummary(update.body),
-      });
+      };
+      setAvailableUpdateInfo(detectedInfo);
       setUpdateStage('available');
+      onAppUpdateDetected?.({ ...detectedInfo, update });
       notify('info', `Versi baru v${update.version} tersedia untuk dipasang.`);
     } catch (err) {
       const friendly = formatUpdaterErrorMessage(err);
@@ -300,7 +325,13 @@ export function AboutPage({
           {updateStage === 'checking' && <StatusBadge tone="teal">Memeriksa Pembaruan...</StatusBadge>}
           {updateStage === 'up_to_date' && <StatusBadge tone="success">Sudah Terbaru</StatusBadge>}
           {updateStage === 'available' && availableUpdateInfo && (
-            <StatusBadge tone="teal">Tersedia v{availableUpdateInfo.version}</StatusBadge>
+            <button
+              type="button"
+              onClick={() => onOpenAppUpdateDialog?.()}
+              className="rounded-full transition hover:opacity-85 focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none"
+            >
+              <StatusBadge tone="teal">Tersedia v{availableUpdateInfo.version}</StatusBadge>
+            </button>
           )}
           {updateStage === 'downloading' && <StatusBadge tone="teal">Mengunduh Pembaruan...</StatusBadge>}
           {updateStage === 'relaunching' && <StatusBadge tone="success">Memulai Ulang...</StatusBadge>}

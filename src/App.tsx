@@ -1,13 +1,17 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { relaunch } from '@tauri-apps/plugin-process';
 import {
+  AlertCircle,
   BarChart3,
   BookOpenCheck,
   CalendarDays,
   ClipboardCheck,
+  Download,
   Heart,
   Home,
   Info,
+  Loader2,
   Lock,
   Mail,
   MessageSquareHeart,
@@ -17,6 +21,7 @@ import {
   Sparkles,
   Sun,
   Users,
+  X,
 } from 'lucide-react';
 import {
   EMPTY_LAN_STATUS,
@@ -27,7 +32,10 @@ import {
 import { PinLockScreen, type PinScreenMode } from './components/PinLockScreen';
 import {
   Card,
+  Modal,
   ToastRegion,
+  btnPrimary,
+  btnSecondary,
   type ToastNotice,
 } from './components/ui';
 import {
@@ -44,6 +52,12 @@ import {
 } from './db/client';
 import { verifyPin } from './lib/security';
 import { applyAppTheme, getStoredTheme, type AppTheme } from './lib/theme';
+import {
+  calcDownloadProgressPercent,
+  checkForUpdateSilently,
+  formatUpdateBytes,
+  type AvailableAppUpdate,
+} from './lib/updater';
 import {
   getSchoolSettings,
   listAkpdQuestions,
@@ -175,6 +189,23 @@ export function App() {
   const [prefillCounseling, setPrefillCounseling] = useState<PrefillCounselingRequest | null>(null);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [aiDrawerMounted, setAiDrawerMounted] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<AvailableAppUpdate | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [updateDownload, setUpdateDownload] = useState<{
+    status: 'idle' | 'downloading' | 'relaunching' | 'error';
+    percent: number | null;
+    downloadedBytes: number;
+    totalBytes: number | null;
+    errorText: string;
+  }>({
+    status: 'idle',
+    percent: null,
+    downloadedBytes: 0,
+    totalBytes: null,
+    errorText: '',
+  });
+  const startupUpdateCheckedRef = useRef(false);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const toastTimer = useRef<number | null>(null);
   const loadDataReqIdRef = useRef(0);
@@ -331,6 +362,80 @@ export function App() {
       active = false;
     };
   }, [openAndLoadDatabase]);
+
+  useEffect(() => {
+    if (startupUpdateCheckedRef.current || !isTauriRuntime()) return;
+    startupUpdateCheckedRef.current = true;
+    let active = true;
+    void checkForUpdateSilently().then((found) => {
+      if (active && found) {
+        setAvailableUpdate(found);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleInstallAvailableUpdate = useCallback(async () => {
+    if (!availableUpdate) return;
+    setUpdateDownload({
+      status: 'downloading',
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: null,
+      errorText: '',
+    });
+
+    let totalBytes: number | null = null;
+    let downloadedBytes = 0;
+
+    try {
+      await availableUpdate.update.downloadAndInstall((event) => {
+        if (event.event === 'Started') {
+          totalBytes = event.data.contentLength ?? null;
+          downloadedBytes = 0;
+          setUpdateDownload({
+            status: 'downloading',
+            percent: totalBytes ? 0 : null,
+            downloadedBytes: 0,
+            totalBytes,
+            errorText: '',
+          });
+        } else if (event.event === 'Progress') {
+          downloadedBytes += event.data.chunkLength;
+          setUpdateDownload({
+            status: 'downloading',
+            percent: calcDownloadProgressPercent(downloadedBytes, totalBytes),
+            downloadedBytes,
+            totalBytes,
+            errorText: '',
+          });
+        } else if (event.event === 'Finished') {
+          setUpdateDownload({
+            status: 'relaunching',
+            percent: 100,
+            downloadedBytes,
+            totalBytes,
+            errorText: '',
+          });
+        }
+      });
+
+      setUpdateDownload((prev) => ({
+        ...prev,
+        status: 'relaunching',
+        percent: 100,
+      }));
+      await relaunch();
+    } catch (err) {
+      setUpdateDownload((prev) => ({
+        ...prev,
+        status: 'error',
+        errorText: formatInvokeError(err, 'Gagal mengunduh atau memasang pembaruan aplikasi.'),
+      }));
+    }
+  }, [availableUpdate]);
 
   // Pintasan Panic Lock Ctrl + L & Idle Auto-Lock
   useEffect(() => {
@@ -519,35 +624,47 @@ export function App() {
             const Icon = item.icon;
             const active = activeTab === item.key;
             return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => {
-                  setFocusDonation(false);
-                  setActiveTab(item.key);
-                }}
-                aria-current={active ? 'page' : undefined}
-                className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm font-medium transition focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none ${
-                  active
-                    ? 'bg-[#0F766E] text-white shadow-xs'
-                    : 'text-[#334155] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
-                }`}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{item.label}</span>
-                </span>
-                {item.key === 'layanan' && newInboxCount > 0 && (
-                  <span
-                    aria-label={`${newInboxCount} pesan baru di kotak masalah`}
-                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
-                      active ? 'bg-white/25 text-white' : 'bg-[#FEF2F2] text-[#DC2626]'
-                    }`}
-                  >
-                    {newInboxCount}
+              <div key={item.key} className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFocusDonation(false);
+                    setActiveTab(item.key);
+                  }}
+                  aria-current={active ? 'page' : undefined}
+                  className={`flex min-w-0 flex-1 items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm font-medium transition focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none ${
+                    active
+                      ? 'bg-[#0F766E] text-white shadow-xs'
+                      : 'text-[#334155] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{item.label}</span>
                   </span>
+                  {item.key === 'layanan' && newInboxCount > 0 && (
+                    <span
+                      aria-label={`${newInboxCount} pesan baru di kotak masalah`}
+                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                        active ? 'bg-white/25 text-white' : 'bg-[#FEF2F2] text-[#DC2626]'
+                      }`}
+                    >
+                      {newInboxCount}
+                    </span>
+                  )}
+                </button>
+                {item.key === 'tentang' && availableUpdate && (
+                  <button
+                    type="button"
+                    onClick={() => setUpdateDialogOpen(true)}
+                    title={`Pembaruan v${availableUpdate.version} tersedia — klik untuk detail & pasang`}
+                    aria-label={`Pembaruan v${availableUpdate.version} tersedia`}
+                    className="shrink-0 rounded-full border border-[#99F6E4] bg-[#F0FDFA] px-2 py-1 text-[10px] font-semibold text-[#0F766E] transition hover:bg-[#CCFBF1] focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none"
+                  >
+                    v{availableUpdate.version}
+                  </button>
                 )}
-              </button>
+              </div>
             );
           })}
         </nav>
@@ -635,6 +752,56 @@ export function App() {
       {/* Area Konten Utama */}
       <main className="min-w-0 flex-1 overflow-y-auto p-6 lg:p-8">
         <div className="mx-auto max-w-7xl">
+          {availableUpdate && !updateBannerDismissed && (
+            <div
+              role="region"
+              aria-label="Notifikasi pembaruan aplikasi"
+              className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#99F6E4] bg-white px-4 py-3 shadow-xs"
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#F0FDFA] text-[#0F766E]">
+                  <Download className="h-4 w-4" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-[#0F172A]">
+                    Pembaruan v{availableUpdate.version} tersedia
+                  </p>
+                  <p className="truncate text-xs text-[#475569]">
+                    Anda dapat memperbarui sekarang tanpa mengganggu pekerjaan atau menghapus data siswa.
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUpdateDialogOpen(true);
+                    void handleInstallAvailableUpdate();
+                  }}
+                  className={`${btnPrimary} px-3 py-1.5 text-xs`}
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Perbarui Sekarang</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUpdateBannerDismissed(true)}
+                  className={`${btnSecondary} px-3 py-1.5 text-xs`}
+                >
+                  Nanti
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUpdateBannerDismissed(true)}
+                  aria-label="Tutup sementara notifikasi pembaruan"
+                  className="rounded-lg p-1.5 text-[#475569] transition hover:bg-slate-100 hover:text-[#0F172A] focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {activeTab === 'beranda' && (
             <BerandaPage
               settings={settings}
@@ -822,11 +989,157 @@ export function App() {
               }}
               notify={notify}
               focusDonation={focusDonation}
+              appAvailableUpdate={availableUpdate}
+              onAppUpdateDetected={(found) => setAvailableUpdate(found)}
+              onOpenAppUpdateDialog={() => setUpdateDialogOpen(true)}
             />
           )}
           </Suspense>
         </div>
       </main>
+
+      <Modal
+        open={updateDialogOpen && Boolean(availableUpdate)}
+        onClose={() => {
+          if (updateDownload.status !== 'downloading' && updateDownload.status !== 'relaunching') {
+            setUpdateDialogOpen(false);
+          }
+        }}
+        title={
+          availableUpdate
+            ? `Pembaruan Aplikasi v${availableUpdate.version}`
+            : 'Pembaruan Aplikasi'
+        }
+        maxWidthClass="max-w-lg"
+      >
+        {availableUpdate && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-[#475569]">
+                Versi terpasang: <strong className="text-[#0F172A]">v{dbStatus?.appVersion || '0.3.0'}</strong>
+              </span>
+              <span className="rounded-full border border-[#99F6E4] bg-[#F0FDFA] px-2.5 py-0.5 text-xs font-semibold text-[#0F766E]">
+                Versi baru: v{availableUpdate.version}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+              <p className="text-[11px] font-semibold tracking-wide text-[#475569] uppercase">
+                Catatan Rilis
+              </p>
+              <p className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-line text-xs leading-relaxed text-[#334155]">
+                {availableUpdate.body}
+              </p>
+            </div>
+
+            {(updateDownload.status === 'downloading' || updateDownload.status === 'relaunching') && (
+              <div className="space-y-2 rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#0F172A]">
+                  <span className="flex items-center gap-2">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F766E]" aria-hidden="true" />
+                    <span>
+                      {updateDownload.status === 'relaunching'
+                        ? 'Memasang & memulai ulang aplikasi...'
+                        : 'Mengunduh pembaruan...'}
+                    </span>
+                  </span>
+                  <span className="tabular-nums text-[#0F766E]">
+                    {updateDownload.percent !== null ? `${updateDownload.percent}%` : '...'}
+                    {' • '}
+                    {formatUpdateBytes(updateDownload.downloadedBytes)}
+                    {updateDownload.totalBytes
+                      ? ` / ${formatUpdateBytes(updateDownload.totalBytes)}`
+                      : ''}
+                  </span>
+                </div>
+                <div
+                  className="h-2.5 w-full overflow-hidden rounded-full bg-[#E2E8F0]"
+                  role="progressbar"
+                  aria-label="Progres unduhan pembaruan"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={updateDownload.percent ?? undefined}
+                >
+                  <div
+                    className={`h-full rounded-full bg-[#0F766E] transition-all duration-200 ${
+                      updateDownload.percent === null ? 'w-full animate-pulse opacity-80' : ''
+                    }`}
+                    style={
+                      updateDownload.percent !== null
+                        ? { width: `${updateDownload.percent}%` }
+                        : undefined
+                    }
+                  />
+                </div>
+              </div>
+            )}
+
+            {updateDownload.status === 'error' && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-3 text-xs text-[#B91C1C]"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="leading-relaxed">{updateDownload.errorText}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              {updateDownload.status === 'error' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setUpdateDialogOpen(false)}
+                    className={btnSecondary}
+                  >
+                    Tutup
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleInstallAvailableUpdate()}
+                    className={btnPrimary}
+                  >
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                    <span>Coba Lagi</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={
+                      updateDownload.status === 'downloading' ||
+                      updateDownload.status === 'relaunching'
+                    }
+                    onClick={() => setUpdateDialogOpen(false)}
+                    className={btnSecondary}
+                  >
+                    Tutup
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      updateDownload.status === 'downloading' ||
+                      updateDownload.status === 'relaunching'
+                    }
+                    onClick={() => void handleInstallAvailableUpdate()}
+                    className={btnPrimary}
+                  >
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {updateDownload.status === 'downloading'
+                        ? 'Mengunduh...'
+                        : updateDownload.status === 'relaunching'
+                          ? 'Memulai Ulang...'
+                          : 'Unduh & Pasang Sekarang'}
+                    </span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {aiDrawerMounted && (
         <Suspense fallback={null}>
