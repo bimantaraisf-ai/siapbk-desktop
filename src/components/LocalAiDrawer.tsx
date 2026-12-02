@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import {
   AlertCircle,
   Bot,
@@ -12,8 +13,10 @@ import {
   Cpu,
   Download,
   FileCheck2,
+  FolderOpen,
   HardDrive,
   Loader2,
+  Plus,
   Power,
   PowerOff,
   RefreshCw,
@@ -25,7 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatInvokeError, isTauriRuntime } from '../lib/db';
-import { Modal, btnDanger, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
+import { Modal, btnDanger, btnSecondary, btnPrimary, inputCls, labelCls } from './ui';
 
 type ProviderPresetId = 'ollama' | 'lm_studio' | 'llama_server' | 'custom';
 
@@ -42,16 +45,81 @@ export interface LocalConnectionStatus {
   models: string[];
 }
 
+export interface AiPresetStatus {
+  id: string;
+  label: string;
+  filename: string;
+  minRamGb: number;
+  approxSizeMb: number;
+  installed: boolean;
+  hasIncompleteDownload: boolean;
+  sizeBytes: number;
+  isActive: boolean;
+}
+
+export interface AiCustomModelStatus {
+  filename: string;
+  label: string;
+  sizeBytes: number;
+  isActive: boolean;
+}
+
 export interface AiManagedStatus {
   installed: boolean;
+  binaryInstalled: boolean;
   running: boolean;
   baseUrl: string | null;
   modelName: string | null;
+  activeModelFilename: string | null;
+  activeModelLabel: string | null;
   diskUsageBytes: number;
   hasIncompleteDownload: boolean;
   installing: boolean;
+  installingModelId: string | null;
   lastProgress: AiRuntimeProgress | null;
   lastInstallError: string | null;
+  presets: AiPresetStatus[];
+  customModels: AiCustomModelStatus[];
+}
+
+const FALLBACK_PRESETS: AiPresetStatus[] = [
+  {
+    id: 'qwen2.5-1.5b',
+    label: 'Qwen2.5 1.5B (Ringan)',
+    filename: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
+    minRamGb: 4,
+    approxSizeMb: 1120,
+    installed: false,
+    hasIncompleteDownload: false,
+    sizeBytes: 0,
+    isActive: false,
+  },
+  {
+    id: 'qwen2.5-3b',
+    label: 'Qwen2.5 3B (Lebih Cerdas)',
+    filename: 'qwen2.5-3b-instruct-q4_k_m.gguf',
+    minRamGb: 8,
+    approxSizeMb: 2048,
+    installed: false,
+    hasIncompleteDownload: false,
+    sizeBytes: 0,
+    isActive: false,
+  },
+  {
+    id: 'llama3.2-3b',
+    label: 'Llama 3.2 3B (Alternatif)',
+    filename: 'Llama-3.2-3B-Instruct-Q4_K_M.gguf',
+    minRamGb: 8,
+    approxSizeMb: 2048,
+    installed: false,
+    hasIncompleteDownload: false,
+    sizeBytes: 0,
+    isActive: false,
+  },
+];
+
+function formatApproxSizeGb(approxSizeMb: number): string {
+  return `~${(approxSizeMb / 1024).toFixed(1).replace('.', ',')} GB`;
 }
 
 interface AiRuntimeProgress {
@@ -303,6 +371,17 @@ export function LocalAiDrawer({
   const [uninstallConfirmOpen, setUninstallConfirmOpen] = useState(false);
   const [uninstalling, setUninstalling] = useState(false);
 
+  const [selectedInstallPresetId, setSelectedInstallPresetId] = useState('qwen2.5-1.5b');
+  const [switchingModel, setSwitchingModel] = useState(false);
+  const [importingModel, setImportingModel] = useState(false);
+  const [addModelsExpanded, setAddModelsExpanded] = useState(false);
+  const [deleteModelTarget, setDeleteModelTarget] = useState<{
+    filename: string;
+    label: string;
+    sizeBytes: number;
+  } | null>(null);
+  const [deletingModel, setDeletingModel] = useState(false);
+
   const [advancedExpanded, setAdvancedExpanded] = useState(false);
   const [selectedPreset, setSelectedPreset] = useState<ProviderPresetId>('ollama');
   const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:11434/v1');
@@ -420,11 +499,11 @@ export function LocalAiDrawer({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !uninstallConfirmOpen) onClose();
+      if (e.key === 'Escape' && !uninstallConfirmOpen && !deleteModelTarget) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose, uninstallConfirmOpen]);
+  }, [open, onClose, uninstallConfirmOpen, deleteModelTarget]);
 
   useEffect(() => {
     if (open) {
@@ -465,6 +544,8 @@ export function LocalAiDrawer({
         void refreshManagedStatus().then((status) => {
           if (shouldAutoStart && active && status?.installed && !status.running) {
             void handleStartManaged();
+          } else if (!shouldAutoStart && active && status?.running) {
+            notify('success', 'Model baru selesai diunduh. Pilih di daftar Model Aktif untuk menggunakannya.');
           }
         });
         return;
@@ -508,43 +589,146 @@ export function LocalAiDrawer({
     }
   }, [connectedUrl, managedStatus?.baseUrl, notify, syncManagedStatus]);
 
-  const handleManagedInstall = useCallback(async () => {
+  const handleManagedInstall = useCallback(
+    async (modelIdOverride?: string) => {
+      if (!isTauriRuntime()) {
+        setErrorMsg('Asisten AI Lokal memerlukan aplikasi desktop SI Guru BK (runtime Tauri).');
+        return;
+      }
+      const targetId = modelIdOverride ?? selectedInstallPresetId;
+      autoStartOnReadyRef.current = !managedStatus?.running;
+      setInstalling(true);
+      setCancellingInstall(false);
+      setInstallError('');
+      setErrorMsg('');
+      setInstallProgress((prev) =>
+        prev && prev.downloadedBytes > 0
+          ? prev
+          : {
+              stage: 'resolving',
+              percent: null,
+              downloadedBytes: 0,
+              totalBytes: null,
+              message:
+                targetId === 'binary-only'
+                  ? 'Menyiapkan pengunduhan mesin llama-server...'
+                  : 'Menyiapkan pengunduhan runtime & model AI lokal...',
+            },
+      );
+
+      try {
+        const status = await invoke<AiManagedStatus>('ai_managed_install', {
+          modelId: targetId,
+        });
+        await syncManagedStatus(status);
+        if (!status.installing && status.installed && !status.running) {
+          autoStartOnReadyRef.current = false;
+          await handleStartManaged();
+        }
+      } catch (err) {
+        autoStartOnReadyRef.current = false;
+        setInstalling(false);
+        setInstallProgress(null);
+        setInstallError(formatInvokeError(err, 'Pengunduhan runtime AI lokal gagal.'));
+        void refreshManagedStatus();
+      }
+    },
+    [
+      handleStartManaged,
+      managedStatus?.running,
+      refreshManagedStatus,
+      selectedInstallPresetId,
+      syncManagedStatus,
+    ],
+  );
+
+  const handleImportLocalModel = useCallback(async () => {
     if (!isTauriRuntime()) {
       setErrorMsg('Asisten AI Lokal memerlukan aplikasi desktop SI Guru BK (runtime Tauri).');
       return;
     }
-    autoStartOnReadyRef.current = true;
-    setInstalling(true);
-    setCancellingInstall(false);
-    setInstallError('');
     setErrorMsg('');
-    setInstallProgress((prev) =>
-      prev && prev.downloadedBytes > 0
-        ? prev
-        : {
-            stage: 'resolving',
-            percent: null,
-            downloadedBytes: 0,
-            totalBytes: null,
-            message: 'Menyiapkan pengunduhan runtime & model AI lokal...',
-          },
-    );
-
     try {
-      const status = await invoke<AiManagedStatus>('ai_managed_install');
+      const selected = await openFileDialog({
+        multiple: false,
+        filters: [{ name: 'Model GGUF Lokal', extensions: ['gguf'] }],
+      });
+      if (!selected || Array.isArray(selected)) return;
+
+      setImportingModel(true);
+      const status = await invoke<AiManagedStatus>('ai_managed_import_local_model', {
+        sourcePath: selected,
+      });
       await syncManagedStatus(status);
-      if (!status.installing && status.installed && !status.running) {
-        autoStartOnReadyRef.current = false;
+
+      if (!status.binaryInstalled) {
+        notify('info', 'Model .gguf berhasil diimpor. Mengunduh mesin llama-server (~24 MB)...');
+        await handleManagedInstall('binary-only');
+        return;
+      }
+
+      if (!status.running) {
         await handleStartManaged();
+      } else {
+        notify('success', 'Model .gguf lokal berhasil diimpor dan diaktifkan.');
       }
     } catch (err) {
-      autoStartOnReadyRef.current = false;
-      setInstalling(false);
-      setInstallProgress(null);
-      setInstallError(formatInvokeError(err, 'Pengunduhan runtime AI lokal gagal.'));
-      void refreshManagedStatus();
+      setErrorMsg(formatInvokeError(err, 'Gagal mengimpor berkas .gguf lokal.'));
+    } finally {
+      setImportingModel(false);
     }
-  }, [handleStartManaged, refreshManagedStatus, syncManagedStatus]);
+  }, [handleManagedInstall, handleStartManaged, notify, syncManagedStatus]);
+
+  const handleSelectActiveModel = useCallback(
+    async (modelFilename: string) => {
+      if (!isTauriRuntime() || !modelFilename) return;
+      setSwitchingModel(true);
+      setErrorMsg('');
+      try {
+        const status = await invoke<AiManagedStatus>('ai_managed_select_model', {
+          modelFilename,
+        });
+        await syncManagedStatus(status);
+        notify(
+          'success',
+          `Model aktif diganti ke ${status.activeModelLabel || formatModelDisplayName(modelFilename)}.`,
+        );
+      } catch (err) {
+        setErrorMsg(formatInvokeError(err, 'Gagal mengganti model AI aktif.'));
+      } finally {
+        setSwitchingModel(false);
+      }
+    },
+    [notify, syncManagedStatus],
+  );
+
+  const handleConfirmDeleteModel = useCallback(async () => {
+    if (!isTauriRuntime() || !deleteModelTarget) return;
+    setDeletingModel(true);
+    setErrorMsg('');
+    try {
+      const prevUrl = managedStatus?.baseUrl;
+      const targetLabel = deleteModelTarget.label;
+      const res = await invoke<AiManagedUninstallResult>('ai_managed_delete_model', {
+        modelFilename: deleteModelTarget.filename,
+      });
+      await syncManagedStatus(res.status);
+      if (prevUrl && connectedUrl === prevUrl && !res.status.running) {
+        setConnectedUrl('');
+        setModels([]);
+        setSelectedModel('');
+      }
+      setDeleteModelTarget(null);
+      notify(
+        'success',
+        `Model "${targetLabel}" dihapus. Ruang penyimpanan dibebaskan: ${formatBytesId(res.freedBytes)}.`,
+      );
+    } catch (err) {
+      setErrorMsg(formatInvokeError(err, 'Gagal menghapus berkas model AI.'));
+    } finally {
+      setDeletingModel(false);
+    }
+  }, [connectedUrl, deleteModelTarget, managedStatus?.baseUrl, notify, syncManagedStatus]);
 
   const handleCancelInstall = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -785,19 +969,47 @@ export function LocalAiDrawer({
 
   const isManagedRunning = Boolean(managedStatus?.running);
   const isManagedInstalled = Boolean(managedStatus?.installed);
+  const isBinaryInstalled = Boolean(managedStatus?.binaryInstalled);
   const hasIncompleteDownload = Boolean(managedStatus?.hasIncompleteDownload);
   const isIntegrityOrCancelError =
     /sha-256|integritas|korup|dibatalkan|zip/i.test(installError) || !hasIncompleteDownload;
   const diskUsageLabel = formatBytesId(managedStatus?.diskUsageBytes ?? 0);
   const displayModelLabel = formatModelDisplayName(selectedModel);
   const managedModelLabel =
-    formatModelDisplayName(managedStatus?.modelName) || 'Qwen2.5 1.5B Lokal';
+    managedStatus?.activeModelLabel ||
+    formatModelDisplayName(managedStatus?.modelName) ||
+    'Qwen2.5 1.5B (Ringan)';
+  const presetCatalog = managedStatus?.presets?.length ? managedStatus.presets : FALLBACK_PRESETS;
+  const selectedInstallPreset =
+    presetCatalog.find((p) => p.id === selectedInstallPresetId) ?? presetCatalog[0];
+  const installedModels = [
+    ...presetCatalog
+      .filter((p) => p.installed)
+      .map((p) => ({
+        filename: p.filename,
+        label: p.label,
+        sizeBytes: p.sizeBytes,
+        isActive: p.isActive,
+      })),
+    ...(managedStatus?.customModels ?? []).map((c) => ({
+      filename: c.filename,
+      label: c.label,
+      sizeBytes: c.sizeBytes,
+      isActive: c.isActive,
+    })),
+  ];
+  const uninstalledPresets = presetCatalog.filter((p) => !p.installed);
+  const activeModelFilename =
+    managedStatus?.activeModelFilename ??
+    installedModels.find((m) => m.isActive)?.filename ??
+    installedModels[0]?.filename ??
+    '';
 
   return (
     <div
       className="fixed inset-0 z-50 flex justify-end bg-slate-900/25 backdrop-blur-[1px]"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !uninstallConfirmOpen) onClose();
+        if (e.target === e.currentTarget && !uninstallConfirmOpen && !deleteModelTarget) onClose();
       }}
     >
       <section
@@ -826,9 +1038,9 @@ export function LocalAiDrawer({
                 </span>
               </div>
               <p className="truncate text-xs text-[#475569]">
-                {connectedUrl && displayModelLabel
+                {connectedUrl && (displayModelLabel || managedStatus?.activeModelLabel)
                   ? isManagedRunning && connectedUrl === managedStatus?.baseUrl
-                    ? `AI Instan Aktif • ${displayModelLabel}`
+                    ? `AI Instan Aktif • ${managedStatus?.activeModelLabel || displayModelLabel}`
                     : `${activePresetMeta.label} • ${displayModelLabel}`
                   : 'Opsional • Berjalan di perangkat lokal'}
               </p>
@@ -948,9 +1160,67 @@ export function LocalAiDrawer({
                       Asisten AI Lokal Siap Pakai
                     </h3>
                     <p className="mt-0.5 text-xs text-[#475569]">
-                      Pasang mesin & model ringan otomatis tanpa perlu instalasi manual.
+                      Pilih model AI untuk dipasang otomatis atau impor berkas{' '}
+                      <code className="font-mono text-[#0F172A]">.gguf</code> dari komputer.
                     </p>
                   </div>
+                </div>
+
+                {!isBinaryInstalled && installedModels.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#99F6E4] bg-[#F0FDFA] p-3 text-xs text-[#0F766E]">
+                    <span>
+                      Model <strong className="font-semibold">{managedModelLabel}</strong> siap,
+                      tinggal unduh mesin <code className="font-mono">llama-server</code> (~24 MB).
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleManagedInstall('binary-only')}
+                      className={`${btnPrimary} px-3 py-1.5 text-xs`}
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Unduh Mesin (~24 MB)</span>
+                    </button>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-2">
+                  {presetCatalog.map((preset) => {
+                    const isSelected = selectedInstallPreset.id === preset.id;
+                    const isDefault = preset.id === 'qwen2.5-1.5b';
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setSelectedInstallPresetId(preset.id)}
+                        className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none ${
+                          isSelected
+                            ? 'border-[#0F766E] bg-[#F0FDFA]/50 ring-1 ring-[#0F766E]/25'
+                            : 'border-[#E2E8F0] bg-white hover:border-[#CBD5E1]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-semibold text-[#0F172A]">
+                              {preset.label}
+                            </span>
+                            {isDefault && (
+                              <span className="rounded-full border border-[#99F6E4] bg-[#F0FDFA] px-2 py-0.5 text-[10px] font-semibold text-[#0F766E]">
+                                Direkomendasikan
+                              </span>
+                            )}
+                            {preset.hasIncompleteDownload && (
+                              <span className="rounded-full border border-[#FDE68A] bg-[#FFFBEB] px-2 py-0.5 text-[10px] font-semibold text-[#92400E]">
+                                Unduhan Tertunda
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <span className="shrink-0 rounded-full border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-0.5 text-[10px] font-medium text-[#334155]">
+                          {preset.minRamGb} GB RAM • {formatApproxSizeGb(preset.approxSizeMb)}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {installError && (
@@ -977,8 +1247,8 @@ export function LocalAiDrawer({
                       >
                         <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>
-                          {hasIncompleteDownload && !isIntegrityOrCancelError
-                            ? 'Lanjutkan Unduhan AI'
+                          {selectedInstallPreset.hasIncompleteDownload && !isIntegrityOrCancelError
+                            ? 'Lanjutkan Unduhan'
                             : 'Coba Unduh Ulang'}
                         </span>
                       </button>
@@ -986,13 +1256,13 @@ export function LocalAiDrawer({
                   </div>
                 )}
 
-                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-stretch">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   {!installError && (
                     <button
                       type="button"
-                      disabled={startingRuntime}
+                      disabled={startingRuntime || importingModel}
                       onClick={() => void handleManagedInstall()}
-                      className={`${btnPrimary} shrink-0 px-4 py-2.5 text-xs sm:self-center`}
+                      className={`${btnPrimary} px-4 py-2 text-xs`}
                     >
                       {startingRuntime ? (
                         <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -1002,27 +1272,39 @@ export function LocalAiDrawer({
                       <span>
                         {startingRuntime
                           ? 'Menyalakan AI...'
-                          : hasIncompleteDownload
-                            ? 'Lanjutkan Unduhan AI'
-                            : 'Unduh & Aktifkan AI Lokal'}
+                          : selectedInstallPreset.hasIncompleteDownload
+                            ? 'Lanjutkan Unduhan'
+                            : 'Unduh & Aktifkan Model Terpilih'}
                       </span>
                     </button>
                   )}
 
-                  <div className="flex-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-[11px] leading-relaxed text-[#334155]">
-                    {hasIncompleteDownload
-                      ? `Progres unduhan sebelumnya masih tersimpan (${diskUsageLabel}) dan akan diteruskan tanpa mengulang dari awal.`
-                      : 'Unduh sekali ~1,1 GB, setelah itu 100% offline tanpa internet. Minimal RAM 4 GB dan ruang penyimpanan kosong ±1,5 GB.'}
-                  </div>
+                  <button
+                    type="button"
+                    disabled={importingModel || startingRuntime}
+                    onClick={() => void handleImportLocalModel()}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-[#0F766E] transition hover:bg-[#F0FDFA] disabled:opacity-50"
+                  >
+                    {importingModel ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {importingModel
+                        ? 'Mengimpor .gguf...'
+                        : 'Impor file .gguf dari komputer'}
+                    </span>
+                  </button>
                 </div>
               </div>
             ) : (
-              /* Status Terpasang & Penghemat Ruang Penyimpanan */
+              /* Status Terpasang & Manajemen Multi-Model */
               <div className="space-y-3 rounded-xl border border-[#E2E8F0] bg-white p-4 shadow-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
                     <span
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
                         isManagedRunning
                           ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#047857]'
                           : 'border-[#99F6E4] bg-[#F0FDFA] text-[#0F766E]'
@@ -1046,53 +1328,197 @@ export function LocalAiDrawer({
                   </span>
                 </div>
 
-                {!isManagedRunning && (
-                  <p className="text-[11px] leading-relaxed text-[#475569]">
-                    Mesin dan model AI lokal sudah terpasang di perangkat. Tekan{' '}
-                    <strong className="font-semibold text-[#0F172A]">Nyalakan AI</strong> untuk
-                    mulai menggunakan asisten.
-                  </p>
+                {/* Kontrol Nyala/Mati & Pilihan Model Aktif */}
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-12 sm:items-end">
+                  <div className="sm:col-span-8">
+                    <label htmlFor="managed-active-model" className={labelCls}>
+                      Model Aktif
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <select
+                        id="managed-active-model"
+                        value={activeModelFilename}
+                        disabled={switchingModel || installedModels.length === 0}
+                        onChange={(e) => void handleSelectActiveModel(e.target.value)}
+                        className={`${inputCls} py-1.5 text-xs disabled:bg-slate-100`}
+                      >
+                        {installedModels.map((m) => (
+                          <option key={m.filename} value={m.filename}>
+                            {m.label} ({formatBytesId(m.sizeBytes)})
+                          </option>
+                        ))}
+                      </select>
+                      {switchingModel && (
+                        <Loader2
+                          className="h-4 w-4 shrink-0 animate-spin text-[#0F766E]"
+                          aria-label="Mengganti model aktif"
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="sm:col-span-4 sm:flex sm:justify-end">
+                    {isManagedRunning ? (
+                      <button
+                        type="button"
+                        disabled={stoppingRuntime || switchingModel}
+                        onClick={() => void handleStopManaged()}
+                        className={`${btnSecondary} w-full justify-center px-3 py-1.5 text-xs sm:w-auto`}
+                      >
+                        {stoppingRuntime ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <PowerOff className="h-3.5 w-3.5 text-[#475569]" aria-hidden="true" />
+                        )}
+                        <span>{stoppingRuntime ? 'Mematikan...' : 'Matikan AI'}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={startingRuntime || switchingModel}
+                        onClick={() => void handleStartManaged()}
+                        className={`${btnPrimary} w-full justify-center px-3 py-1.5 text-xs sm:w-auto`}
+                      >
+                        {startingRuntime ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>{startingRuntime ? 'Menyalakan...' : 'Nyalakan AI'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Kelola Penyimpanan Per Model */}
+                {installedModels.length > 0 && (
+                  <div className="space-y-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
+                    <p className="text-[11px] font-semibold text-[#475569]">
+                      Model Terpasang di Perangkat ({installedModels.length})
+                    </p>
+                    <div className="divide-y divide-[#E2E8F0]">
+                      {installedModels.map((m) => (
+                        <div
+                          key={m.filename}
+                          className="flex items-center justify-between gap-2 py-1.5 first:pt-0.5 last:pb-0.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-xs font-medium text-[#0F172A]">
+                                {m.label}
+                              </span>
+                              {m.isActive && (
+                                <span className="rounded-full border border-[#99F6E4] bg-[#F0FDFA] px-1.5 py-0.5 text-[10px] font-semibold text-[#0F766E]">
+                                  Aktif
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-[#64748B]">
+                              Ukuran: {formatBytesId(m.sizeBytes)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={deletingModel || switchingModel || uninstalling}
+                            onClick={() => setDeleteModelTarget(m)}
+                            aria-label={`Hapus model ${m.label}`}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#FECACA] bg-white px-2 py-1 text-[11px] font-medium text-[#B91C1C] transition hover:bg-[#FEF2F2] disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            <span>Hapus</span>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 )}
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  {isManagedRunning ? (
-                    <button
-                      type="button"
-                      disabled={stoppingRuntime}
-                      onClick={() => void handleStopManaged()}
-                      className={`${btnSecondary} px-3 py-1.5 text-xs`}
-                    >
-                      {stoppingRuntime ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <PowerOff className="h-3.5 w-3.5 text-[#475569]" aria-hidden="true" />
-                      )}
-                      <span>{stoppingRuntime ? 'Mematikan...' : 'Matikan AI'}</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={startingRuntime}
-                      onClick={() => void handleStartManaged()}
-                      className={`${btnPrimary} px-3 py-1.5 text-xs`}
-                    >
-                      {startingRuntime ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Power className="h-3.5 w-3.5" aria-hidden="true" />
-                      )}
-                      <span>{startingRuntime ? 'Menyalakan...' : 'Nyalakan AI'}</span>
-                    </button>
-                  )}
-
+                {/* Tambah Model Lain (Terlipat Ringkas) */}
+                <div className="rounded-lg border border-[#E2E8F0] bg-white">
                   <button
                     type="button"
-                    disabled={uninstalling || startingRuntime || stoppingRuntime}
-                    onClick={() => setUninstallConfirmOpen(true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-1.5 text-xs font-medium text-[#B91C1C] transition hover:bg-[#FEE2E2] focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:outline-none disabled:opacity-50"
+                    aria-expanded={addModelsExpanded}
+                    onClick={() => setAddModelsExpanded((v) => !v)}
+                    className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-semibold text-[#334155] transition hover:bg-[#F8FAFC]"
                   >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Hapus File AI (~{diskUsageLabel})</span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <Plus className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                      <span>Tambah Model Lain</span>
+                    </span>
+                    {addModelsExpanded ? (
+                      <ChevronUp className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
+                    )}
+                  </button>
+
+                  {addModelsExpanded && (
+                    <div className="space-y-2 border-t border-[#E2E8F0] p-3">
+                      {uninstalledPresets.length === 0 ? (
+                        <p className="text-[11px] text-[#475569]">
+                          Semua model preset sudah terpasang di perangkat.
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {uninstalledPresets.map((preset) => (
+                            <div
+                              key={preset.id}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-2"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate text-xs font-medium text-[#0F172A]">
+                                  {preset.label}
+                                </p>
+                                <p className="text-[10px] text-[#64748B]">
+                                  {preset.minRamGb} GB RAM • {formatApproxSizeGb(preset.approxSizeMb)}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={installing || importingModel}
+                                onClick={() => void handleManagedInstall(preset.id)}
+                                className={`${btnSecondary} shrink-0 px-2.5 py-1 text-[11px]`}
+                              >
+                                <Download className="h-3 w-3 text-[#0F766E]" aria-hidden="true" />
+                                <span>
+                                  {preset.hasIncompleteDownload ? 'Lanjutkan' : 'Unduh'}
+                                </span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          disabled={importingModel || installing}
+                          onClick={() => void handleImportLocalModel()}
+                          className={`${btnSecondary} w-full justify-center px-3 py-1.5 text-xs`}
+                        >
+                          {importingModel ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <FolderOpen className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                          )}
+                          <span>
+                            {importingModel ? 'Mengimpor .gguf...' : 'Impor file .gguf Lokal'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex justify-end pt-0.5">
+                  <button
+                    type="button"
+                    disabled={uninstalling || startingRuntime || stoppingRuntime || switchingModel}
+                    onClick={() => setUninstallConfirmOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[#B91C1C] transition hover:bg-[#FEF2F2] disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    <span>Hapus Semua File AI (~{diskUsageLabel})</span>
                   </button>
                 </div>
               </div>
@@ -1484,13 +1910,60 @@ export function LocalAiDrawer({
         </form>
       </section>
 
+      {/* Dialog Konfirmasi Hapus Model Satuan */}
+      <Modal
+        open={deleteModelTarget !== null}
+        onClose={() => {
+          if (!deletingModel) setDeleteModelTarget(null);
+        }}
+        title="Hapus Model AI Ini?"
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-4">
+          <p className="text-xs leading-relaxed text-[#334155]">
+            Model <strong className="text-[#0F172A]">{deleteModelTarget?.label}</strong> akan
+            dihapus dari perangkat untuk membebaskan sekitar{' '}
+            <strong>~{formatBytesId(deleteModelTarget?.sizeBytes ?? 0)}</strong>. Mesin{' '}
+            <code className="font-mono text-[#0F172A]">llama-server</code> dan model lain tetap
+            tersimpan.
+          </p>
+          <div className="rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] px-3.5 py-2.5 text-xs leading-relaxed text-[#065F46]">
+            Data siswa, dokumen RPL, catatan konseling, asesmen, dan brankas keamanan BK Anda{' '}
+            <strong>tidak akan terhapus</strong>.
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={deletingModel}
+              onClick={() => setDeleteModelTarget(null)}
+              className={btnSecondary}
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={deletingModel}
+              onClick={() => void handleConfirmDeleteModel()}
+              className={btnDanger}
+            >
+              {deletingModel ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+              )}
+              <span>{deletingModel ? 'Menghapus...' : 'Ya, Hapus Model'}</span>
+            </button>
+          </div>
+        </div>
+      </Modal>
+
       {/* Dialog Konfirmasi Hapus File AI */}
       <Modal
         open={uninstallConfirmOpen}
         onClose={() => {
           if (!uninstalling) setUninstallConfirmOpen(false);
         }}
-        title="Hapus File AI Lokal?"
+        title="Hapus Semua File AI Lokal?"
         maxWidthClass="max-w-md"
       >
         <div className="space-y-4">

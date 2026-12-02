@@ -55,7 +55,8 @@ mod commands {
     };
     use crate::local_ai_manager::{
         AiManagedProcessState, AiManagedStatus, AiManagedUninstallResult,
-        cancel_managed_install_in_dir, get_managed_status_in_dir, install_managed_runtime_in_dir,
+        cancel_managed_install_in_dir, delete_managed_model_in_dir, get_managed_status_in_dir,
+        import_local_model_in_dir, install_managed_runtime_in_dir, select_managed_model_in_dir,
         start_managed_runtime_in_dir, stop_managed_runtime_in_dir, uninstall_managed_runtime_in_dir,
     };
 
@@ -675,10 +676,11 @@ mod commands {
         app: AppHandle,
         state: State<'_, DbState>,
         proc_state: State<'_, AiManagedProcessState>,
+        model_id: Option<String>,
     ) -> Result<AiManagedStatus, String> {
         let app_dir = resolve_app_data_dir(&app)?;
         let app_for_emit = app.clone();
-        install_managed_runtime_in_dir(&state, &proc_state, &app_dir, move |progress| {
+        install_managed_runtime_in_dir(&state, &proc_state, &app_dir, model_id, move |progress| {
             let _ = app_for_emit.emit("ai-runtime-progress", progress);
         })
         .await
@@ -722,6 +724,39 @@ mod commands {
     ) -> Result<AiManagedUninstallResult, String> {
         let app_dir = resolve_app_data_dir(&app)?;
         uninstall_managed_runtime_in_dir(&state, &proc_state, &app_dir)
+    }
+
+    #[tauri::command]
+    pub async fn ai_managed_select_model(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
+        model_filename: String,
+    ) -> Result<AiManagedStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        select_managed_model_in_dir(&state, &proc_state, &app_dir, model_filename).await
+    }
+
+    #[tauri::command]
+    pub fn ai_managed_delete_model(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
+        model_filename: String,
+    ) -> Result<AiManagedUninstallResult, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        delete_managed_model_in_dir(&state, &proc_state, &app_dir, model_filename)
+    }
+
+    #[tauri::command]
+    pub async fn ai_managed_import_local_model(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
+        source_path: String,
+    ) -> Result<AiManagedStatus, String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        import_local_model_in_dir(&state, &proc_state, &app_dir, source_path).await
     }
 }
 
@@ -884,6 +919,9 @@ pub fn run() {
             commands::ai_managed_start,
             commands::ai_managed_stop,
             commands::ai_managed_uninstall,
+            commands::ai_managed_select_model,
+            commands::ai_managed_delete_model,
+            commands::ai_managed_import_local_model,
         ])
         .build(tauri::generate_context!())
     {

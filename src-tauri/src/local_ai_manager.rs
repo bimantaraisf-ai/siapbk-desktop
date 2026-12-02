@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read as _, Write as _};
+use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, RANGE};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 use zip::ZipArchive;
@@ -29,9 +29,54 @@ pub const QWEN_MODEL_URL: &str =
 pub const QWEN_MODEL_SHA256: &str =
     "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e";
 
+const DEFAULT_MODEL_ID: &str = "qwen2.5-1.5b";
+pub const BINARY_ONLY_MODEL_ID: &str = "binary-only";
 const DEFAULT_MODEL_FILENAME: &str = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
 pub const DEFAULT_MODEL_DISPLAY_NAME: &str = "Qwen2.5 1.5B Lokal";
 const LLAMA_ARCHIVE_FILENAME: &str = "llama-b12927-bin-win-cpu-x64.zip";
+const CONFIG_FILENAME: &str = "config.json";
+const GGUF_MAGIC: [u8; 4] = [0x47, 0x47, 0x55, 0x46];
+
+#[derive(Clone, Copy, Debug)]
+pub struct ModelPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub filename: &'static str,
+    pub url: &'static str,
+    pub sha256: &'static str,
+    pub min_ram_gb: u32,
+    pub approx_size_mb: u32,
+}
+
+pub const MODEL_PRESETS: [ModelPreset; 3] = [
+    ModelPreset {
+        id: "qwen2.5-1.5b",
+        label: "Qwen2.5 1.5B (Ringan)",
+        filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        sha256: "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+        min_ram_gb: 4,
+        approx_size_mb: 1120,
+    },
+    ModelPreset {
+        id: "qwen2.5-3b",
+        label: "Qwen2.5 3B (Lebih Cerdas)",
+        filename: "qwen2.5-3b-instruct-q4_k_m.gguf",
+        url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+        sha256: "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+        min_ram_gb: 8,
+        approx_size_mb: 2048,
+    },
+    ModelPreset {
+        id: "llama3.2-3b",
+        label: "Llama 3.2 3B (Alternatif)",
+        filename: "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+        sha256: "6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff",
+        min_ram_gb: 8,
+        approx_size_mb: 2048,
+    },
+];
 const PREFERRED_PORT: u16 = 8080;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -47,11 +92,14 @@ const SERVER_BIN_NAME: &str = "llama-server";
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+type ActiveProcessInfo = (u16, Option<String>, Option<String>);
+
 #[derive(Default)]
 struct ManagedProcessSlot {
     child: Option<Child>,
     port: Option<u16>,
     model_name: Option<String>,
+    model_filename: Option<String>,
     session_api_key: Option<Zeroizing<String>>,
     #[cfg(test)]
     test_active: bool,
@@ -61,6 +109,7 @@ struct ManagedProcessSlot {
 struct InstallTrackingState {
     last_progress: Option<AiRuntimeProgress>,
     last_install_error: Option<String>,
+    installing_model_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -85,6 +134,7 @@ impl AiManagedProcessInner {
         }
         guard.port = None;
         guard.model_name = None;
+        guard.model_filename = None;
         guard.session_api_key = None;
         #[cfg(test)]
         {
@@ -114,7 +164,7 @@ impl AiManagedProcessState {
         self.inner.stop_sync()
     }
 
-    fn active_process_info(&self) -> Result<Option<(u16, Option<String>)>, String> {
+    fn active_process_info(&self) -> Result<Option<ActiveProcessInfo>, String> {
         let mut guard = self
             .inner
             .process
@@ -140,10 +190,13 @@ impl AiManagedProcessState {
             guard.child = None;
             guard.port = None;
             guard.model_name = None;
+            guard.model_filename = None;
             guard.session_api_key = None;
             return Ok(None);
         }
-        Ok(guard.port.map(|p| (p, guard.model_name.clone())))
+        Ok(guard
+            .port
+            .map(|p| (p, guard.model_name.clone(), guard.model_filename.clone())))
     }
 
     pub(crate) fn session_api_key_for_url(
@@ -171,6 +224,7 @@ impl AiManagedProcessState {
             guard.child = None;
             guard.port = None;
             guard.model_name = None;
+            guard.model_filename = None;
             guard.session_api_key = None;
             return None;
         }
@@ -199,12 +253,26 @@ impl AiManagedProcessState {
         }
     }
 
-    fn install_tracking_snapshot(&self) -> (Option<AiRuntimeProgress>, Option<String>) {
+    fn set_installing_model_id(&self, model_id: Option<String>) {
+        if let Ok(mut guard) = self.inner.install_tracking.lock() {
+            guard.installing_model_id = model_id;
+        }
+    }
+
+    fn install_tracking_snapshot(
+        &self,
+    ) -> (Option<AiRuntimeProgress>, Option<String>, Option<String>) {
         self.inner
             .install_tracking
             .lock()
-            .map(|g| (g.last_progress.clone(), g.last_install_error.clone()))
-            .unwrap_or((None, None))
+            .map(|g| {
+                (
+                    g.last_progress.clone(),
+                    g.last_install_error.clone(),
+                    g.installing_model_id.clone(),
+                )
+            })
+            .unwrap_or((None, None, None))
     }
 
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
@@ -218,27 +286,67 @@ impl AiManagedProcessState {
         guard.session_api_key = Some(Zeroizing::new(api_key.to_string()));
         guard.test_active = true;
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_running_model(&self, port: u16, filename: &str) {
+        let mut guard = self.inner.process.lock().unwrap();
+        guard.port = Some(port);
+        guard.model_filename = Some(filename.to_string());
+        guard.model_name = Some(format_model_display_name(filename));
+        guard.session_api_key = Some(Zeroizing::new("test-key".to_string()));
+        guard.test_active = true;
+    }
 }
 
 struct InstallGuard(AiManagedProcessState);
 impl Drop for InstallGuard {
     fn drop(&mut self) {
+        self.0.set_installing_model_id(None);
         self.0.inner.installing.store(false, Ordering::SeqCst);
     }
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AiPresetStatus {
+    pub id: String,
+    pub label: String,
+    pub filename: String,
+    pub min_ram_gb: u32,
+    pub approx_size_mb: u32,
+    pub installed: bool,
+    pub has_incomplete_download: bool,
+    pub size_bytes: u64,
+    pub is_active: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiCustomModelStatus {
+    pub filename: String,
+    pub label: String,
+    pub size_bytes: u64,
+    pub is_active: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AiManagedStatus {
     pub installed: bool,
+    pub binary_installed: bool,
     pub running: bool,
     pub base_url: Option<String>,
     pub model_name: Option<String>,
+    pub active_model_filename: Option<String>,
+    pub active_model_label: Option<String>,
     pub disk_usage_bytes: u64,
     pub has_incomplete_download: bool,
     pub installing: bool,
+    pub installing_model_id: Option<String>,
     pub last_progress: Option<AiRuntimeProgress>,
     pub last_install_error: Option<String>,
+    pub presets: Vec<AiPresetStatus>,
+    pub custom_models: Vec<AiCustomModelStatus>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -258,10 +366,17 @@ pub struct AiManagedUninstallResult {
     pub status: AiManagedStatus,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AiRuntimeConfig {
+    active_model_filename: Option<String>,
+}
+
 pub struct RuntimePaths {
     pub root_dir: PathBuf,
     pub bin_dir: PathBuf,
     pub models_dir: PathBuf,
+    pub config_path: PathBuf,
 }
 
 impl RuntimePaths {
@@ -270,6 +385,7 @@ impl RuntimePaths {
         Self {
             bin_dir: root_dir.join("bin"),
             models_dir: root_dir.join("models"),
+            config_path: root_dir.join(CONFIG_FILENAME),
             root_dir,
         }
     }
@@ -306,6 +422,121 @@ fn find_server_binary_in(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+pub fn find_preset_by_id(id: &str) -> Option<&'static ModelPreset> {
+    let trimmed = id.trim();
+    MODEL_PRESETS
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(trimmed))
+}
+
+pub fn find_preset_by_filename(filename: &str) -> Option<&'static ModelPreset> {
+    let base = filename.trim().rsplit(['\\', '/']).next().unwrap_or("").trim();
+    MODEL_PRESETS
+        .iter()
+        .find(|p| p.filename.eq_ignore_ascii_case(base))
+}
+
+pub fn label_for_model_filename(raw: &str) -> String {
+    let base = raw.trim().rsplit(['\\', '/']).next().unwrap_or("").trim();
+    if let Some(preset) = find_preset_by_filename(base) {
+        return preset.label.to_string();
+    }
+    format_model_display_name(base)
+}
+
+pub fn validate_model_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+    {
+        return Err("Nama berkas model tidak valid atau mengandung karakter terlarang.".to_string());
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err("Nama berkas model harus berupa nama berkas tunggal tanpa path direktori.".to_string());
+        }
+    }
+    if trimmed.len() <= 5 || !trimmed[trimmed.len() - 5..].eq_ignore_ascii_case(".gguf") {
+        return Err("Berkas model wajib berekstensi .gguf.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_import_filename(source_path: &Path) -> Result<String, String> {
+    let raw_str = source_path.to_string_lossy();
+    let base = raw_str.trim().rsplit(['\\', '/']).next().unwrap_or("").trim();
+    if base.is_empty() || base == "." || base == ".." || base.contains("..") {
+        return Err("Nama berkas .gguf sumber tidak valid.".to_string());
+    }
+    if base.len() <= 5 || !base[base.len() - 5..].eq_ignore_ascii_case(".gguf") {
+        return Err("Hanya berkas model berekstensi .gguf yang dapat diimpor.".to_string());
+    }
+    let sanitized: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ' | '(' | ')') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let validated = validate_model_filename(&sanitized)?;
+    if find_preset_by_filename(&validated).is_some() {
+        return Err(
+            "Nama berkas bentrok dengan preset model resmi. Ubah nama berkas .gguf Anda terlebih dahulu."
+                .to_string(),
+        );
+    }
+    Ok(validated)
+}
+
+fn read_runtime_config(paths: &RuntimePaths) -> AiRuntimeConfig {
+    let Ok(raw) = fs::read_to_string(&paths.config_path) else {
+        return AiRuntimeConfig::default();
+    };
+    let mut cfg: AiRuntimeConfig = serde_json::from_str(&raw).unwrap_or_default();
+    if let Some(ref name) = cfg.active_model_filename
+        && validate_model_filename(name).is_err()
+    {
+        cfg.active_model_filename = None;
+    }
+    cfg
+}
+
+fn write_runtime_config_atomic(paths: &RuntimePaths, cfg: &AiRuntimeConfig) -> Result<(), String> {
+    fs::create_dir_all(&paths.root_dir)
+        .map_err(|err| format!("Gagal menyiapkan direktori konfigurasi AI: {err}"))?;
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|err| format!("Gagal menyerialisasi konfigurasi AI: {err}"))?;
+    let tmp_path = paths.root_dir.join("config.json.tmp");
+    {
+        let mut f = File::create(&tmp_path)
+            .map_err(|err| format!("Gagal membuat berkas konfigurasi AI sementara: {err}"))?;
+        f.write_all(json.as_bytes())
+            .map_err(|err| format!("Gagal menulis konfigurasi AI: {err}"))?;
+        f.sync_all()
+            .map_err(|err| format!("Gagal menyinkronkan konfigurasi AI: {err}"))?;
+    }
+    fs::rename(&tmp_path, &paths.config_path)
+        .map_err(|err| format!("Gagal menyimpan konfigurasi AI: {err}"))?;
+    Ok(())
+}
+
+fn save_active_model_filename(paths: &RuntimePaths, filename: Option<String>) -> Result<(), String> {
+    let mut cfg = read_runtime_config(paths);
+    cfg.active_model_filename = filename;
+    write_runtime_config_atomic(paths, &cfg)
+}
+
 pub fn format_model_display_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -331,30 +562,63 @@ pub fn format_model_display_name(raw: &str) -> String {
     {
         return DEFAULT_MODEL_DISPLAY_NAME.to_string();
     }
+    if let Some(preset) = find_preset_by_filename(base) {
+        return preset.label.to_string();
+    }
     without_gguf.to_string()
 }
 
-fn find_installed_model(models_dir: &Path) -> Option<PathBuf> {
+fn list_installed_gguf_files(models_dir: &Path) -> Vec<(String, PathBuf, u64)> {
     if !models_dir.is_dir() {
-        return None;
+        return Vec::new();
     }
-    let preferred = models_dir.join(DEFAULT_MODEL_FILENAME);
-    if is_valid_nonempty_file(&preferred) {
-        return Some(preferred);
-    }
-    let entries = fs::read_dir(models_dir).ok()?;
+    let Ok(entries) = fs::read_dir(models_dir) else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if is_valid_nonempty_file(&path)
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && meta.len() > 0
             && path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
         {
-            return Some(path);
+            list.push((name.to_string(), path, meta.len()));
         }
     }
-    None
+    list.sort_by_key(|a| a.0.to_ascii_lowercase());
+    list
+}
+
+fn find_fallback_model(models_dir: &Path) -> Option<(String, PathBuf)> {
+    if !models_dir.is_dir() {
+        return None;
+    }
+    for preset in MODEL_PRESETS {
+        let candidate = models_dir.join(preset.filename);
+        if is_valid_nonempty_file(&candidate) {
+            return Some((preset.filename.to_string(), candidate));
+        }
+    }
+    list_installed_gguf_files(models_dir)
+        .into_iter()
+        .next()
+        .map(|(name, path, _)| (name, path))
+}
+
+fn resolve_active_model(paths: &RuntimePaths) -> Option<(String, PathBuf)> {
+    let cfg = read_runtime_config(paths);
+    if let Some(ref configured) = cfg.active_model_filename {
+        let candidate = paths.models_dir.join(configured);
+        if is_valid_nonempty_file(&candidate) {
+            return Some((configured.clone(), candidate));
+        }
+    }
+    find_fallback_model(&paths.models_dir)
 }
 
 fn scan_dir_usage_and_part(dir: &Path) -> (u64, bool) {
@@ -954,57 +1218,150 @@ pub fn get_managed_status_in_dir(
     ensure_db_unlocked(db_state)?;
     let paths = RuntimePaths::from_app_dir(app_dir);
     let bin_exists = find_server_binary_in(&paths.bin_dir).is_some();
-    let model_path = find_installed_model(&paths.models_dir);
+    let installed_files = list_installed_gguf_files(&paths.models_dir);
+    let resolved_active = resolve_active_model(&paths);
     let (disk_usage_bytes, has_incomplete_download) = scan_dir_usage_and_part(&paths.root_dir);
 
     let active = proc_state.active_process_info()?;
     let running = active.is_some();
-    let base_url = active.as_ref().map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
-    let model_name = active
-        .and_then(|(_, m)| m)
+    let base_url = active.as_ref().map(|(port, _, _)| format!("http://127.0.0.1:{port}/v1"));
+
+    let active_model_filename = active
+        .as_ref()
+        .and_then(|(_, _, fname)| fname.clone())
+        .or_else(|| resolved_active.as_ref().map(|(fname, _)| fname.clone()));
+
+    let active_model_label = active_model_filename
+        .as_deref()
+        .map(label_for_model_filename)
+        .filter(|s| !s.is_empty())
         .or_else(|| {
-            model_path
+            active
                 .as_ref()
-                .and_then(|p| p.to_str())
-                .map(ToString::to_string)
-        })
-        .map(|raw| format_model_display_name(&raw))
+                .and_then(|(_, m, _)| m.as_deref())
+                .map(format_model_display_name)
+                .filter(|s| !s.is_empty())
+        });
+
+    let model_name = active
+        .and_then(|(_, m, _)| m)
+        .or_else(|| active_model_filename.as_deref().map(format_model_display_name))
         .filter(|name| !name.is_empty());
+
+    let presets = MODEL_PRESETS
+        .iter()
+        .map(|preset| {
+            let found = installed_files
+                .iter()
+                .find(|(name, _, _)| name.eq_ignore_ascii_case(preset.filename));
+            let part_path = temp_part_path(&paths.models_dir.join(preset.filename));
+            let is_active = active_model_filename
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(preset.filename));
+            AiPresetStatus {
+                id: preset.id.to_string(),
+                label: preset.label.to_string(),
+                filename: preset.filename.to_string(),
+                min_ram_gb: preset.min_ram_gb,
+                approx_size_mb: preset.approx_size_mb,
+                installed: found.is_some(),
+                has_incomplete_download: is_valid_nonempty_file(&part_path),
+                size_bytes: found.map(|(_, _, sz)| *sz).unwrap_or(0),
+                is_active,
+            }
+        })
+        .collect();
+
+    let custom_models = installed_files
+        .iter()
+        .filter(|(name, _, _)| find_preset_by_filename(name).is_none())
+        .map(|(name, _, sz)| AiCustomModelStatus {
+            filename: name.clone(),
+            label: format_model_display_name(name),
+            size_bytes: *sz,
+            is_active: active_model_filename
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(name)),
+        })
+        .collect();
+
     let installing = proc_state.is_installing();
-    let (last_progress, last_install_error) = proc_state.install_tracking_snapshot();
+    let (last_progress, last_install_error, installing_model_id) =
+        proc_state.install_tracking_snapshot();
 
     Ok(AiManagedStatus {
-        installed: bin_exists && model_path.is_some(),
+        installed: bin_exists && resolved_active.is_some(),
+        binary_installed: bin_exists,
         running,
         base_url,
         model_name,
+        active_model_filename,
+        active_model_label,
         disk_usage_bytes,
         has_incomplete_download,
         installing,
+        installing_model_id: if installing { installing_model_id } else { None },
         last_progress,
         last_install_error,
+        presets,
+        custom_models,
     })
 }
 
 #[derive(Clone)]
+struct ModelInstallSpec {
+    filename: String,
+    label: String,
+    urls: Vec<String>,
+    sha256: String,
+}
+
+#[derive(Clone)]
 struct InstallSources {
+    tracking_id: String,
     llama_urls: Vec<String>,
     llama_sha256: String,
-    model_urls: Vec<String>,
-    model_sha256: String,
+    model: Option<ModelInstallSpec>,
 }
 
 impl InstallSources {
-    fn production() -> Self {
-        Self {
-            llama_urls: LLAMA_SERVER_WINDOWS_URLS
-                .iter()
-                .map(|u| (*u).to_string())
-                .collect(),
-            llama_sha256: LLAMA_SERVER_ZIP_SHA256.to_string(),
-            model_urls: vec![QWEN_MODEL_URL.to_string()],
-            model_sha256: QWEN_MODEL_SHA256.to_string(),
+    fn from_model_id(model_id: Option<&str>) -> Result<Self, String> {
+        let llama_urls = LLAMA_SERVER_WINDOWS_URLS
+            .iter()
+            .map(|u| (*u).to_string())
+            .collect();
+        let llama_sha256 = LLAMA_SERVER_ZIP_SHA256.to_string();
+
+        let requested = model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_MODEL_ID);
+
+        if requested.eq_ignore_ascii_case(BINARY_ONLY_MODEL_ID)
+            || requested.eq_ignore_ascii_case("binary_only")
+        {
+            return Ok(Self {
+                tracking_id: BINARY_ONLY_MODEL_ID.to_string(),
+                llama_urls,
+                llama_sha256,
+                model: None,
+            });
         }
+
+        let preset = find_preset_by_id(requested)
+            .ok_or_else(|| format!("Preset model AI '{requested}' tidak dikenal."))?;
+
+        Ok(Self {
+            tracking_id: preset.id.to_string(),
+            llama_urls,
+            llama_sha256,
+            model: Some(ModelInstallSpec {
+                filename: preset.filename.to_string(),
+                label: preset.label.to_string(),
+                urls: vec![preset.url.to_string()],
+                sha256: preset.sha256.to_string(),
+            }),
+        })
     }
 }
 
@@ -1069,22 +1426,26 @@ where
         }
     }
 
-    let model_dest = paths.models_dir.join(DEFAULT_MODEL_FILENAME);
-    if !is_valid_nonempty_file(&model_dest) {
-        let model_refs: Vec<&str> = sources.model_urls.iter().map(String::as_str).collect();
-        download_with_fallback_inner(
-            &client,
-            &model_refs,
-            DownloadSpec {
-                dest_path: &model_dest,
-                expected_sha256: &sources.model_sha256,
-                stage: "downloading_model",
-                label: "model Qwen2.5-1.5B (Q4_K_M)",
-            },
-            &proc_state.inner.cancel_install,
-            &mut emit,
-        )
-        .await?;
+    if let Some(ref model) = sources.model {
+        let model_dest = paths.models_dir.join(&model.filename);
+        if !is_valid_nonempty_file(&model_dest) {
+            let model_refs: Vec<&str> = model.urls.iter().map(String::as_str).collect();
+            download_with_fallback_inner(
+                &client,
+                &model_refs,
+                DownloadSpec {
+                    dest_path: &model_dest,
+                    expected_sha256: &model.sha256,
+                    stage: "downloading_model",
+                    label: &model.label,
+                },
+                &proc_state.inner.cancel_install,
+                &mut emit,
+            )
+            .await?;
+        }
+        save_active_model_filename(&paths, Some(model.filename.clone()))
+            .map_err(DownloadFailure::NetworkOrIo)?;
     }
 
     Ok(())
@@ -1104,12 +1465,23 @@ where
     if proc_state.is_installing() {
         return get_managed_status_in_dir(db_state, proc_state, app_dir).map(|s| (s, None));
     }
-    if proc_state.active_process_info()?.is_some() {
-        return Err(
-            "Hentikan server AI lokal terlebih dahulu sebelum memasang atau memperbarui runtime."
-                .to_string(),
-        );
+
+    let paths = RuntimePaths::from_app_dir(app_dir);
+    let bin_ready = find_server_binary_in(&paths.bin_dir).is_some();
+    if let Some((_, _, active_fname)) = proc_state.active_process_info()? {
+        let installing_running_target = sources.model.as_ref().is_some_and(|m| {
+            active_fname
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&m.filename))
+        });
+        if !bin_ready || installing_running_target {
+            return Err(
+                "Hentikan server AI lokal terlebih dahulu sebelum memasang atau memperbarui runtime."
+                    .to_string(),
+            );
+        }
     }
+
     if proc_state
         .inner
         .installing
@@ -1118,22 +1490,32 @@ where
     {
         return get_managed_status_in_dir(db_state, proc_state, app_dir).map(|s| (s, None));
     }
+    proc_state.set_installing_model_id(Some(sources.tracking_id.clone()));
     let install_guard = InstallGuard(proc_state.clone());
 
-    let paths = RuntimePaths::from_app_dir(app_dir);
     fs::create_dir_all(&paths.bin_dir)
         .map_err(|err| format!("Gagal menyiapkan folder bin runtime AI: {err}"))?;
     fs::create_dir_all(&paths.models_dir)
         .map_err(|err| format!("Gagal menyiapkan folder model AI: {err}"))?;
 
-    let model_dest = paths.models_dir.join(DEFAULT_MODEL_FILENAME);
-    if find_server_binary_in(&paths.bin_dir).is_some() && is_valid_nonempty_file(&model_dest) {
+    let model_ready = match &sources.model {
+        Some(m) => is_valid_nonempty_file(&paths.models_dir.join(&m.filename)),
+        None => true,
+    };
+    if bin_ready && model_ready {
+        if let Some(ref m) = sources.model {
+            save_active_model_filename(&paths, Some(m.filename.clone()))?;
+        }
         let ready = AiRuntimeProgress {
             stage: "ready".to_string(),
             percent: Some(100),
             downloaded_bytes: 0,
             total_bytes: None,
-            message: "Runtime dan model AI lokal siap digunakan.".to_string(),
+            message: if sources.model.is_some() {
+                "Runtime dan model AI lokal siap digunakan.".to_string()
+            } else {
+                "Mesin llama-server siap digunakan.".to_string()
+            },
         };
         proc_state.set_last_install_error(None);
         proc_state.set_last_progress(Some(ready.clone()));
@@ -1152,7 +1534,11 @@ where
         percent: None,
         downloaded_bytes: 0,
         total_bytes: None,
-        message: "Menyiapkan pengunduhan runtime & model AI lokal...".to_string(),
+        message: if sources.model.is_some() {
+            "Menyiapkan pengunduhan runtime & model AI lokal...".to_string()
+        } else {
+            "Menyiapkan pengunduhan mesin llama-server...".to_string()
+        },
     };
     proc_state.set_last_progress(Some(init_progress.clone()));
     on_progress(init_progress);
@@ -1178,7 +1564,11 @@ where
                     percent: Some(100),
                     downloaded_bytes: 0,
                     total_bytes: None,
-                    message: "Runtime dan model AI lokal siap digunakan.".to_string(),
+                    message: if sources.model.is_some() {
+                        "Runtime dan model AI lokal siap digunakan.".to_string()
+                    } else {
+                        "Mesin llama-server siap digunakan.".to_string()
+                    },
                 };
                 bg_proc.set_last_progress(Some(ready.clone()));
                 drop(_install_guard);
@@ -1224,20 +1614,17 @@ pub async fn install_managed_runtime_in_dir<F>(
     db_state: &DbState,
     proc_state: &AiManagedProcessState,
     app_dir: &Path,
+    model_id: Option<String>,
     on_progress: F,
 ) -> Result<AiManagedStatus, String>
 where
     F: FnMut(AiRuntimeProgress) + Send + 'static,
 {
-    install_managed_runtime_with_sources(
-        db_state,
-        proc_state,
-        app_dir,
-        InstallSources::production(),
-        on_progress,
-    )
-    .await
-    .map(|(status, _)| status)
+    ensure_db_unlocked(db_state)?;
+    let sources = InstallSources::from_model_id(model_id.as_deref())?;
+    install_managed_runtime_with_sources(db_state, proc_state, app_dir, sources, on_progress)
+        .await
+        .map(|(status, _)| status)
 }
 
 pub fn cancel_managed_install_in_dir(
@@ -1295,17 +1682,13 @@ pub async fn start_managed_runtime_in_dir(
     })?;
     let abs_bin_path = fs::canonicalize(&bin_path).unwrap_or(bin_path);
     let abs_bin_dir = fs::canonicalize(&paths.bin_dir).unwrap_or_else(|_| paths.bin_dir.clone());
-    let model_path = find_installed_model(&paths.models_dir).ok_or_else(|| {
-        "Berkas model .gguf belum terpasang. Unduh model AI terlebih dahulu.".to_string()
+    let (model_filename, model_path) = resolve_active_model(&paths).ok_or_else(|| {
+        "Berkas model .gguf belum terpasang. Unduh atau impor model AI terlebih dahulu.".to_string()
     })?;
 
     let port = find_available_loopback_port(PREFERRED_PORT)?;
     let api_key = Zeroizing::new(generate_session_api_key()?);
-    let model_name = format_model_display_name(
-        model_path
-            .to_str()
-            .unwrap_or(DEFAULT_MODEL_FILENAME),
-    );
+    let model_name = format_model_display_name(&model_filename);
 
     let mut cmd = Command::new(&abs_bin_path);
     cmd.args(build_llama_server_args(&model_path, port, api_key.as_str()))
@@ -1333,6 +1716,7 @@ pub async fn start_managed_runtime_in_dir(
         guard.child = Some(child);
         guard.port = Some(port);
         guard.model_name = Some(model_name);
+        guard.model_filename = Some(model_filename);
         guard.session_api_key = Some(api_key.clone());
     }
 
@@ -1376,6 +1760,209 @@ pub fn stop_managed_runtime_in_dir(
 ) -> Result<AiManagedStatus, String> {
     ensure_db_unlocked(db_state)?;
     proc_state.stop_sync()?;
+    get_managed_status_in_dir(db_state, proc_state, app_dir)
+}
+
+pub async fn select_managed_model_in_dir(
+    db_state: &DbState,
+    proc_state: &AiManagedProcessState,
+    app_dir: &Path,
+    model_filename: String,
+) -> Result<AiManagedStatus, String> {
+    ensure_db_unlocked(db_state)?;
+    if proc_state.is_installing() {
+        return Err("Tunggu atau batalkan pengunduhan sebelum mengganti model aktif.".to_string());
+    }
+    let validated = validate_model_filename(&model_filename)?;
+    let paths = RuntimePaths::from_app_dir(app_dir);
+    let target_path = paths.models_dir.join(&validated);
+    if !is_valid_nonempty_file(&target_path) {
+        return Err("Berkas model yang dipilih tidak ditemukan atau kosong.".to_string());
+    }
+
+    save_active_model_filename(&paths, Some(validated.clone()))?;
+
+    if let Some((_, _, running_filename)) = proc_state.active_process_info()? {
+        let same_running = running_filename
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&validated));
+        if !same_running {
+            proc_state.stop_sync()?;
+            return start_managed_runtime_in_dir(db_state, proc_state, app_dir).await;
+        }
+    }
+
+    get_managed_status_in_dir(db_state, proc_state, app_dir)
+}
+
+pub fn delete_managed_model_in_dir(
+    db_state: &DbState,
+    proc_state: &AiManagedProcessState,
+    app_dir: &Path,
+    model_filename: String,
+) -> Result<AiManagedUninstallResult, String> {
+    ensure_db_unlocked(db_state)?;
+    if proc_state.is_installing() {
+        return Err(
+            "Batalkan proses pengunduhan sebelum menghapus berkas model AI.".to_string(),
+        );
+    }
+    let validated = validate_model_filename(&model_filename)?;
+    let paths = RuntimePaths::from_app_dir(app_dir);
+    let target_path = paths.models_dir.join(&validated);
+    let part_path = temp_part_path(&target_path);
+
+    if !target_path.exists() && !part_path.exists() {
+        return Err("Berkas model target tidak ditemukan.".to_string());
+    }
+
+    if let Some((_, _, running_filename)) = proc_state.active_process_info()?
+        && running_filename
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&validated))
+    {
+        proc_state.stop_sync()?;
+    }
+
+    let mut freed_bytes = 0u64;
+    for path in [&target_path, &part_path] {
+        if path.is_file() {
+            let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            fs::remove_file(path)
+                .map_err(|err| format!("Gagal menghapus berkas model '{validated}': {err}"))?;
+            freed_bytes = freed_bytes.saturating_add(size);
+        }
+    }
+
+    let cfg = read_runtime_config(&paths);
+    let removed_was_active = cfg
+        .active_model_filename
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case(&validated));
+    if removed_was_active || cfg.active_model_filename.is_none() {
+        let next_active = find_fallback_model(&paths.models_dir).map(|(name, _)| name);
+        save_active_model_filename(&paths, next_active)?;
+    }
+
+    let status = get_managed_status_in_dir(db_state, proc_state, app_dir)?;
+    Ok(AiManagedUninstallResult {
+        freed_bytes,
+        status,
+    })
+}
+
+pub async fn import_local_model_in_dir(
+    db_state: &DbState,
+    proc_state: &AiManagedProcessState,
+    app_dir: &Path,
+    source_path: String,
+) -> Result<AiManagedStatus, String> {
+    ensure_db_unlocked(db_state)?;
+    if proc_state.is_installing() {
+        return Err(
+            "Tunggu atau batalkan proses pengunduhan sebelum mengimpor model lokal.".to_string(),
+        );
+    }
+
+    let trimmed_src = source_path.trim();
+    if trimmed_src.is_empty() {
+        return Err("Lokasi berkas .gguf tidak boleh kosong.".to_string());
+    }
+    let src_path = PathBuf::from(trimmed_src);
+    if !src_path.is_file() {
+        return Err("Berkas .gguf sumber tidak ditemukan.".to_string());
+    }
+    let dest_filename = sanitize_import_filename(&src_path)?;
+
+    let paths = RuntimePaths::from_app_dir(app_dir);
+    fs::create_dir_all(&paths.models_dir)
+        .map_err(|err| format!("Gagal menyiapkan folder model AI: {err}"))?;
+
+    if let Some((_, _, running_filename)) = proc_state.active_process_info()?
+        && running_filename
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&dest_filename))
+    {
+        proc_state.stop_sync()?;
+    }
+
+    let dest_path = paths.models_dir.join(&dest_filename);
+    let part_path = temp_part_path(&dest_path);
+    let label_clone = dest_filename.clone();
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let mut src_file = File::open(&src_path)
+            .map_err(|err| format!("Gagal membuka berkas model sumber: {err}"))?;
+        let meta_len = src_file
+            .metadata()
+            .map_err(|err| format!("Gagal membaca ukuran berkas model sumber: {err}"))?
+            .len();
+        if meta_len == 0 {
+            return Err("Berkas model sumber kosong (0 byte).".to_string());
+        }
+
+        let mut magic = [0u8; 4];
+        if src_file.read_exact(&mut magic).is_err() || magic != GGUF_MAGIC {
+            return Err(
+                "Berkas yang dipilih bukan format GGUF yang valid (header magic GGUF tidak cocok)."
+                    .to_string(),
+            );
+        }
+        src_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|err| format!("Gagal membaca ulang berkas model sumber: {err}"))?;
+
+        let copy_res = (|| -> Result<(), String> {
+            let out_file = File::create(&part_path)
+                .map_err(|err| format!("Gagal membuat berkas sementara impor model: {err}"))?;
+            let mut writer = BufWriter::new(out_file);
+            let mut buf = [0u8; 65_536];
+            loop {
+                let n = src_file
+                    .read(&mut buf)
+                    .map_err(|err| format!("Gagal membaca berkas model sumber: {err}"))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|err| format!("Gagal menyalin berkas model ke folder AI: {err}"))?;
+            }
+            writer
+                .flush()
+                .map_err(|err| format!("Gagal flush berkas impor model: {err}"))?;
+            let inner = writer
+                .into_inner()
+                .map_err(|err| format!("Gagal menutup buffer impor model: {err}"))?;
+            inner
+                .sync_all()
+                .map_err(|err| format!("Gagal menyinkronkan berkas impor model ke disk: {err}"))?;
+            Ok(())
+        })();
+
+        if let Err(err) = copy_res {
+            let _ = fs::remove_file(&part_path);
+            return Err(err);
+        }
+
+        finalize_part_to_dest(&part_path, &dest_path, &label_clone)
+            .map_err(|e| e.message().to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Gagal menjalankan proses impor model lokal.".to_string())??;
+
+    save_active_model_filename(&paths, Some(dest_filename.clone()))?;
+
+    if let Some((_, _, running_filename)) = proc_state.active_process_info()?
+        && !running_filename
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&dest_filename))
+    {
+        proc_state.stop_sync()?;
+        return start_managed_runtime_in_dir(db_state, proc_state, app_dir).await;
+    }
+
     get_managed_status_in_dir(db_state, proc_state, app_dir)
 }
 
@@ -1822,6 +2409,7 @@ mod tests {
                 &locked_db,
                 &proc_state,
                 &dir.0,
+                None,
                 |_| {},
             ))
             .unwrap_err()
@@ -1851,6 +2439,36 @@ mod tests {
                 .unwrap_err()
                 .contains("terkunci")
         );
+        assert!(
+            tauri::async_runtime::block_on(select_managed_model_in_dir(
+                &locked_db,
+                &proc_state,
+                &dir.0,
+                DEFAULT_MODEL_FILENAME.to_string(),
+            ))
+            .unwrap_err()
+            .contains("terkunci")
+        );
+        assert!(
+            delete_managed_model_in_dir(
+                &locked_db,
+                &proc_state,
+                &dir.0,
+                DEFAULT_MODEL_FILENAME.to_string(),
+            )
+            .unwrap_err()
+            .contains("terkunci")
+        );
+        assert!(
+            tauri::async_runtime::block_on(import_local_model_in_dir(
+                &locked_db,
+                &proc_state,
+                &dir.0,
+                "custom.gguf".to_string(),
+            ))
+            .unwrap_err()
+            .contains("terkunci")
+        );
     }
 
     #[test]
@@ -1878,6 +2496,7 @@ mod tests {
             &db_state,
             &proc_state,
             &dir.0,
+            None,
             |_| {},
         ))
         .unwrap();
@@ -2114,6 +2733,7 @@ mod tests {
             &db_state,
             &proc_state,
             &dir.0,
+            None,
             |_| {},
         ))
         .unwrap();
@@ -2148,10 +2768,15 @@ mod tests {
         });
 
         let sources = InstallSources {
+            tracking_id: DEFAULT_MODEL_ID.to_string(),
             llama_urls: vec![zip_url],
             llama_sha256: zip_sha,
-            model_urls: vec!["http://127.0.0.1:9/should-not-be-called".to_string()],
-            model_sha256: "0".repeat(64),
+            model: Some(ModelInstallSpec {
+                filename: DEFAULT_MODEL_FILENAME.to_string(),
+                label: "Qwen2.5 1.5B (Ringan)".to_string(),
+                urls: vec!["http://127.0.0.1:9/should-not-be-called".to_string()],
+                sha256: "0".repeat(64),
+            }),
         };
 
         let (start_status, handle) = tauri::async_runtime::block_on(
@@ -2228,10 +2853,15 @@ mod tests {
         fs::write(paths.models_dir.join(DEFAULT_MODEL_FILENAME), b"gguf-ok").unwrap();
 
         let sources = InstallSources {
+            tracking_id: DEFAULT_MODEL_ID.to_string(),
             llama_urls: vec![url],
             llama_sha256: zip_sha,
-            model_urls: vec!["http://127.0.0.1:9/unused".to_string()],
-            model_sha256: "0".repeat(64),
+            model: Some(ModelInstallSpec {
+                filename: DEFAULT_MODEL_FILENAME.to_string(),
+                label: "Qwen2.5 1.5B (Ringan)".to_string(),
+                urls: vec!["http://127.0.0.1:9/unused".to_string()],
+                sha256: "0".repeat(64),
+            }),
         };
 
         let (initial, handle) = tauri::async_runtime::block_on(
@@ -2243,6 +2873,7 @@ mod tests {
             initial.last_progress.as_ref().map(|p| p.stage.as_str()),
             Some("resolving")
         );
+        assert_eq!(initial.installing_model_id.as_deref(), Some(DEFAULT_MODEL_ID));
 
         let mid = get_managed_status_in_dir(&db_state, &proc_state, &dir.0).unwrap();
         assert!(mid.installing);
@@ -2257,10 +2888,271 @@ mod tests {
         let done = get_managed_status_in_dir(&db_state, &proc_state, &dir.0).unwrap();
         assert!(!done.installing);
         assert!(done.installed);
+        assert!(done.installing_model_id.is_none());
         assert_eq!(
             done.last_progress.as_ref().map(|p| p.stage.as_str()),
             Some("ready")
         );
         assert!(done.last_install_error.is_none());
+    }
+
+    #[test]
+    fn presets_use_https_and_valid_64_hex_sha256() {
+        assert_eq!(MODEL_PRESETS.len(), 3);
+        for preset in MODEL_PRESETS {
+            assert!(
+                preset.url.starts_with("https://"),
+                "Preset {} must use HTTPS",
+                preset.id
+            );
+            assert!(
+                preset.filename.to_ascii_lowercase().ends_with(".gguf"),
+                "Preset {} filename must end with .gguf",
+                preset.id
+            );
+            assert_eq!(
+                preset.sha256.len(),
+                64,
+                "Preset {} SHA-256 must be 64 hex chars",
+                preset.id
+            );
+            assert!(
+                preset.sha256.chars().all(|c| c.is_ascii_hexdigit()),
+                "Preset {} SHA-256 must contain only hex digits",
+                preset.id
+            );
+            assert!(!preset.label.trim().is_empty());
+            assert!(preset.min_ram_gb >= 4);
+            assert!(preset.approx_size_mb >= 500);
+        }
+    }
+
+    #[test]
+    fn import_local_model_validates_gguf_magic_and_rejects_preset_collision() {
+        let (dir, db_state) = setup_unlocked_db("import_local_gguf");
+        let proc_state = AiManagedProcessState::new();
+        let src_dir = TempDirGuard::new("import_src");
+
+        // 1. Berkas bukan GGUF harus ditolak
+        let fake_gguf = src_dir.0.join("fake-model.gguf");
+        fs::write(&fake_gguf, b"NOT-A-GGUF-HEADER-PAYLOAD").unwrap();
+        let err_magic = tauri::async_runtime::block_on(import_local_model_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            fake_gguf.to_string_lossy().into_owned(),
+        ))
+        .unwrap_err();
+        assert!(err_magic.contains("GGUF"));
+
+        // 2. Berkas berekstensi non-.gguf harus ditolak
+        let wrong_ext = src_dir.0.join("model.bin");
+        fs::write(&wrong_ext, b"GGUF\x03\x00\x00\x00").unwrap();
+        let err_ext = tauri::async_runtime::block_on(import_local_model_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            wrong_ext.to_string_lossy().into_owned(),
+        ))
+        .unwrap_err();
+        assert!(err_ext.contains(".gguf"));
+
+        // 3. Bentrok dengan nama preset resmi harus ditolak
+        let collision_src = src_dir.0.join(MODEL_PRESETS[1].filename);
+        fs::write(&collision_src, b"GGUF\x03\x00\x00\x00custom").unwrap();
+        let err_collision = tauri::async_runtime::block_on(import_local_model_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            collision_src.to_string_lossy().into_owned(),
+        ))
+        .unwrap_err();
+        assert!(err_collision.contains("preset"));
+
+        // 4. Berkas GGUF valid harus diterima, disalin atomik, dan menjadi aktif
+        let valid_src = src_dir.0.join("Custom-GuruBK-Q4.GGUF");
+        let mut valid_bytes = b"GGUF".to_vec();
+        valid_bytes.extend_from_slice(&[1u8, 2, 3, 4, 5, 6]);
+        fs::write(&valid_src, &valid_bytes).unwrap();
+
+        let status = tauri::async_runtime::block_on(import_local_model_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            valid_src.to_string_lossy().into_owned(),
+        ))
+        .unwrap();
+
+        let paths = RuntimePaths::from_app_dir(&dir.0);
+        let imported_dest = paths.models_dir.join("Custom-GuruBK-Q4.GGUF");
+        assert!(imported_dest.is_file());
+        assert!(!temp_part_path(&imported_dest).exists());
+        assert_eq!(fs::read(&imported_dest).unwrap(), valid_bytes);
+        assert_eq!(
+            status.active_model_filename.as_deref(),
+            Some("Custom-GuruBK-Q4.GGUF")
+        );
+        assert_eq!(
+            status.active_model_label.as_deref(),
+            Some("Custom-GuruBK-Q4")
+        );
+        assert_eq!(status.custom_models.len(), 1);
+        assert!(status.custom_models[0].is_active);
+        assert!(!status.binary_installed);
+        assert!(!status.installed);
+    }
+
+    #[test]
+    fn select_model_rejects_path_traversal_and_persists_in_config_json() {
+        let (dir, db_state) = setup_unlocked_db("select_model");
+        let proc_state = AiManagedProcessState::new();
+        let paths = RuntimePaths::from_app_dir(&dir.0);
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        fs::create_dir_all(&paths.models_dir).unwrap();
+        fs::write(paths.bin_dir.join(SERVER_BIN_NAME), b"bin").unwrap();
+        fs::write(paths.models_dir.join(MODEL_PRESETS[0].filename), b"GGUF1").unwrap();
+        fs::write(paths.models_dir.join(MODEL_PRESETS[1].filename), b"GGUF2").unwrap();
+
+        // Tolak path traversal dan ekstensi tidak valid
+        for bad in [
+            "../evil.gguf",
+            r"..\..\evil.gguf",
+            "sub/model.gguf",
+            r"sub\model.gguf",
+            "not-gguf.bin",
+            "",
+        ] {
+            assert!(
+                tauri::async_runtime::block_on(select_managed_model_in_dir(
+                    &db_state,
+                    &proc_state,
+                    &dir.0,
+                    bad.to_string(),
+                ))
+                .is_err(),
+                "Expected rejection for '{bad}'"
+            );
+        }
+
+        // Pilih preset ke-2 -> tersimpan persisten di config.json
+        let status = tauri::async_runtime::block_on(select_managed_model_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            MODEL_PRESETS[1].filename.to_string(),
+        ))
+        .unwrap();
+        assert_eq!(
+            status.active_model_filename.as_deref(),
+            Some(MODEL_PRESETS[1].filename)
+        );
+        assert_eq!(
+            status.active_model_label.as_deref(),
+            Some(MODEL_PRESETS[1].label)
+        );
+        assert!(paths.config_path.is_file());
+
+        // Simulasikan restart dengan state baru: pilihan model tetap diingat
+        let fresh_proc = AiManagedProcessState::new();
+        let reloaded = get_managed_status_in_dir(&db_state, &fresh_proc, &dir.0).unwrap();
+        assert_eq!(
+            reloaded.active_model_filename.as_deref(),
+            Some(MODEL_PRESETS[1].filename)
+        );
+        assert_eq!(
+            reloaded.active_model_label.as_deref(),
+            Some(MODEL_PRESETS[1].label)
+        );
+        assert!(reloaded.presets[1].is_active);
+        assert!(!reloaded.presets[0].is_active);
+    }
+
+    #[test]
+    fn delete_model_removes_only_target_and_updates_active_fallback() {
+        let (dir, db_state) = setup_unlocked_db("delete_model");
+        let proc_state = AiManagedProcessState::new();
+        let paths = RuntimePaths::from_app_dir(&dir.0);
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        fs::create_dir_all(&paths.models_dir).unwrap();
+
+        let bin_path = paths.bin_dir.join(SERVER_BIN_NAME);
+        let model1_path = paths.models_dir.join(MODEL_PRESETS[0].filename);
+        let model2_path = paths.models_dir.join(MODEL_PRESETS[1].filename);
+        let model2_part = temp_part_path(&model2_path);
+        fs::write(&bin_path, b"llama-bin").unwrap();
+        fs::write(&model1_path, vec![1u8; 200]).unwrap();
+        fs::write(&model2_path, vec![2u8; 350]).unwrap();
+        fs::write(&model2_part, vec![3u8; 50]).unwrap();
+
+        // Set model ke-2 sebagai aktif & simulasikan proses sedang berjalan dengan model ke-2
+        save_active_model_filename(&paths, Some(MODEL_PRESETS[1].filename.to_string())).unwrap();
+        proc_state.set_test_running_model(8080, MODEL_PRESETS[1].filename);
+
+        let res = delete_managed_model_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            MODEL_PRESETS[1].filename.to_string(),
+        )
+        .unwrap();
+
+        // Hanya model2 + .part yang terhapus (350 + 50 = 400 byte); biner & model1 utuh
+        assert_eq!(res.freed_bytes, 400);
+        assert!(!model2_path.exists());
+        assert!(!model2_part.exists());
+        assert!(bin_path.is_file());
+        assert!(model1_path.is_file());
+        assert!(!res.status.running);
+        assert!(res.status.binary_installed);
+        assert!(res.status.installed);
+        assert_eq!(
+            res.status.active_model_filename.as_deref(),
+            Some(MODEL_PRESETS[0].filename)
+        );
+    }
+
+    #[test]
+    fn binary_only_install_downloads_server_without_model() {
+        let (dir, db_state) = setup_unlocked_db("binary_only");
+        let proc_state = AiManagedProcessState::new();
+
+        let zip_path = dir.0.join("bin_only.zip");
+        {
+            let mut writer = ZipWriter::new(File::create(&zip_path).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file(SERVER_BIN_NAME, opts).unwrap();
+            writer.write_all(b"llama-binary-only").unwrap();
+            writer.finish().unwrap();
+        }
+        let zip_bytes = fs::read(&zip_path).unwrap();
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = srv.server_addr().to_ip().unwrap();
+        let zip_url = format!("http://{}:{}/llama.zip", addr.ip(), addr.port());
+        let srv_handle = std::thread::spawn(move || {
+            if let Ok(req) = srv.recv() {
+                let _ = req.respond(tiny_http::Response::from_data(zip_bytes));
+            }
+        });
+
+        let mut sources = InstallSources::from_model_id(Some(BINARY_ONLY_MODEL_ID)).unwrap();
+        assert!(sources.model.is_none());
+        sources.llama_urls = vec![zip_url];
+        sources.llama_sha256 = zip_sha;
+
+        let (_initial, handle) = tauri::async_runtime::block_on(
+            install_managed_runtime_with_sources(&db_state, &proc_state, &dir.0, sources, |_| {}),
+        )
+        .unwrap();
+        if let Some(h) = handle {
+            tauri::async_runtime::block_on(h).unwrap();
+        }
+        let _ = srv_handle.join();
+
+        let status = get_managed_status_in_dir(&db_state, &proc_state, &dir.0).unwrap();
+        assert!(status.binary_installed);
+        assert!(!status.installed);
+        assert!(status.active_model_filename.is_none());
     }
 }
