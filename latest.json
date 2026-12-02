@@ -1,11 +1,11 @@
 {
-    "version":  "0.5.2",
-    "notes":  "v0.5.2: Unduhan AI latar belakang kebal kunci otomatis dengan fitur resume, optimasi kecerdasan konteks SQLite \u0026 draf agenda anti-looping, serta dukungan katalog multi-model (Qwen2.5 1.5B/3B, Llama 3.2 3B) dan impor file GGUF lokal.",
-    "pub_date":  "2026-12-02T18:50:33Z",
+    "version":  "0.5.3",
+    "notes":  "v0.5.3: Pembaruan keamanan \u0026 stabilitas hasil audit — proteksi akses Google Drive, Kalender, dan LAN saat brankas terkunci; pencegahan proses ganda llama-server; perbaikan tampilan error unduhan multi-model; dan stabilisasi port AI lokal.",
+    "pub_date":  "2026-12-02T19:39:21Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYnE1Vy93ZEJRaDJaejd1K2p4OFB1UGdneWp4WXBXNHBOUXovbHlvMnd1VGxZNUNMVkNKck5LbFVRMjB5ZzZxekZtVnNSQmhubGVwbkJEVVBlUlJhZlFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjM3NDMyCWZpbGU6U0kgR3VydSBCS18wLjUuMl94NjQtc2V0dXAuZXhlCXZlcnNpb246MC41LjIKRGI3RnF5dG5ZUnJZZUNnNFAyeVRXa1QyR0RLTmo1RzVJSE5rTjY1R0oySTdFZXE0NDg2NDNaZTVYbURPM2xDRE9uZG1uTi9aZW4xQkVuck5vMWQ1Q2c9PQo=",
-                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.5.2/SI.Guru.BK_0.5.2_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYmtPYi9kR2FMcjB5UlVoYUltUmlhemh6bEVqMEFDMzV6UVo3NmE3dVBhQXk2eEhuRHhZOG4yTjBZdlU0UmpmaUFnL2JLd2dtb3ZqM3UrNHMzQnVIK3cwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjQwMzYwCWZpbGU6U0kgR3VydSBCS18wLjUuM194NjQtc2V0dXAuZXhlCXZlcnNpb246MC41LjMKbDNOeGNhTUtYUDhRSHM4Y0JXem13WTAzWG52ZVNCTm8zaDJVZTAyVXEzUk9pQXJFeXJFWHFwSmgxdGhkT2daL2J4NHkwdjlvU1VJeklJNTUvNFM3Qmc9PQo=",
+                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.5.3/SI.Guru.BK_0.5.3_x64-setup.exe"
                                          }
                   }
 }
