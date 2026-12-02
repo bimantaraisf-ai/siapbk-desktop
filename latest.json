@@ -1,11 +1,11 @@
 {
-    "version":  "0.3.0",
-    "notes":  "v0.3.0: Penguatan keamanan Wi-Fi Sync \u0026 Portal QR, CSP ketat WebView, transaksi migrasi \u0026 restore atomik, optimasi kecepatan startup, serta pembaruan ekspor Excel.",
-    "pub_date":  "2026-11-30T09:14:48Z",
+    "version":  "0.4.0",
+    "notes":  "v0.4.0: Asisten AI Lokal (Ollama, LM Studio, llama-server) dengan konfirmasi perubahan aman \u0026 100% offline, serta dukungan penuh jenjang MA (Madrasah Aliyah).",
+    "pub_date":  "2026-12-02T11:31:48Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYnA3dTRSRDVIckNlSkZIeWNvVmlyV1kzK3A1eUdEbUdLZHFGQ1lpWlJTUCtGaFdkb2lUMVlZSkM0cFFrQmowS081VEgvcHlmWVhaNUduVXJhVFFjOVFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDMwMDg3CWZpbGU6U0kgR3VydSBCS18wLjMuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4zLjAKKys0eHQ0LzRrU3dJM0pCenpBbGpxQVpxUTBYYVlsMUg0MjJYSFVvdFZpWWdQaXlqZW5PM0lWKzNITXpDczhPOU03Uy9vSDA4S2pMbzdDcFlYdEdGQWc9PQo=",
-                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.3.0/SI.Guru.BK_0.3.0_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSZE5KSlFsc3pqYmsyL25LZ3h2eVZlNmE2aGFaQ1NPY0NkYTczaGhRRk15WWo5Z20wMDJoenpmdkJDUlBQaXptTXMxOHBWTVp0ZEk2MVJTNlFnTG1FYjVIRVYyaU9Ub2c0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjExMTA3CWZpbGU6U0kgR3VydSBCS18wLjQuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC40LjAKbVVhT0pPOTN6OGhLSWVha25MLzV2ZzZaYTBGN1pjaFR6RXlINFpoNkxWUU9UWHk3VXp0UEFzeWt0MThVQ1d4b0FRSTQvdzBXRmR6aGUxVmlDZlY4Q1E9PQo=",
+                                             "url":  "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/v0.4.0/SI.Guru.BK_0.4.0_x64-setup.exe"
                                          }
                   }
 }
