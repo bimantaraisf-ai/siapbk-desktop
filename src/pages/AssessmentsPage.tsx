@@ -21,6 +21,7 @@ import {
   AKPD_PACKAGES,
   SOCIOMETRY_CRITERIA_PRESETS,
   inferAkpdPackageKey,
+  normalizeAkpdJenjang,
   type AkpdPackageKey,
 } from '../data/bkInstruments';
 import { AkpdDiagramsPanel } from '../components/AkpdDiagramsPanel';
@@ -208,8 +209,9 @@ export function AssessmentsPage({
   const visibleQuestions = useMemo(() => {
     const byPkg = questions.filter((q) => q.package_key === activePackageKey);
     if (byPkg.length > 0) return byPkg.slice().sort((a, b) => a.item_number - b.item_number);
+    const fallbackLevel = normalizeAkpdJenjang(settings.education_level);
     return questions
-      .filter((q) => q.level === 'ALL' || q.level === settings.education_level)
+      .filter((q) => q.level === 'ALL' || q.level === fallbackLevel)
       .slice()
       .sort((a, b) => a.item_number - b.item_number);
   }, [questions, activePackageKey, settings.education_level]);

@@ -17,6 +17,7 @@ import {
 import {
   SKKPD_ASPECTS,
   inferAkpdPackageKey,
+  normalizeAkpdJenjang,
   type ServiceComponent,
   type ServiceDomain,
 } from '../data/bkInstruments';
@@ -234,7 +235,8 @@ export function ProgramRplPage({
       const pkgRows = questions.filter((q) => q.package_key === pkgKey);
       if (pkgRows.length > 0) return pkgRows;
     }
-    return questions.filter((q) => q.level === 'ALL' || q.level === settings.education_level);
+    const fallbackLevel = normalizeAkpdJenjang(settings.education_level);
+    return questions.filter((q) => q.level === 'ALL' || q.level === fallbackLevel);
   }, [questions, protaClass, settings.education_level]);
 
   const filteredAkpdResponses = useMemo(() => {

@@ -5893,8 +5893,15 @@ export const AKPD_BANK_ITEMS: AkpdBankItem[] = [
   }
 ];
 
+export function normalizeAkpdJenjang(jenjang: string): AkpdJenjang {
+  const norm = jenjang.trim().toUpperCase();
+  if (norm === 'SMP' || norm === 'MTS') return 'SMP';
+  if (norm === 'SMK' || norm === 'MAK') return 'SMK';
+  return 'SMA';
+}
+
 export function inferAkpdPackageKey(jenjang: string, classOrGrade: string): AkpdPackageKey {
-  const j: AkpdJenjang = jenjang === 'SMP' ? 'SMP' : jenjang === 'SMK' ? 'SMK' : 'SMA';
+  const j = normalizeAkpdJenjang(jenjang);
   const raw = classOrGrade.trim().toUpperCase();
   if (j === 'SMP') {
     if (/(?:^|[^A-Z0-9])IX(?![A-Z])|(?:^|[^0-9])9(?![0-9])/.test(raw)) return 'SMP-9';

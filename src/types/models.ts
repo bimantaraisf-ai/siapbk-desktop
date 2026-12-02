@@ -1,4 +1,10 @@
-import type { ByoiInstrumentType, EducationLevel, ServiceComponent, ServiceDomain } from '../data/bkInstruments';
+import type {
+  ByoiInstrumentType,
+  EducationLevel,
+  SchoolEducationLevel,
+  ServiceComponent,
+  ServiceDomain,
+} from '../data/bkInstruments';
 
 export type NavKey =
   | 'beranda'
@@ -24,7 +30,7 @@ export interface SchoolSettings {
   department_name: string;
   school_name: string;
   npsn: string;
-  education_level: 'SMP' | 'SMA' | 'SMK';
+  education_level: SchoolEducationLevel;
   address: string;
   phone_email: string;
   logo_base64: string;

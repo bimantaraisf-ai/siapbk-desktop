@@ -2,6 +2,7 @@ import {
   AKPD_BANK_ITEMS,
   AKPD_PACKAGES,
   inferAkpdPackageKey,
+  normalizeAkpdJenjang,
   type AkpdBankItem,
   type AkpdJenjang,
   type AkpdPackageKey,
@@ -9,7 +10,8 @@ import {
   type AkpdTingkat,
 } from './akpdBank';
 
-export type EducationLevel = 'SMP' | 'SMA' | 'SMK' | 'ALL';
+export type SchoolEducationLevel = 'SMP' | 'SMA' | 'MA' | 'SMK';
+export type EducationLevel = SchoolEducationLevel | 'ALL';
 export type ServiceDomain = 'Pribadi' | 'Sosial' | 'Belajar' | 'Karier';
 export type ServiceComponent =
   | 'Layanan Dasar'
@@ -35,6 +37,7 @@ export {
   AKPD_BANK_ITEMS,
   AKPD_PACKAGES,
   inferAkpdPackageKey,
+  normalizeAkpdJenjang,
   type AkpdBankItem,
   type AkpdJenjang,
   type AkpdPackageKey,

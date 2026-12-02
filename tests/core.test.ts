@@ -43,6 +43,7 @@ import {
   COUNSELING_APPROACHES,
   WHATSAPP_TEMPLATES,
   inferAkpdPackageKey,
+  normalizeAkpdJenjang,
 } from '../src/data/bkInstruments.ts';
 import { createBrowserLocalDb, formatInvokeError, type SqlExecutor } from '../src/lib/db.ts';
 import {
@@ -2329,4 +2330,36 @@ test('Phase 4: Analisis AKPD menghasilkan label dual metrik, alokasi POP BK pers
   );
   assert.equal(formatInvokeError(new Error('PIN salah'), 'fallback'), 'PIN salah');
   assert.equal(formatInvokeError('', 'PIN tidak sesuai'), 'PIN tidak sesuai');
+});
+
+test('dukungan jenjang MA memetakan paket AKPD SMA dan tersimpan di pengaturan', async () => {
+  assert.equal(normalizeAkpdJenjang('MA'), 'SMA');
+  assert.equal(normalizeAkpdJenjang('MTs'), 'SMP');
+  assert.equal(inferAkpdPackageKey('MA', 'X-A'), 'SMA-X');
+  assert.equal(inferAkpdPackageKey('MA', 'XI IPA 1'), 'SMA-XI');
+  assert.equal(inferAkpdPackageKey('MA', 'XII-2'), 'SMA-XII');
+
+  const db = createBrowserLocalDb();
+  await seedDatabase(db);
+
+  const current = await getSchoolSettings(db);
+  await updateSchoolSettings(db, {
+    school_name: current.school_name,
+    school_npsn: current.school_npsn,
+    education_level: 'MA',
+    counselor_name: current.counselor_name,
+    counselor_nip: current.counselor_nip,
+    principal_name: current.principal_name,
+    principal_nip: current.principal_nip,
+    academic_year: current.academic_year,
+    semester: current.semester,
+    letter_prefix: current.letter_prefix,
+  });
+
+  const updated = await getSchoolSettings(db);
+  assert.equal(updated.education_level, 'MA');
+
+  const maQuestions = await listAkpdQuestions(db, 'MA');
+  assert.equal(maQuestions.length, 150);
+  assert.ok(maQuestions.every((q) => q.level === 'SMA'));
 });

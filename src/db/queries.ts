@@ -33,7 +33,13 @@ import type {
   StudentInboxStatus,
   StudentInterventionStatus,
 } from '../types/models';
-import type { ByoiInstrumentType, EducationLevel, ServiceComponent, ServiceDomain } from '../data/bkInstruments';
+import {
+  normalizeAkpdJenjang,
+  type ByoiInstrumentType,
+  type EducationLevel,
+  type ServiceComponent,
+  type ServiceDomain,
+} from '../data/bkInstruments';
 
 export async function getSchoolSettings(db: SqlExecutor): Promise<SchoolSettings> {
   const rows = await db.select<SchoolSettings[]>('SELECT * FROM school_settings WHERE id = 1;');
@@ -344,7 +350,7 @@ export async function listAkpdQuestions(
   }
   return db.select<AkpdQuestionRow[]>(
     `SELECT * FROM akpd_questions WHERE level = 'ALL' OR level = $1 ORDER BY package_key ASC, item_number ASC;`,
-    [levelOrPackage],
+    [normalizeAkpdJenjang(levelOrPackage)],
   );
 }
 

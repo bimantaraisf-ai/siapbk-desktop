@@ -30,6 +30,7 @@ import { formatInvokeError } from '../lib/db';
 import { updateHideDonationPref, updatePinHash, updateSchoolSettings } from '../db/queries';
 import { imageFileToPngDataUrl } from '../lib/files';
 import { hashPin, isValidPinFormat, verifyPin } from '../lib/security';
+import type { SchoolEducationLevel } from '../data/bkInstruments';
 import type { AppTheme } from '../lib/theme';
 import type { CounselorEntry, NavKey, SchoolSettings } from '../types/models';
 
@@ -319,11 +320,12 @@ export function SettingsPage({
                     className={inputCls}
                     value={form.education_level}
                     onChange={(e) =>
-                      setForm({ ...form, education_level: e.target.value as 'SMP' | 'SMA' | 'SMK' })
+                      setForm({ ...form, education_level: e.target.value as SchoolEducationLevel })
                     }
                   >
                     <option value="SMP">SMP / MTs</option>
-                    <option value="SMA">SMA / MA</option>
+                    <option value="SMA">SMA</option>
+                    <option value="MA">MA (Madrasah Aliyah)</option>
                     <option value="SMK">SMK / MAK</option>
                   </select>
                 </div>
