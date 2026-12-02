@@ -16,7 +16,7 @@ use crate::calendar::{
 };
 use crate::db::DbState;
 use crate::gdrive::read_response_text_capped;
-use crate::local_ai_manager::AiManagedProcessState;
+use crate::local_ai_manager::{AiManagedProcessState, format_model_display_name};
 
 const DETECT_TIMEOUT_MS: u64 = 600;
 const CHECK_TIMEOUT_SECS: u64 = 3;
@@ -26,6 +26,7 @@ const MAX_CHAT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOOL_ITERATIONS: usize = 3;
 const MAX_RETURNED_MODELS: usize = 64;
 const MAX_CHAT_MESSAGES: usize = 40;
+const MAX_LLM_HISTORY_MESSAGES: usize = 6;
 
 static ACTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -326,7 +327,21 @@ async fn fetch_models_from_base_url(
     let mut models = Vec::new();
     for item in parsed.data.into_iter().chain(parsed.models) {
         let candidate = item.id.or(item.name).unwrap_or_default();
-        let clean = candidate.trim().to_string();
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Bersihkan path Windows/Unix dan ekstensi .gguf dari llama-server agar UI tidak menampilkan path mentah.
+        let clean = if bearer_token.is_some()
+            || trimmed.contains('\\')
+            || trimmed.contains(":/")
+            || trimmed.starts_with('/')
+            || trimmed.to_ascii_lowercase().ends_with(".gguf")
+        {
+            format_model_display_name(trimmed)
+        } else {
+            trimmed.to_string()
+        };
         if !clean.is_empty() && seen.insert(clean.clone()) {
             models.push(clean);
             if models.len() >= MAX_RETURNED_MODELS {
@@ -1312,6 +1327,1027 @@ fn parse_tool_arguments(raw: &JsonValue) -> Result<JsonValue, String> {
     }
 }
 
+fn local_today_ymd(conn: &Connection) -> String {
+    if let Ok(raw) = conn.query_row("SELECT date('now', 'localtime');", [], |r| r.get::<_, String>(0))
+        && let Ok(valid) = validate_iso_date(&raw, "today")
+    {
+        return valid;
+    }
+    format_utc_iso(now_unix_secs())[..10].to_string()
+}
+
+fn parse_ymd(ymd: &str) -> Option<(i32, u32, u32)> {
+    let valid = validate_iso_date(ymd, "date").ok()?;
+    let year: i32 = valid[0..4].parse().ok()?;
+    let month: u32 = valid[5..7].parse().ok()?;
+    let day: u32 = valid[8..10].parse().ok()?;
+    Some((year, month, day))
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m64 = u64::from(m);
+    let d64 = u64::from(d);
+    let doy = (153 * (if m64 > 2 { m64 - 3 } else { m64 + 9 }) + 2) / 5 + d64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + i64::from(m <= 2);
+    (year, m, d)
+}
+
+fn add_days_ymd(ymd: &str, delta_days: i64) -> Option<String> {
+    let (y, m, d) = parse_ymd(ymd)?;
+    let days = days_from_civil(i64::from(y), m, d) + delta_days;
+    let (ny, nm, nd) = civil_from_days(days);
+    Some(format!("{ny:04}-{nm:02}-{nd:02}"))
+}
+
+fn weekday_monday_zero(ymd: &str) -> Option<u32> {
+    let (y, m, d) = parse_ymd(ymd)?;
+    let days = days_from_civil(i64::from(y), m, d);
+    // 1970-01-01 (days=0) adalah Kamis -> (0 + 3) % 7 = 3 (0=Senin .. 6=Minggu).
+    Some((days + 3).rem_euclid(7) as u32)
+}
+
+fn format_indonesian_date(ymd: &str) -> String {
+    let Some((y, m, d)) = parse_ymd(ymd) else {
+        return ymd.to_string();
+    };
+    let day_name = match weekday_monday_zero(ymd) {
+        Some(0) => "Senin",
+        Some(1) => "Selasa",
+        Some(2) => "Rabu",
+        Some(3) => "Kamis",
+        Some(4) => "Jumat",
+        Some(5) => "Sabtu",
+        Some(6) => "Minggu",
+        _ => "",
+    };
+    let month_name = match m {
+        1 => "Januari",
+        2 => "Februari",
+        3 => "Maret",
+        4 => "April",
+        5 => "Mei",
+        6 => "Juni",
+        7 => "Juli",
+        8 => "Agustus",
+        9 => "September",
+        10 => "Oktober",
+        11 => "November",
+        12 => "Desember",
+        _ => "",
+    };
+    format!("{day_name}, {d} {month_name} {y}")
+}
+
+fn week_bounds_monday_sunday(ymd: &str) -> Option<(String, String)> {
+    let wd = weekday_monday_zero(ymd)?;
+    let monday = add_days_ymd(ymd, -i64::from(wd))?;
+    let sunday = add_days_ymd(&monday, 6)?;
+    Some((monday, sunday))
+}
+
+fn contains_any_keyword(text_lower: &str, keywords: &[&str]) -> bool {
+    keywords.iter().any(|kw| text_lower.contains(kw))
+}
+
+fn has_word(text_lower: &str, word: &str) -> bool {
+    text_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+fn is_stopword_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "yang"
+            | "dan"
+            | "atau"
+            | "untuk"
+            | "dari"
+            | "dengan"
+            | "pada"
+            | "hari"
+            | "ini"
+            | "besok"
+            | "esok"
+            | "lusa"
+            | "minggu"
+            | "bulan"
+            | "tahun"
+            | "pukul"
+            | "jam"
+            | "pkl"
+            | "pagi"
+            | "siang"
+            | "sore"
+            | "malam"
+            | "ruang"
+            | "kelas"
+            | "siswa"
+            | "jadwal"
+            | "agenda"
+            | "kalender"
+            | "kegiatan"
+            | "konseling"
+            | "tindak"
+            | "lanjut"
+            | "buat"
+            | "buatkan"
+            | "bikin"
+            | "usul"
+            | "usulkan"
+            | "tambah"
+            | "tambahkan"
+            | "jadwalkan"
+            | "agendakan"
+            | "cek"
+            | "cari"
+            | "lihat"
+            | "tampilkan"
+            | "ringkas"
+            | "data"
+            | "progres"
+            | "program"
+            | "layanan"
+            | "rpl"
+            | "belum"
+            | "terlaksana"
+            | "terjadwal"
+            | "prioritas"
+            | "early"
+            | "warning"
+            | "kasus"
+            | "tolong"
+            | "apa"
+            | "siapa"
+            | "kapan"
+            | "dimana"
+            | "berapa"
+            | "ada"
+            | "bisa"
+            | "akan"
+            | "sudah"
+            | "masih"
+            | "aktif"
+            | "draft"
+            | "tertunda"
+            | "risiko"
+            | "intervensi"
+            | "pelanggaran"
+            | "kotak"
+            | "masalah"
+            | "saat"
+            | "beserta"
+            | "dokumen"
+            | "tanda"
+            | "ringkasan"
+    )
+}
+
+struct StudentContextRow {
+    id: i64,
+    nisn: String,
+    full_name: String,
+    class_name: String,
+    status: String,
+    risk_flag: i64,
+    intervention_status: String,
+    match_score: i32,
+}
+
+fn find_matching_students(conn: &Connection, prompt_lower: &str) -> Vec<StudentContextRow> {
+    let tokens: Vec<&str> = prompt_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.chars().count() >= 3 && !is_stopword_token(t))
+        .collect();
+
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, nisn, full_name, class_name, status, risk_flag, intervention_status
+         FROM students
+         ORDER BY CASE WHEN status = 'Aktif' THEN 0 ELSE 1 END, class_name ASC, full_name ASC;",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    while let Ok(Some(r)) = rows.next() {
+        let id: i64 = r.get(0).unwrap_or_default();
+        let nisn: String = r.get(1).unwrap_or_default();
+        let full_name: String = r.get(2).unwrap_or_default();
+        let class_name: String = r.get(3).unwrap_or_default();
+        let status: String = r.get(4).unwrap_or_default();
+        let risk_flag: i64 = r.get(5).unwrap_or(0);
+        let intervention_status: String = r.get(6).unwrap_or_default();
+
+        let name_lower = full_name.to_ascii_lowercase();
+        let class_lower = class_name.to_ascii_lowercase();
+        let nisn_lower = nisn.to_ascii_lowercase();
+
+        let mut score = 0i32;
+        if !name_lower.is_empty() && prompt_lower.contains(&name_lower) {
+            score += 100;
+        }
+        for tok in &tokens {
+            if name_lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|part| !part.is_empty() && (part == *tok || part.starts_with(tok)))
+            {
+                score += 15;
+            } else if !nisn_lower.is_empty() && nisn_lower == *tok {
+                score += 20;
+            } else if !class_lower.is_empty() && class_lower == *tok {
+                score += 5;
+            }
+        }
+        if risk_flag != 0 {
+            score += 2;
+        }
+        if intervention_status == "in_progress" {
+            score += 1;
+        }
+
+        out.push(StudentContextRow {
+            id,
+            nisn,
+            full_name,
+            class_name,
+            status,
+            risk_flag,
+            intervention_status,
+            match_score: score,
+        });
+    }
+    out
+}
+
+fn summarize_student_issue(conn: &Connection, row: &StudentContextRow) -> String {
+    let mut parts = Vec::new();
+
+    if let Ok((pts, alpa_cnt)) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN category = 'Pelanggaran' THEN ABS(points) ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category = 'Pelanggaran' AND (
+                instr(lower(description), 'alpa') > 0
+                OR instr(lower(description), 'tanpa keterangan') > 0
+                OR instr(lower(description), 'bolos') > 0
+            ) THEN 1 ELSE 0 END), 0)
+         FROM behavior_logs WHERE student_id = $1;",
+        [row.id],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    ) {
+        if pts > 0 {
+            parts.push(format!("{pts} poin pelanggaran"));
+        }
+        if alpa_cnt > 0 {
+            parts.push(format!("{alpa_cnt}x alpa"));
+        }
+    }
+
+    if let Ok((sdate, stype, summary, follow_up)) = conn.query_row(
+        "SELECT session_date, service_type, summary, follow_up_plan
+         FROM counseling_records
+         WHERE student_id = $1
+         ORDER BY session_date DESC, id DESC
+         LIMIT 1;",
+        [row.id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        },
+    ) {
+        let desc = if !summary.trim().is_empty() {
+            truncate_chars(&summary, 80)
+        } else if !follow_up.trim().is_empty() {
+            truncate_chars(&follow_up, 80)
+        } else {
+            stype
+        };
+        parts.push(format!("konseling {sdate}: {desc}"));
+    }
+
+    if let Ok((cat, msg, urgency)) = conn.query_row(
+        "SELECT category, message, urgency
+         FROM student_inbox
+         WHERE status <> 'Selesai'
+           AND (lower(student_name) = lower($1) OR (trim(nisn) <> '' AND nisn = $2))
+         ORDER BY id DESC LIMIT 1;",
+        params![row.full_name, row.nisn],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        },
+    ) {
+        parts.push(format!(
+            "kotak masalah [{urgency} - {cat}]: {}",
+            truncate_chars(&msg, 70)
+        ));
+    }
+
+    if parts.is_empty() {
+        "Belum ada catatan masalah/konseling".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn agenda_status_label(status: &str) -> &'static str {
+    match status {
+        "terlaksana" => "Terlaksana",
+        "terjadwal" => "Belum terlaksana (Terjadwal)",
+        "tertunda" => "Belum terlaksana (Tertunda)",
+        "dibatalkan" => "Dibatalkan",
+        _ => "Belum terlaksana",
+    }
+}
+
+fn format_agenda_when(item: &CalendarScheduleItem) -> String {
+    if item.all_day || item.start_at.len() <= 10 {
+        format!("{} (Seharian)", item.start_at.chars().take(10).collect::<String>())
+    } else if item.start_at.len() >= 16 {
+        let date_part = &item.start_at[0..10];
+        let time_part = &item.start_at[11..16];
+        format!("{date_part} pukul {time_part}")
+    } else {
+        item.start_at.clone()
+    }
+}
+
+pub(crate) fn build_grounded_context_block(
+    conn: &Connection,
+    latest_user_msg: &str,
+    today_ymd: &str,
+) -> String {
+    use std::fmt::Write as _;
+
+    let msg_lower = latest_user_msg.trim().to_ascii_lowercase();
+    let tomorrow_ymd = add_days_ymd(today_ymd, 1).unwrap_or_else(|| today_ymd.to_string());
+    let (week_start, week_end) = week_bounds_monday_sunday(today_ymd)
+        .unwrap_or_else(|| (today_ymd.to_string(), tomorrow_ymd.clone()));
+
+    let mut out = String::new();
+    let _ = writeln!(out, "[DATA AKTUAL SI GURU BK]");
+    let _ = writeln!(
+        out,
+        "Waktu Lokal: Hari ini {} ({}) | Besok {} ({}) | Minggu ini (Senin–Minggu): {} s.d. {}",
+        format_indonesian_date(today_ymd),
+        today_ymd,
+        format_indonesian_date(&tomorrow_ymd),
+        tomorrow_ymd,
+        week_start,
+        week_end
+    );
+
+    let wants_agenda = contains_any_keyword(
+        &msg_lower,
+        &[
+            "jadwal",
+            "agenda",
+            "kalender",
+            "minggu ini",
+            "hari ini",
+            "besok",
+            "lusa",
+            "belum terlaksana",
+            "kegiatan",
+        ],
+    );
+    let wants_rpl = contains_any_keyword(&msg_lower, &["rpl", "program", "progres", "layanan"]);
+    let wants_students_kw = contains_any_keyword(
+        &msg_lower,
+        &[
+            "siswa",
+            "prioritas",
+            "early warning",
+            "kelas",
+            "kasus",
+            "konseling",
+            "risiko",
+            "intervensi",
+            "pelanggaran",
+            "kotak masalah",
+        ],
+    );
+
+    let all_students = find_matching_students(conn, &msg_lower);
+    let has_student_name_match = all_students.iter().any(|s| s.match_score >= 15);
+    let wants_students = wants_students_kw || has_student_name_match;
+
+    if wants_agenda {
+        let filter_uncompleted = msg_lower.contains("belum terlaksana");
+        let events = list_unified_calendar_events_on_conn(conn, Some(&week_start), None)
+            .unwrap_or_default();
+        let mut filtered: Vec<CalendarScheduleItem> = events
+            .into_iter()
+            .filter(|it| {
+                if filter_uncompleted {
+                    it.status != "terlaksana" && it.status != "dibatalkan"
+                } else {
+                    it.status != "dibatalkan"
+                }
+            })
+            .collect();
+        if msg_lower.contains("minggu ini") {
+            let in_week: Vec<CalendarScheduleItem> = filtered
+                .iter()
+                .filter(|it| {
+                    let d: String = it.start_at.chars().take(10).collect();
+                    d.as_str() >= week_start.as_str() && d.as_str() <= week_end.as_str()
+                })
+                .cloned()
+                .collect();
+            if !in_week.is_empty() {
+                filtered = in_week;
+            }
+        }
+        filtered.truncate(15);
+
+        let _ = writeln!(out, "\nAgenda & Jadwal BK (maks 15 terdekat):");
+        if filtered.is_empty() {
+            let _ = writeln!(out, "- Tidak ada agenda yang sesuai pada rentang waktu ini.");
+        } else {
+            for item in &filtered {
+                let loc = if item.location.trim().is_empty() {
+                    "-".to_string()
+                } else {
+                    truncate_chars(&item.location, 45)
+                };
+                let _ = writeln!(
+                    out,
+                    "- {} | {} | Lokasi: {} | Status: {}",
+                    format_agenda_when(item),
+                    truncate_chars(&item.title, 80),
+                    loc,
+                    agenda_status_label(&item.status)
+                );
+            }
+        }
+    }
+
+    if wants_students {
+        let mut ranked = all_students;
+        ranked.sort_by_key(|a| std::cmp::Reverse(a.match_score));
+
+        let mut selected: Vec<StudentContextRow> = Vec::new();
+        for row in ranked {
+            if selected.len() >= 10 {
+                break;
+            }
+            if has_student_name_match && !wants_students_kw && row.match_score < 15 {
+                continue;
+            }
+            if row.match_score > 0 || wants_students_kw {
+                selected.push(row);
+            }
+        }
+
+        let (total_active, total_risk, total_in_progress): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status = 'Aktif' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN risk_flag <> 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN intervention_status = 'in_progress' THEN 1 ELSE 0 END), 0)
+                 FROM students;",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, 0, 0));
+
+        let _ = writeln!(
+            out,
+            "\nSiswa & Early Warning (Total aktif: {total_active}, Tanda risiko: {total_risk}, Intervensi aktif: {total_in_progress}):"
+        );
+        if selected.is_empty() {
+            let _ = writeln!(out, "- Tidak ada siswa yang cocok atau bertanda prioritas.");
+        } else {
+            for row in &selected {
+                let mut flags = Vec::new();
+                if row.risk_flag != 0 {
+                    flags.push("Prioritas Early Warning");
+                }
+                match row.intervention_status.as_str() {
+                    "in_progress" => flags.push("Intervensi Aktif"),
+                    "completed" => flags.push("Intervensi Selesai"),
+                    _ => {}
+                }
+                let flag_label = if flags.is_empty() {
+                    row.status.clone()
+                } else {
+                    flags.join(", ")
+                };
+                let nisn_label = if row.nisn.trim().is_empty() {
+                    "-".to_string()
+                } else {
+                    row.nisn.clone()
+                };
+                let issue = summarize_student_issue(conn, row);
+                let _ = writeln!(
+                    out,
+                    "- {} | Kelas: {} | NISN: {} | Status: {} | Ringkasan: {}",
+                    row.full_name, row.class_name, nisn_label, flag_label, issue
+                );
+            }
+        }
+    }
+
+    if wants_rpl {
+        let stats = get_rpl_tracker_stats_on_conn(conn, &RplTrackerFilter::default()).ok();
+        let _ = writeln!(out, "\nProgram & RPL:");
+        if let Some(st) = stats {
+            let _ = writeln!(
+                out,
+                "- Ringkasan: Total {} dokumen | Terlaksana: {} ({:.0}%) | Terjadwal: {} | Draft: {} | Tertunda: {}",
+                st.total,
+                st.terlaksana,
+                st.completion_percent,
+                st.terjadwal,
+                st.draft,
+                st.tertunda
+            );
+            if st.total > 0
+                && let Ok(mut stmt) = conn.prepare(
+                    "SELECT target_class, komponen_pop, service_domain, topic, status, tanggal_rencana
+                     FROM rpl_documents
+                     ORDER BY CASE status WHEN 'tertunda' THEN 0 WHEN 'draft' THEN 1 WHEN 'terjadwal' THEN 2 ELSE 3 END, id DESC
+                     LIMIT 10;",
+                )
+                && let Ok(mut rows) = stmt.query([])
+            {
+                while let Ok(Some(r)) = rows.next() {
+                    let cls: String = r.get(0).unwrap_or_default();
+                    let pop: String = r.get(1).unwrap_or_default();
+                    let dom: String = r.get(2).unwrap_or_default();
+                    let topic: String = r.get(3).unwrap_or_default();
+                    let status: String = r.get(4).unwrap_or_else(|_| "draft".to_string());
+                    let plan: String = r
+                        .get::<_, Option<String>>(5)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "belum dijadwalkan".to_string());
+                    let _ = writeln!(
+                        out,
+                        "  * [{status}] {} (Kelas {cls}, {pop} • {dom}, rencana: {plan})",
+                        truncate_chars(&topic, 70)
+                    );
+                }
+            }
+        } else {
+            let _ = writeln!(out, "- Data RPL belum tersedia.");
+        }
+    }
+
+    if !wants_agenda && !wants_students && !wants_rpl
+        && let Ok(summary) = tool_get_app_summary(conn)
+    {
+        let st_active = summary["students"]["active"].as_i64().unwrap_or(0);
+        let st_risk = summary["students"]["highRisk"].as_i64().unwrap_or(0);
+        let rpl_total = summary["rplProgress"]["total"].as_i64().unwrap_or(0);
+        let rpl_done = summary["rplProgress"]["terlaksana"].as_i64().unwrap_or(0);
+        let open_inbox = summary["activeCases"]["openInbox"].as_i64().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "\nRingkasan Umum: {st_active} siswa aktif ({st_risk} tanda risiko), {rpl_done}/{rpl_total} RPL terlaksana, {open_inbox} antrean kotak masalah aktif."
+        );
+    }
+
+    out
+}
+
+pub(crate) fn build_grounded_system_prompt(
+    conn: &Connection,
+    latest_user_msg: &str,
+    today_ymd: &str,
+) -> String {
+    let context_block = build_grounded_context_block(conn, latest_user_msg, today_ymd);
+    format!(
+        "Anda adalah Asisten AI Lokal SI Guru BK.\n\
+ATURAN WAJIB:\n\
+1. Jawab HANYA berdasarkan blok [DATA AKTUAL SI GURU BK] di bawah. Jangan pernah mengarang nama siswa, tanggal, angka, atau agenda di luar data tersebut.\n\
+2. DILARANG KERAS meminta ID internal database kepada pengguna (seperti \"ID RPL\", \"ID siswa\", atau \"ID agenda\").\n\
+3. Jawab singkat dalam Bahasa Indonesia, langsung ke inti, gunakan poin (`- `) bila merinci daftar, dan nyatakan dengan jujur jika data yang dicari kosong.\n\
+4. Jika pengguna meminta membuat atau mengusulkan jadwal/agenda baru, gunakan tool `create_calendar_event` sebagai draf usulan (jangan katakan sudah tersimpan karena tetap menunggu konfirmasi pengguna).\n\n\
+{context_block}"
+    )
+}
+
+pub(crate) fn trim_chat_history(
+    messages: &[AiChatMessageInput],
+    max_messages: usize,
+) -> Result<Vec<AiChatMessageInput>, String> {
+    if messages.is_empty() {
+        return Err("Riwayat pesan chat tidak boleh kosong.".to_string());
+    }
+    if messages.len() > MAX_CHAT_MESSAGES {
+        return Err("Jumlah pesan chat melebihi batas maksimum.".to_string());
+    }
+
+    let mut non_system = Vec::new();
+    for msg in messages {
+        let role = msg.role.trim().to_ascii_lowercase();
+        if role != "system" && role != "user" && role != "assistant" {
+            return Err(format!("Peran pesan chat tidak valid: '{role}'."));
+        }
+        if role != "system" {
+            non_system.push(AiChatMessageInput {
+                role,
+                content: msg.content.clone(),
+            });
+        }
+    }
+
+    if non_system.len() > max_messages {
+        let start = non_system.len() - max_messages;
+        Ok(non_system.split_off(start))
+    } else {
+        Ok(non_system)
+    }
+}
+
+pub(crate) fn is_schedule_proposal_intent(prompt: &str) -> bool {
+    let lower = prompt.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let has_create_verb = contains_any_keyword(
+        &lower,
+        &[
+            "usulkan",
+            "buatkan",
+            "bikinkan",
+            "tambahkan",
+            "jadwalkan",
+            "agendakan",
+        ],
+    ) || has_word(&lower, "usul")
+        || has_word(&lower, "buat")
+        || has_word(&lower, "bikin")
+        || has_word(&lower, "tambah")
+        || has_word(&lower, "catat")
+        || has_word(&lower, "atur");
+
+    let has_target = contains_any_keyword(
+        &lower,
+        &[
+            "jadwal",
+            "agenda",
+            "konseling",
+            "kunjungan",
+            "pertemuan",
+            "rapat",
+            "sesi",
+            "layanan",
+            "acara",
+        ],
+    );
+
+    has_create_verb && has_target
+}
+
+fn month_num_from_id(token: &str) -> Option<u32> {
+    match token.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase().as_str() {
+        "januari" | "jan" => Some(1),
+        "februari" | "feb" => Some(2),
+        "maret" | "mar" => Some(3),
+        "april" | "apr" => Some(4),
+        "mei" => Some(5),
+        "juni" | "jun" => Some(6),
+        "juli" | "jul" => Some(7),
+        "agustus" | "agu" | "ags" => Some(8),
+        "september" | "sep" | "sept" => Some(9),
+        "oktober" | "okt" => Some(10),
+        "november" | "nov" => Some(11),
+        "desember" | "des" => Some(12),
+        _ => None,
+    }
+}
+
+fn extract_date_from_prompt(prompt: &str, today_ymd: &str) -> String {
+    let lower = prompt.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+
+    // 1. Tanggal eksplisit YYYY-MM-DD
+    if bytes.len() >= 10 {
+        for i in 0..=bytes.len() - 10 {
+            let seg = &lower[i..i + 10];
+            let sb = seg.as_bytes();
+            if sb[4] == b'-'
+                && sb[7] == b'-'
+                && sb[0..4].iter().all(u8::is_ascii_digit)
+                && sb[5..7].iter().all(u8::is_ascii_digit)
+                && sb[8..10].iter().all(u8::is_ascii_digit)
+                && let Ok(valid) = validate_iso_date(seg, "tanggal")
+            {
+                return valid;
+            }
+        }
+        // 2. Tanggal eksplisit DD-MM-YYYY atau DD/MM/YYYY
+        for i in 0..=bytes.len() - 10 {
+            let seg = &lower[i..i + 10];
+            let sb = seg.as_bytes();
+            let sep = sb[2];
+            if (sep == b'-' || sep == b'/')
+                && sb[5] == sep
+                && sb[0..2].iter().all(u8::is_ascii_digit)
+                && sb[3..5].iter().all(u8::is_ascii_digit)
+                && sb[6..10].iter().all(u8::is_ascii_digit)
+            {
+                let iso = format!("{}-{}-{}", &seg[6..10], &seg[3..5], &seg[0..2]);
+                if let Ok(valid) = validate_iso_date(&iso, "tanggal") {
+                    return valid;
+                }
+            }
+        }
+    }
+
+    // 3. Tanggal berbahasa Indonesia: "5 Desember 2026" atau "5 Des"
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let current_year = parse_ymd(today_ymd).map(|(y, _, _)| y).unwrap_or(2026);
+    for w in tokens.windows(2) {
+        let day_clean = w[0].trim_matches(|c: char| !c.is_ascii_digit());
+        if let Ok(day) = day_clean.parse::<u32>()
+            && (1..=31).contains(&day)
+            && let Some(month) = month_num_from_id(w[1])
+        {
+            let idx = (w.as_ptr() as usize - tokens.as_ptr() as usize) / std::mem::size_of::<&str>();
+            let year = tokens
+                .get(idx + 2)
+                .and_then(|y| y.trim_matches(|c: char| !c.is_ascii_digit()).parse::<i32>().ok())
+                .filter(|y| (1900..=2100).contains(y))
+                .unwrap_or(current_year);
+            let iso = format!("{year:04}-{month:02}-{day:02}");
+            if let Ok(valid) = validate_iso_date(&iso, "tanggal") {
+                return valid;
+            }
+        }
+    }
+
+    // 4. Tanggal relatif
+    if lower.contains("hari ini") {
+        return today_ymd.to_string();
+    }
+    if has_word(&lower, "besok") || has_word(&lower, "esok") {
+        return add_days_ymd(today_ymd, 1).unwrap_or_else(|| today_ymd.to_string());
+    }
+    if has_word(&lower, "lusa") {
+        return add_days_ymd(today_ymd, 2).unwrap_or_else(|| today_ymd.to_string());
+    }
+
+    today_ymd.to_string()
+}
+
+fn adjust_hour_for_period(hour: u32, period: Option<&str>) -> u32 {
+    match period {
+        Some("pagi") => {
+            if hour == 12 { 0 } else { hour }
+        }
+        Some("siang") => {
+            if (1..=10).contains(&hour) {
+                hour + 12
+            } else {
+                hour
+            }
+        }
+        Some("sore") => {
+            if (1..=11).contains(&hour) {
+                hour + 12
+            } else {
+                hour
+            }
+        }
+        Some("malam") => {
+            if hour == 12 {
+                0
+            } else if (1..=11).contains(&hour) {
+                hour + 12
+            } else {
+                hour
+            }
+        }
+        _ => hour,
+    }
+}
+
+fn parse_time_token(token: &str) -> Option<(u32, u32)> {
+    let clean = token.trim_matches(|c: char| !c.is_ascii_digit() && c != ':' && c != '.');
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some((hh_s, mm_s)) = clean.split_once([':', '.']) {
+        if hh_s.is_empty() || hh_s.len() > 2 || mm_s.len() != 2 {
+            return None;
+        }
+        let hh: u32 = hh_s.parse().ok()?;
+        let mm: u32 = mm_s.parse().ok()?;
+        if hh <= 23 && mm <= 59 {
+            return Some((hh, mm));
+        }
+        return None;
+    }
+    if clean.len() <= 2
+        && let Ok(hh) = clean.parse::<u32>()
+        && hh <= 23
+    {
+        return Some((hh, 0));
+    }
+    None
+}
+
+fn period_word(tok: &str) -> Option<&'static str> {
+    match tok.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase().as_str() {
+        "pagi" => Some("pagi"),
+        "siang" => Some("siang"),
+        "sore" => Some("sore"),
+        "malam" => Some("malam"),
+        _ => None,
+    }
+}
+
+fn extract_time_from_prompt(prompt: &str) -> Option<(u32, u32)> {
+    let words: Vec<&str> = prompt.split_whitespace().collect();
+    for (idx, word) in words.iter().enumerate() {
+        let w_clean = word
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if matches!(w_clean.as_str(), "pukul" | "jam" | "pkl")
+            && let Some(next_tok) = words.get(idx + 1)
+            && let Some((hh, mm)) = parse_time_token(next_tok)
+        {
+            let period = words.get(idx + 2).and_then(|p| period_word(p));
+            let adj_h = adjust_hour_for_period(hh, period);
+            if adj_h <= 23 {
+                return Some((adj_h, mm));
+            }
+        }
+    }
+
+    // Fallback: format eksplisit HH:MM di mana saja dalam kalimat
+    for (idx, word) in words.iter().enumerate() {
+        let clean = word.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
+        if clean.contains(':')
+            && let Some((hh, mm)) = parse_time_token(clean)
+        {
+            let period = words.get(idx + 1).and_then(|p| period_word(p));
+            let adj_h = adjust_hour_for_period(hh, period);
+            if adj_h <= 23 {
+                return Some((adj_h, mm));
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_location_from_prompt(prompt: &str) -> Option<String> {
+    let words: Vec<&str> = prompt.split_whitespace().collect();
+    let stop_words = [
+        "besok", "esok", "hari", "lusa", "tanggal", "tgl", "jam", "pukul", "pkl", "pada", "untuk",
+        "bersama", "dengan",
+    ];
+    for (idx, word) in words.iter().enumerate() {
+        if word.eq_ignore_ascii_case("di") && idx + 1 < words.len() {
+            let mut loc_parts = Vec::new();
+            for next in &words[idx + 1..] {
+                let trimmed_punct = next.trim_end_matches([',', '.', ';', '!', '?']);
+                let lower = trimmed_punct.to_ascii_lowercase();
+                if stop_words.contains(&lower.as_str()) {
+                    break;
+                }
+                if !trimmed_punct.is_empty() {
+                    loc_parts.push(trimmed_punct);
+                }
+                if next.ends_with([',', '.', ';', '!', '?']) {
+                    break;
+                }
+            }
+            let loc = loc_parts.join(" ").trim().to_string();
+            if !loc.is_empty() {
+                return Some(truncate_chars(&loc, 80));
+            }
+        }
+    }
+    None
+}
+
+fn add_minutes_hhmm(hh: u32, mm: u32, add_mins: u32) -> (u32, u32) {
+    let total = (hh * 60 + mm + add_mins).min(23 * 60 + 59);
+    (total / 60, total % 60)
+}
+
+pub(crate) fn parse_schedule_proposal_fallback(
+    conn: &Connection,
+    prompt: &str,
+    today_ymd: &str,
+) -> Option<AiProposedAction> {
+    if !is_schedule_proposal_intent(prompt) {
+        return None;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    let target_date = extract_date_from_prompt(prompt, today_ymd);
+    let time_opt = extract_time_from_prompt(prompt);
+    let location = extract_location_from_prompt(prompt);
+
+    let (start_at, end_at, all_day) = match time_opt {
+        Some((hh, mm)) => {
+            let (eh, em) = add_minutes_hhmm(hh, mm, 45);
+            (
+                format!("{target_date}T{hh:02}:{mm:02}:00"),
+                Some(format!("{target_date}T{eh:02}:{em:02}:00")),
+                Some(false),
+            )
+        }
+        None => (target_date, None, Some(true)),
+    };
+
+    let matched_student = find_matching_students(conn, &lower)
+        .into_iter()
+        .filter(|s| s.match_score >= 15)
+        .max_by_key(|s| s.match_score);
+
+    let category = if contains_any_keyword(
+        &lower,
+        &["konseling", "tindak lanjut", "kunjungan", "home visit", "mediasi", "layanan"],
+    ) {
+        "layanan"
+    } else if contains_any_keyword(&lower, &["rpl"]) {
+        "rpl"
+    } else if contains_any_keyword(&lower, &["asesmen", "akpd", "sosiometri"]) {
+        "asesmen"
+    } else {
+        "umum"
+    };
+
+    let base_activity = if lower.contains("kunjungan rumah") || lower.contains("home visit") {
+        "Kunjungan Rumah"
+    } else if lower.contains("tindak lanjut") && lower.contains("konseling") {
+        "Konseling Tindak Lanjut"
+    } else if lower.contains("konseling") {
+        "Konseling"
+    } else if lower.contains("mediasi") {
+        "Mediasi"
+    } else if lower.contains("rapat") {
+        "Rapat BK"
+    } else {
+        "Agenda BK"
+    };
+
+    let (title, description) = match matched_student {
+        Some(st) => (
+            format!("{base_activity}: {}", st.full_name),
+            Some(format!("Siswa: {} ({})", st.full_name, st.class_name)),
+        ),
+        None => (base_activity.to_string(), None),
+    };
+
+    let payload = CreateCalendarEventPayload {
+        title,
+        description,
+        category: Some(category.to_string()),
+        start_at,
+        end_at,
+        all_day,
+        location,
+        status: Some("terjadwal".to_string()),
+    };
+    let validated = validate_create_calendar_payload(&payload).ok()?;
+    let summary = format!("Tambah agenda '{}' ({})", validated.title, validated.start_at);
+    Some(AiProposedAction {
+        action_id: next_action_id(),
+        summary,
+        detail: AiActionDetail::CreateCalendarEvent(payload),
+    })
+}
+
+fn reply_leaks_internal_id_request(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    contains_any_keyword(&lower, &["id rpl", "id siswa", "id agenda", "id dokumen"])
+}
+
 pub async fn run_ai_chat(
     db_state: &DbState,
     proc_state: &AiManagedProcessState,
@@ -1325,32 +2361,34 @@ pub async fn run_ai_chat(
     if model.is_empty() {
         return Err("Nama model AI lokal wajib dipilih.".to_string());
     }
-    if request.messages.is_empty() {
-        return Err("Riwayat pesan chat tidak boleh kosong.".to_string());
-    }
-    if request.messages.len() > MAX_CHAT_MESSAGES {
-        return Err("Jumlah pesan chat melebihi batas maksimum.".to_string());
-    }
 
-    let mut conversation = Vec::with_capacity(request.messages.len() + 1);
-    let has_system = request
-        .messages
+    let trimmed_history = trim_chat_history(&request.messages, MAX_LLM_HISTORY_MESSAGES)?;
+    let latest_user_msg = trimmed_history
         .iter()
-        .any(|m| m.role.trim().eq_ignore_ascii_case("system"));
-    if !has_system {
-        conversation.push(json!({
-            "role": "system",
-            "content": "Anda adalah asisten lokal SI Guru BK. Gunakan tool baca yang tersedia untuk memeriksa data nyata. Untuk mengubah kalender atau status RPL, panggil tool tulis; perubahan hanya diajukan untuk persetujuan pengguna. Jawab singkat dan jelas dalam Bahasa Indonesia."
-        }));
-    }
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
 
-    for msg in request.messages {
-        let role = msg.role.trim().to_ascii_lowercase();
-        if role != "system" && role != "user" && role != "assistant" {
-            return Err(format!("Peran pesan chat tidak valid: '{role}'."));
-        }
+    let (system_prompt, today_ymd) = {
+        let guard = db_state.lock_conn()?;
+        let conn = guard.as_ref().ok_or_else(|| {
+            "Database masih terkunci. Masukkan PIN untuk menggunakan asisten AI lokal."
+                .to_string()
+        })?;
+        let today = local_today_ymd(conn);
+        let prompt = build_grounded_system_prompt(conn, &latest_user_msg, &today);
+        (prompt, today)
+    };
+
+    let mut conversation = Vec::with_capacity(trimmed_history.len() + 1);
+    conversation.push(json!({
+        "role": "system",
+        "content": system_prompt,
+    }));
+    for msg in trimmed_history {
         conversation.push(json!({
-            "role": role,
+            "role": msg.role,
             "content": msg.content,
         }));
     }
@@ -1365,6 +2403,10 @@ pub async fn run_ai_chat(
             "model": model,
             "messages": conversation,
             "temperature": 0.2,
+            "top_p": 0.85,
+            "repeat_penalty": 1.15,
+            "presence_penalty": 0.2,
+            "max_tokens": 512,
         });
         if iter < MAX_TOOL_ITERATIONS {
             body["tools"] = tools_schema.clone();
@@ -1407,13 +2449,28 @@ pub async fn run_ai_chat(
         let text_reply = choice.message.content.unwrap_or_default();
 
         if tool_calls.is_empty() || iter == MAX_TOOL_ITERATIONS {
-            let final_reply = if text_reply.trim().is_empty() && !proposed_actions.is_empty() {
+            // Fallback deterministik jika model 1.5B gagal memancarkan tool_calls pada permintaan jadwal/agenda.
+            if proposed_actions.is_empty() && is_schedule_proposal_intent(&latest_user_msg) {
+                let guard = db_state.lock_conn()?;
+                if let Some(conn) = guard.as_ref()
+                    && let Some(fallback_action) =
+                        parse_schedule_proposal_fallback(conn, &latest_user_msg, &today_ymd)
+                {
+                    proposed_actions.push(fallback_action);
+                }
+            }
+
+            let final_reply = if !proposed_actions.is_empty()
+                && (text_reply.trim().is_empty() || reply_leaks_internal_id_request(&text_reply))
+            {
                 let list = proposed_actions
                     .iter()
                     .map(|a| format!("- {}", a.summary))
                     .collect::<Vec<_>>()
                     .join("\n");
-                format!("Berikut usulan perubahan yang menunggu persetujuan Anda:\n{list}")
+                format!(
+                    "Saya telah menyiapkan draf usulan agenda berikut (menunggu konfirmasi Anda):\n{list}"
+                )
             } else {
                 text_reply
             };
@@ -2058,5 +3115,263 @@ mod tests {
 
         h_managed.join().unwrap();
         h_other.join().unwrap();
+    }
+
+    #[test]
+    fn intent_router_and_context_builder_inject_date_agendas_student_and_rpl() {
+        let (_dir, db_state) = setup_unlocked_db("ctx_grounding");
+        {
+            let guard = db_state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, class_name, status, risk_flag, intervention_status)
+                 VALUES ('0081112233', 'Alina Syifa Pramesti', 'XI-A', 'Aktif', 1, 'in_progress');",
+                [],
+            )
+            .unwrap();
+            let sid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO counseling_records (student_id, session_date, service_type, summary, follow_up_plan)
+                 VALUES ($1, '2026-12-01', 'Konseling Individu', 'Kesulitan manajemen waktu belajar', 'Pantau jadwal harian');",
+                [sid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO calendar_events (title, category, start_at, end_at, all_day, location, status)
+                 VALUES ('Rapat Koordinasi Wali Kelas', 'umum', '2026-12-04T09:00:00', '2026-12-04T10:00:00', 0, 'Ruang BK', 'terjadwal');",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rpl_documents (
+                    academic_year, semester, target_class, service_component, service_domain,
+                    topic, skkpd_goal, method, media, status, tanggal_rencana
+                 ) VALUES ('2026/2027', 'Ganjil', 'XI-A', 'Layanan Dasar', 'Belajar', 'Strategi Belajar Efektif', 'Kematangan Intelektual', 'Diskusi', 'Slide', 'terjadwal', '2026-12-05');",
+                [],
+            )
+            .unwrap();
+        }
+
+        let guard = db_state.lock_conn().unwrap();
+        let conn = guard.as_ref().unwrap();
+        let today = "2026-12-03";
+
+        let prompt_agenda = build_grounded_system_prompt(
+            conn,
+            "Cek jadwal minggu ini yang belum terlaksana",
+            today,
+        );
+        assert!(prompt_agenda.contains("[DATA AKTUAL SI GURU BK]"));
+        assert!(prompt_agenda.contains("Kamis, 3 Desember 2026 (2026-12-03)"));
+        assert!(prompt_agenda.contains("2026-11-30 s.d. 2026-12-06"));
+        assert!(prompt_agenda.contains("Rapat Koordinasi Wali Kelas"));
+        assert!(prompt_agenda.contains("Strategi Belajar Efektif"));
+        assert!(prompt_agenda.contains("DILARANG KERAS meminta ID internal"));
+
+        let prompt_student = build_grounded_system_prompt(conn, "Bagaimana kondisi Alina?", today);
+        assert!(prompt_student.contains("Alina Syifa Pramesti"));
+        assert!(prompt_student.contains("XI-A"));
+        assert!(prompt_student.contains("0081112233"));
+        assert!(prompt_student.contains("Prioritas Early Warning"));
+
+        let prompt_rpl = build_grounded_system_prompt(conn, "Ringkas progres RPL saat ini", today);
+        assert!(prompt_rpl.contains("Total 1 dokumen"));
+        assert!(prompt_rpl.contains("Terjadwal: 1"));
+        assert!(prompt_rpl.contains("Strategi Belajar Efektif"));
+    }
+
+    #[test]
+    fn schedule_fallback_parses_student_relative_date_time_and_location() {
+        let (_dir, db_state) = setup_unlocked_db("sched_fallback");
+        {
+            let guard = db_state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, class_name, status)
+                 VALUES ('0099887766', 'Alina Syifa Pramesti', 'XI-A', 'Aktif');",
+                [],
+            )
+            .unwrap();
+        }
+
+        let guard = db_state.lock_conn().unwrap();
+        let conn = guard.as_ref().unwrap();
+        let today = "2026-12-03";
+
+        let act1 = parse_schedule_proposal_fallback(
+            conn,
+            "Buatkan jadwal konseling untuk Alina Syifa Pramesti besok jam 9 pagi",
+            today,
+        )
+        .expect("Harus menghasilkan draf agenda");
+        match act1.detail {
+            AiActionDetail::CreateCalendarEvent(p) => {
+                assert!(p.title.contains("Alina Syifa Pramesti"));
+                assert_eq!(p.start_at, "2026-12-04T09:00:00");
+                assert_eq!(p.category.as_deref(), Some("layanan"));
+                assert_eq!(p.all_day, Some(false));
+                assert!(p.description.as_deref().unwrap_or("").contains("XI-A"));
+            }
+            other => panic!("Expected CreateCalendarEvent, got {other:?}"),
+        }
+
+        let act2 = parse_schedule_proposal_fallback(
+            conn,
+            "Usulkan agenda konseling tindak lanjut besok pukul 09:00 di Ruang BK",
+            today,
+        )
+        .expect("Harus menghasilkan draf agenda dengan lokasi");
+        match act2.detail {
+            AiActionDetail::CreateCalendarEvent(p) => {
+                assert_eq!(p.start_at, "2026-12-04T09:00:00");
+                assert_eq!(p.location.as_deref(), Some("Ruang BK"));
+                assert_eq!(p.category.as_deref(), Some("layanan"));
+            }
+            other => panic!("Expected CreateCalendarEvent, got {other:?}"),
+        }
+
+        let act3 = parse_schedule_proposal_fallback(
+            conn,
+            "Jadwalkan mediasi lusa jam 2 siang di Ruang Kepala Sekolah",
+            today,
+        )
+        .expect("Harus mengonversi jam 2 siang menjadi 14:00");
+        match act3.detail {
+            AiActionDetail::CreateCalendarEvent(p) => {
+                assert_eq!(p.start_at, "2026-12-05T14:00:00");
+                assert_eq!(p.location.as_deref(), Some("Ruang Kepala Sekolah"));
+            }
+            other => panic!("Expected CreateCalendarEvent, got {other:?}"),
+        }
+
+        // Pertanyaan baca tidak boleh memicu draf usulan jadwal
+        assert!(!is_schedule_proposal_intent(
+            "Cek jadwal agenda BK minggu ini dan tampilkan yang belum terlaksana."
+        ));
+    }
+
+    #[test]
+    fn chat_history_trim_and_anti_loop_payload_limit_to_6_messages() {
+        let mut msgs = Vec::new();
+        for i in 1..=5 {
+            msgs.push(AiChatMessageInput {
+                role: "user".to_string(),
+                content: format!("Pertanyaan {i}"),
+            });
+            msgs.push(AiChatMessageInput {
+                role: "assistant".to_string(),
+                content: format!("Jawaban {i}"),
+            });
+        }
+        let trimmed = trim_chat_history(&msgs, MAX_LLM_HISTORY_MESSAGES).unwrap();
+        assert_eq!(trimmed.len(), 6);
+        assert_eq!(trimmed[0].content, "Pertanyaan 3");
+        assert_eq!(trimmed[5].content, "Jawaban 5");
+
+        let (_dir, db_state) = setup_unlocked_db("chat_trim_http");
+        {
+            let guard = db_state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, class_name, status)
+                 VALUES ('0077665544', 'Alina Syifa Pramesti', 'XI-A', 'Aktif');",
+                [],
+            )
+            .unwrap();
+        }
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{}:{}", addr.ip(), addr.port());
+
+        let handle = std::thread::spawn(move || {
+            let mut req = server.recv().unwrap();
+            let mut body_str = String::new();
+            std::io::Read::read_to_string(req.as_reader(), &mut body_str).unwrap();
+            let payload: JsonValue = serde_json::from_str(&body_str).unwrap();
+
+            // 1 system prompt + maksimal 6 pesan riwayat = 7 pesan
+            let sent_msgs = payload["messages"].as_array().unwrap();
+            assert_eq!(sent_msgs.len(), 7);
+            assert_eq!(sent_msgs[0]["role"], "system");
+            assert_eq!(sent_msgs[1]["content"], "Jawaban 3");
+            assert_eq!(
+                sent_msgs[6]["content"],
+                "Buatkan jadwal konseling untuk Alina Syifa Pramesti besok jam 9 pagi"
+            );
+
+            // Verifikasi parameter anti-looping
+            assert_eq!(payload["temperature"], 0.2);
+            assert_eq!(payload["top_p"], 0.85);
+            assert_eq!(payload["repeat_penalty"], 1.15);
+            assert_eq!(payload["presence_penalty"], 0.2);
+            assert_eq!(payload["max_tokens"], 512);
+
+            // Simulasi model 1.5B gagal memancarkan tool_calls dan malah meminta ID
+            let resp = json!({
+                "choices": [{
+                    "message": {
+                        "content": "Mohon sebutkan ID siswa terlebih dahulu."
+                    }
+                }]
+            });
+            let _ = req.respond(
+                tiny_http::Response::from_string(resp.to_string()).with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                ),
+            );
+        });
+
+        let mut req_msgs = msgs;
+        req_msgs.push(AiChatMessageInput {
+            role: "user".to_string(),
+            content: "Buatkan jadwal konseling untuk Alina Syifa Pramesti besok jam 9 pagi"
+                .to_string(),
+        });
+
+        let proc_state = AiManagedProcessState::new();
+        let res = tauri::async_runtime::block_on(run_ai_chat(
+            &db_state,
+            &proc_state,
+            AiChatRequest {
+                base_url,
+                model: "Qwen2.5 1.5B Lokal".to_string(),
+                messages: req_msgs,
+            },
+        ))
+        .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(res.proposed_actions.len(), 1);
+        assert!(!res.reply.to_ascii_lowercase().contains("id siswa"));
+    }
+
+    #[test]
+    fn check_local_connection_cleans_windows_gguf_model_path_from_llama_server() {
+        let (_dir, db_state) = setup_unlocked_db("clean_model_path");
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = srv.server_addr().to_ip().unwrap().port();
+        let proc_state = AiManagedProcessState::new();
+        proc_state.set_test_session(port, "test-secret");
+
+        let handle = std::thread::spawn(move || {
+            let req = srv.recv().unwrap();
+            let resp = json!({
+                "data": [{
+                    "id": r"C:\Users\Administrator\AppData\Roaming\com.sigurubk\ai-runtime\models\qwen2.5-1.5b-instruct-q4_k_m.gguf"
+                }]
+            });
+            let _ = req.respond(tiny_http::Response::from_string(resp.to_string()));
+        });
+
+        let status = tauri::async_runtime::block_on(check_local_connection(
+            &db_state,
+            &proc_state,
+            format!("http://127.0.0.1:{port}/v1"),
+        ))
+        .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(status.models, vec!["Qwen2.5 1.5B Lokal"]);
     }
 }

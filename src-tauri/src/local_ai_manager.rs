@@ -30,6 +30,7 @@ pub const QWEN_MODEL_SHA256: &str =
     "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e";
 
 const DEFAULT_MODEL_FILENAME: &str = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
+pub const DEFAULT_MODEL_DISPLAY_NAME: &str = "Qwen2.5 1.5B Lokal";
 const LLAMA_ARCHIVE_FILENAME: &str = "llama-b12927-bin-win-cpu-x64.zip";
 const PREFERRED_PORT: u16 = 8080;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -303,6 +304,34 @@ fn find_server_binary_in(dir: &Path) -> Option<PathBuf> {
         return Some(direct);
     }
     None
+}
+
+pub fn format_model_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Pecah manual pada '\' dan '/' agar path Windows tetap bersih saat dijalankan di OS mana pun.
+    let base = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if base.is_empty() {
+        return String::new();
+    }
+    let without_gguf = if base.len() > 5 && base[base.len() - 5..].eq_ignore_ascii_case(".gguf") {
+        &base[..base.len() - 5]
+    } else {
+        base
+    };
+    let default_stem = DEFAULT_MODEL_FILENAME.trim_end_matches(".gguf");
+    if base.eq_ignore_ascii_case(DEFAULT_MODEL_FILENAME)
+        || without_gguf.eq_ignore_ascii_case(default_stem)
+    {
+        return DEFAULT_MODEL_DISPLAY_NAME.to_string();
+    }
+    without_gguf.to_string()
 }
 
 fn find_installed_model(models_dir: &Path) -> Option<PathBuf> {
@@ -936,10 +965,11 @@ pub fn get_managed_status_in_dir(
         .or_else(|| {
             model_path
                 .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
+                .and_then(|p| p.to_str())
                 .map(ToString::to_string)
-        });
+        })
+        .map(|raw| format_model_display_name(&raw))
+        .filter(|name| !name.is_empty());
     let installing = proc_state.is_installing();
     let (last_progress, last_install_error) = proc_state.install_tracking_snapshot();
 
@@ -1229,6 +1259,26 @@ pub fn cancel_managed_install_in_dir(
     Ok(())
 }
 
+fn build_llama_server_args(
+    model_path: &Path,
+    port: u16,
+    api_key: &str,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        "-m".into(),
+        model_path.as_os_str().to_os_string(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string().into(),
+        "-c".into(),
+        "4096".into(),
+        "--jinja".into(),
+        "--api-key".into(),
+        api_key.into(),
+    ]
+}
+
 pub async fn start_managed_runtime_in_dir(
     db_state: &DbState,
     proc_state: &AiManagedProcessState,
@@ -1251,23 +1301,14 @@ pub async fn start_managed_runtime_in_dir(
 
     let port = find_available_loopback_port(PREFERRED_PORT)?;
     let api_key = Zeroizing::new(generate_session_api_key()?);
-    let model_name = model_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(DEFAULT_MODEL_FILENAME)
-        .to_string();
+    let model_name = format_model_display_name(
+        model_path
+            .to_str()
+            .unwrap_or(DEFAULT_MODEL_FILENAME),
+    );
 
     let mut cmd = Command::new(&abs_bin_path);
-    cmd.arg("-m")
-        .arg(&model_path)
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("-c")
-        .arg("4096")
-        .arg("--api-key")
-        .arg(api_key.as_str())
+    cmd.args(build_llama_server_args(&model_path, port, api_key.as_str()))
         .current_dir(&abs_bin_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1453,7 +1494,43 @@ mod tests {
         let ready = get_managed_status_in_dir(&db_state, &proc_state, &dir.0).unwrap();
         assert!(ready.installed);
         assert_eq!(ready.disk_usage_bytes, 465);
-        assert_eq!(ready.model_name.as_deref(), Some(DEFAULT_MODEL_FILENAME));
+        assert_eq!(ready.model_name.as_deref(), Some(DEFAULT_MODEL_DISPLAY_NAME));
+    }
+
+    #[test]
+    fn format_model_display_name_strips_paths_and_gguf_extension() {
+        assert_eq!(
+            format_model_display_name(
+                r"C:\Users\Administrator\AppData\Roaming\siapbk\ai-runtime\models\qwen2.5-1.5b-instruct-q4_k_m.gguf"
+            ),
+            "Qwen2.5 1.5B Lokal"
+        );
+        assert_eq!(
+            format_model_display_name("/home/guru/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"),
+            "Qwen2.5 1.5B Lokal"
+        );
+        assert_eq!(
+            format_model_display_name(r"D:\Models\gemma-2-2b-it-Q4_K_M.GGUF"),
+            "gemma-2-2b-it-Q4_K_M"
+        );
+        assert_eq!(
+            format_model_display_name("/var/lib/ai/phi-3-mini.gguf"),
+            "phi-3-mini"
+        );
+        assert_eq!(format_model_display_name("qwen2.5:1.5b"), "qwen2.5:1.5b");
+        assert_eq!(format_model_display_name("   "), "");
+    }
+
+    #[test]
+    fn llama_server_args_include_jinja_and_session_api_key() {
+        let model = Path::new(r"C:\ai-runtime\models\qwen2.5-1.5b-instruct-q4_k_m.gguf");
+        let args: Vec<String> = build_llama_server_args(model, 8080, "secret-key")
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--jinja".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--api-key", "secret-key"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "8080"]));
     }
 
     #[test]

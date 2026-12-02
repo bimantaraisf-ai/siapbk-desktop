@@ -17,6 +17,7 @@ import {
   Power,
   PowerOff,
   RefreshCw,
+  RotateCcw,
   Send,
   ShieldCheck,
   Sparkles,
@@ -212,6 +213,17 @@ const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
     prompt: 'Usulkan agenda konseling tindak lanjut besok pukul 09:00 di Ruang BK.',
   },
 ];
+
+function formatModelDisplayName(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  const base = trimmed.split(/[\\/]/).pop()?.trim() ?? trimmed;
+  const withoutGguf = base.toLowerCase().endsWith('.gguf') ? base.slice(0, -5) : base;
+  if (withoutGguf.toLowerCase() === 'qwen2.5-1.5b-instruct-q4_k_m') {
+    return 'Qwen2.5 1.5B Lokal';
+  }
+  return withoutGguf;
+}
 
 function formatBytesId(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -689,7 +701,7 @@ export function LocalAiDrawer({
     setSending(true);
 
     try {
-      const historyPayload: AiChatMessageInput[] = nextTurns.slice(-12).map((t) => ({
+      const historyPayload: AiChatMessageInput[] = nextTurns.slice(-6).map((t) => ({
         role: t.role,
         content: t.content,
       }));
@@ -762,6 +774,13 @@ export function LocalAiDrawer({
     });
   };
 
+  const handleResetChat = () => {
+    if (sending) return;
+    setTurns([]);
+    setInputText('');
+    setErrorMsg('');
+  };
+
   if (!open) return null;
 
   const isManagedRunning = Boolean(managedStatus?.running);
@@ -770,6 +789,9 @@ export function LocalAiDrawer({
   const isIntegrityOrCancelError =
     /sha-256|integritas|korup|dibatalkan|zip/i.test(installError) || !hasIncompleteDownload;
   const diskUsageLabel = formatBytesId(managedStatus?.diskUsageBytes ?? 0);
+  const displayModelLabel = formatModelDisplayName(selectedModel);
+  const managedModelLabel =
+    formatModelDisplayName(managedStatus?.modelName) || 'Qwen2.5 1.5B Lokal';
 
   return (
     <div
@@ -804,16 +826,27 @@ export function LocalAiDrawer({
                 </span>
               </div>
               <p className="truncate text-xs text-[#475569]">
-                {connectedUrl && selectedModel
+                {connectedUrl && displayModelLabel
                   ? isManagedRunning && connectedUrl === managedStatus?.baseUrl
-                    ? `AI Instan Aktif • ${selectedModel}`
-                    : `${activePresetMeta.label} • ${selectedModel}`
+                    ? `AI Instan Aktif • ${displayModelLabel}`
+                    : `${activePresetMeta.label} • ${displayModelLabel}`
                   : 'Opsional • Berjalan di perangkat lokal'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleResetChat}
+              disabled={sending || (turns.length === 0 && !errorMsg)}
+              aria-label="Mulai chat baru"
+              title="Mulai percakapan baru"
+              className="inline-flex items-center gap-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-medium text-[#334155] transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Chat Baru</span>
+            </button>
             <button
               type="button"
               onClick={() => setSetupExpanded((v) => !v)}
@@ -1003,7 +1036,7 @@ export function LocalAiDrawer({
                       {isManagedRunning ? 'Aktif' : 'Siap Dipakai'}
                     </span>
                     <span className="truncate text-xs font-medium text-[#0F172A]">
-                      {managedStatus?.modelName || 'qwen2.5-1.5b-instruct-q4_k_m.gguf'}
+                      {managedModelLabel}
                     </span>
                   </div>
 
@@ -1188,7 +1221,7 @@ export function LocalAiDrawer({
                         ) : (
                           models.map((m) => (
                             <option key={m} value={m}>
-                              {m}
+                              {formatModelDisplayName(m)}
                             </option>
                           ))
                         )}
