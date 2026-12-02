@@ -14,6 +14,7 @@ import {
   Moon,
   Settings,
   ShieldCheck,
+  Sparkles,
   Sun,
   Users,
 } from 'lucide-react';
@@ -90,6 +91,9 @@ const SettingsPage = lazy(() =>
 );
 const StudentsPage = lazy(() =>
   import('./pages/StudentsPage').then((m) => ({ default: m.StudentsPage })),
+);
+const LocalAiDrawer = lazy(() =>
+  import('./components/LocalAiDrawer').then((m) => ({ default: m.LocalAiDrawer })),
 );
 import type {
   AkpdQuestionRow,
@@ -169,6 +173,8 @@ export function App() {
   const [selectedStudentId, setSelectedStudentId] = useState<number | null>(null);
   const [prefillRpl, setPrefillRpl] = useState<PrefillRplRequest | null>(null);
   const [prefillCounseling, setPrefillCounseling] = useState<PrefillCounselingRequest | null>(null);
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [aiDrawerMounted, setAiDrawerMounted] = useState(false);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const toastTimer = useRef<number | null>(null);
   const loadDataReqIdRef = useRef(0);
@@ -249,6 +255,8 @@ export function App() {
   const lockApp = useCallback(async () => {
     setLocked(true);
     setSensitiveUnlocked(false);
+    setAiDrawerOpen(false);
+    setAiDrawerMounted(false);
     if (isTauriRuntime()) {
       await stopLanServer().catch(() => {});
       setLanStatus(EMPTY_LAN_STATUS);
@@ -545,6 +553,24 @@ export function App() {
         </nav>
 
         <div className="space-y-2 border-t border-[#E2E8F0] p-3">
+          <button
+            type="button"
+            onClick={() => {
+              setAiDrawerMounted(true);
+              setAiDrawerOpen(true);
+            }}
+            aria-expanded={aiDrawerOpen}
+            className="flex w-full items-center justify-between rounded-lg border border-[#99F6E4] bg-[#F0FDFA] px-3 py-2 text-xs font-semibold text-[#0F766E] transition hover:bg-[#CCFBF1]/60 focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none"
+          >
+            <span className="flex items-center gap-2">
+              <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Asisten AI Lokal</span>
+            </span>
+            <span className="rounded-full bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#0F766E]">
+              Opsional
+            </span>
+          </button>
+
           {(settings.hide_sidebar_donation ?? 0) === 0 && (
             <button
               type="button"
@@ -801,6 +827,17 @@ export function App() {
           </Suspense>
         </div>
       </main>
+
+      {aiDrawerMounted && (
+        <Suspense fallback={null}>
+          <LocalAiDrawer
+            open={aiDrawerOpen}
+            onClose={() => setAiDrawerOpen(false)}
+            onReload={reloadAll}
+            notify={notify}
+          />
+        </Suspense>
+      )}
 
       <ToastRegion notice={notice} onDismiss={() => setNotice(null)} />
     </div>

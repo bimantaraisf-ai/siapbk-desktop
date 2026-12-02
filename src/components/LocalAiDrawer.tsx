@@ -1,0 +1,914 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Bot,
+  CalendarPlus,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  FileCheck2,
+  Loader2,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { formatInvokeError, isTauriRuntime } from '../lib/db';
+import { btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
+import { invoke } from '@tauri-apps/api/core';
+
+type ProviderPresetId = 'ollama' | 'lm_studio' | 'llama_server' | 'custom';
+
+export interface DetectedLocalProvider {
+  id: string;
+  name: string;
+  baseUrl: string;
+  models: string[];
+}
+
+export interface LocalConnectionStatus {
+  baseUrl: string;
+  reachable: boolean;
+  models: string[];
+}
+
+export interface AiChatMessageInput {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export type AiProposedAction =
+  | {
+      actionId: string;
+      summary: string;
+      actionType: 'create_calendar_event';
+      payload: {
+        title: string;
+        description?: string | null;
+        category?: string | null;
+        startAt: string;
+        endAt?: string | null;
+        allDay?: boolean | null;
+        location?: string | null;
+        status?: string | null;
+      };
+    }
+  | {
+      actionId: string;
+      summary: string;
+      actionType: 'update_calendar_event';
+      payload: {
+        id: number;
+        title?: string | null;
+        description?: string | null;
+        category?: string | null;
+        startAt?: string | null;
+        endAt?: string | null;
+        allDay?: boolean | null;
+        location?: string | null;
+        status?: string | null;
+      };
+    }
+  | {
+      actionId: string;
+      summary: string;
+      actionType: 'update_rpl_status';
+      payload: {
+        id: number;
+        status: string;
+        tanggalRencana?: string | null;
+        waktuMulai?: string | null;
+        waktuSelesai?: string | null;
+        tanggalRealisasi?: string | null;
+        catatanEvaluasi?: string | null;
+      };
+    };
+
+interface AiChatResponse {
+  reply: string;
+  proposedActions: AiProposedAction[];
+}
+
+interface AiApplyActionResult {
+  actionId: string;
+  actionType: string;
+  message: string;
+}
+
+interface ActionCardState {
+  action: AiProposedAction;
+  status: 'pending' | 'applying' | 'applied' | 'cancelled';
+  resultMessage?: string;
+}
+
+interface ChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  actions?: ActionCardState[];
+}
+
+interface ProviderPresetMeta {
+  id: ProviderPresetId;
+  label: string;
+  badge: string;
+  defaultUrl: string;
+  ramDisclaimer: string;
+  setupGuide: string;
+}
+
+const PROVIDER_PRESETS: ProviderPresetMeta[] = [
+  {
+    id: 'ollama',
+    label: 'Ollama',
+    badge: 'Port 11434',
+    defaultUrl: 'http://127.0.0.1:11434/v1',
+    ramDisclaimer:
+      'Minimal RAM 4–6 GB (4 GB untuk model 1.5B, disarankan 8 GB untuk model 3B). Berjalan ringan di latar belakang.',
+    setupGuide:
+      'Jalankan `ollama pull qwen2.5:1.5b` di terminal dan pastikan layanan Ollama aktif pada 127.0.0.1:11434.',
+  },
+  {
+    id: 'lm_studio',
+    label: 'LM Studio',
+    badge: 'GUI • 1234',
+    defaultUrl: 'http://127.0.0.1:1234/v1',
+    ramDisclaimer:
+      'Minimal RAM 8 GB. Praktis dengan tampilan visual (GUI), namun memerlukan memori ekstra selain model.',
+    setupGuide:
+      'Buka LM Studio, muat model ringan (mis. Qwen2.5 1.5B/3B), lalu buka tab Local Server dan klik Start Server (port 1234).',
+  },
+  {
+    id: 'llama_server',
+    label: 'llama-server (llama.cpp)',
+    badge: 'Paling Ringan',
+    defaultUrl: 'http://127.0.0.1:8080/v1',
+    ramDisclaimer:
+      'Minimal RAM 4 GB. Opsi paling ringan dan hemat memori tanpa antarmuka grafis, ideal untuk laptop spesifikasi terbatas.',
+    setupGuide:
+      'Jalankan `llama-server -m model-anda.gguf --host 127.0.0.1 --port 8080` pada terminal lokal.',
+  },
+  {
+    id: 'custom',
+    label: 'Server Kustom (localhost)',
+    badge: 'Loopback',
+    defaultUrl: 'http://127.0.0.1:11434/v1',
+    ramDisclaimer:
+      'Minimal RAM bergantung aplikasi & bobot model (1.5B ≥ 4 GB, 3B ≥ 8 GB, 7B+ ≥ 16 GB).',
+    setupGuide:
+      'Pastikan server OpenAI-compatible berjalan di alamat loopback (127.0.0.1, localhost, atau [::1]) lalu klik Cek Koneksi.',
+  },
+];
+
+const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
+  {
+    label: 'Cek jadwal minggu ini',
+    prompt: 'Cek jadwal agenda BK minggu ini dan tampilkan yang belum terlaksana.',
+  },
+  {
+    label: 'Ringkas progres RPL',
+    prompt: 'Ringkas progres Program & RPL saat ini beserta dokumen yang masih draft atau tertunda.',
+  },
+  {
+    label: 'Cari data siswa',
+    prompt: 'Cari ringkasan data siswa yang memiliki tanda risiko atau intervensi aktif.',
+  },
+  {
+    label: 'Usulkan jadwal konseling',
+    prompt: 'Usulkan agenda konseling tindak lanjut besok pukul 09:00 di Ruang BK.',
+  },
+];
+
+function actionDetailRows(action: AiProposedAction): Array<{ label: string; value: string }> {
+  if (action.actionType === 'create_calendar_event') {
+    const p = action.payload;
+    return [
+      { label: 'Judul Agenda', value: p.title },
+      { label: 'Mulai', value: p.startAt },
+      ...(p.endAt ? [{ label: 'Selesai', value: p.endAt }] : []),
+      { label: 'Kategori', value: p.category || 'umum' },
+      { label: 'Status', value: p.status || 'terjadwal' },
+      ...(p.location ? [{ label: 'Lokasi', value: p.location }] : []),
+      ...(p.description ? [{ label: 'Catatan', value: p.description }] : []),
+    ];
+  }
+  if (action.actionType === 'update_calendar_event') {
+    const p = action.payload;
+    return [
+      { label: 'ID Agenda', value: `#${p.id}` },
+      ...(p.title ? [{ label: 'Judul Baru', value: p.title }] : []),
+      ...(p.startAt ? [{ label: 'Mulai', value: p.startAt }] : []),
+      ...(p.endAt ? [{ label: 'Selesai', value: p.endAt }] : []),
+      ...(p.category ? [{ label: 'Kategori', value: p.category }] : []),
+      ...(p.status ? [{ label: 'Status Baru', value: p.status }] : []),
+      ...(p.location ? [{ label: 'Lokasi', value: p.location }] : []),
+      ...(p.description ? [{ label: 'Catatan', value: p.description }] : []),
+    ];
+  }
+  const p = action.payload;
+  return [
+    { label: 'ID Dokumen RPL', value: `#${p.id}` },
+    { label: 'Status Baru', value: p.status },
+    ...(p.tanggalRencana ? [{ label: 'Tanggal Rencana', value: p.tanggalRencana }] : []),
+    ...(p.waktuMulai || p.waktuSelesai
+      ? [{ label: 'Jam Layanan', value: `${p.waktuMulai || '--:--'} – ${p.waktuSelesai || '--:--'}` }]
+      : []),
+    ...(p.tanggalRealisasi ? [{ label: 'Tanggal Realisasi', value: p.tanggalRealisasi }] : []),
+    ...(p.catatanEvaluasi ? [{ label: 'Catatan Evaluasi', value: p.catatanEvaluasi }] : []),
+  ];
+}
+
+function actionHeading(actionType: AiProposedAction['actionType']): string {
+  if (actionType === 'create_calendar_event') return 'Tambah Agenda Kalender';
+  if (actionType === 'update_calendar_event') return 'Perbarui Agenda Kalender';
+  return 'Perbarui Status RPL';
+}
+
+export function LocalAiDrawer({
+  open,
+  onClose,
+  onReload,
+  notify,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onReload: () => Promise<void>;
+  notify: (tone: 'success' | 'error' | 'info', text: string) => void;
+}) {
+  const [selectedPreset, setSelectedPreset] = useState<ProviderPresetId>('ollama');
+  const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:11434/v1');
+  const [detectedProviders, setDetectedProviders] = useState<DetectedLocalProvider[]>([]);
+  const [models, setModels] = useState<string[]>([]);
+  const [selectedModel, setSelectedModel] = useState('');
+  const [connectedUrl, setConnectedUrl] = useState('');
+  const [setupExpanded, setSetupExpanded] = useState(true);
+
+  const [detecting, setDetecting] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [inputText, setInputText] = useState('');
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+
+  const chatEndRef = useRef<HTMLDivElement>(null);
+
+  const activePresetMeta = useMemo(
+    () => PROVIDER_PRESETS.find((p) => p.id === selectedPreset) ?? PROVIDER_PRESETS[0],
+    [selectedPreset],
+  );
+
+  const detectedById = useMemo(() => {
+    const map = new Map<string, DetectedLocalProvider>();
+    for (const p of detectedProviders) map.set(p.id, p);
+    return map;
+  }, [detectedProviders]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (open) {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [open, turns, sending]);
+
+  const applyDetectedProvider = useCallback((provider: DetectedLocalProvider) => {
+    const presetId: ProviderPresetId =
+      provider.id === 'ollama' || provider.id === 'lm_studio' || provider.id === 'llama_server'
+        ? provider.id
+        : 'custom';
+    setSelectedPreset(presetId);
+    setBaseUrl(provider.baseUrl);
+    setConnectedUrl(provider.baseUrl);
+    setModels(provider.models);
+    setSelectedModel((prev) =>
+      prev && provider.models.includes(prev) ? prev : (provider.models[0] ?? ''),
+    );
+  }, []);
+
+  const handleDetectServers = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setErrorMsg('Asisten AI Lokal memerlukan aplikasi desktop SI Guru BK (runtime Tauri).');
+      return;
+    }
+    setDetecting(true);
+    setErrorMsg('');
+    try {
+      const found = await invoke<DetectedLocalProvider[]>('ai_detect_local_servers');
+      setDetectedProviders(found);
+      if (found.length > 0) {
+        applyDetectedProvider(found[0]);
+        setSetupExpanded(false);
+        notify('success', `${found.length} server AI lokal terdeteksi (${found[0].name}).`);
+      } else {
+        setConnectedUrl('');
+        setModels([]);
+        setSelectedModel('');
+        setSetupExpanded(true);
+        notify('info', 'Belum ada server AI lokal aktif pada port standar.');
+      }
+    } catch (err) {
+      setErrorMsg(formatInvokeError(err, 'Gagal memindai server AI lokal.'));
+    } finally {
+      setDetecting(false);
+    }
+  }, [applyDetectedProvider, notify]);
+
+  const handleCheckConnection = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setErrorMsg('Asisten AI Lokal memerlukan aplikasi desktop SI Guru BK (runtime Tauri).');
+      return;
+    }
+    setChecking(true);
+    setErrorMsg('');
+    try {
+      const status = await invoke<LocalConnectionStatus>('ai_check_connection', { baseUrl });
+      setBaseUrl(status.baseUrl);
+      setConnectedUrl(status.baseUrl);
+      setModels(status.models);
+      setSelectedModel((prev) =>
+        prev && status.models.includes(prev) ? prev : (status.models[0] ?? ''),
+      );
+      if (status.models.length > 0) {
+        setSetupExpanded(false);
+        notify('success', `Terhubung ke ${status.baseUrl} (${status.models.length} model).`);
+      } else {
+        notify('info', 'Server terjangkau, tetapi belum ada model yang terpasang.');
+      }
+    } catch (err) {
+      setConnectedUrl('');
+      setModels([]);
+      setSelectedModel('');
+      setErrorMsg(formatInvokeError(err, 'Gagal terhubung ke server AI lokal.'));
+    } finally {
+      setChecking(false);
+    }
+  }, [baseUrl, notify]);
+
+  const handleSelectPreset = (preset: ProviderPresetMeta) => {
+    setSelectedPreset(preset.id);
+    setErrorMsg('');
+    const detected = detectedById.get(preset.id);
+    if (detected) {
+      applyDetectedProvider(detected);
+    } else if (preset.id !== 'custom') {
+      setBaseUrl(preset.defaultUrl);
+      if (connectedUrl !== preset.defaultUrl) {
+        setConnectedUrl('');
+        setModels([]);
+        setSelectedModel('');
+      }
+    }
+  };
+
+  const handleSendMessage = async (rawPrompt?: string) => {
+    const text = (rawPrompt ?? inputText).trim();
+    if (!text || sending) return;
+
+    if (!isTauriRuntime()) {
+      setErrorMsg('Asisten AI Lokal memerlukan aplikasi desktop SI Guru BK (runtime Tauri).');
+      return;
+    }
+    if (!selectedModel.trim()) {
+      setErrorMsg('Pilih model terlebih dahulu atau jalankan Deteksi Server Otomatis.');
+      setSetupExpanded(true);
+      return;
+    }
+
+    const userTurn: ChatTurn = {
+      id: `u_${Date.now()}`,
+      role: 'user',
+      content: text,
+    };
+    const nextTurns = [...turns, userTurn];
+    setTurns(nextTurns);
+    if (!rawPrompt) setInputText('');
+    setErrorMsg('');
+    setSending(true);
+
+    try {
+      const historyPayload: AiChatMessageInput[] = nextTurns.slice(-12).map((t) => ({
+        role: t.role,
+        content: t.content,
+      }));
+      const res = await invoke<AiChatResponse>('ai_chat', {
+        request: {
+          baseUrl,
+          model: selectedModel,
+          messages: historyPayload,
+        },
+      });
+      const assistantTurn: ChatTurn = {
+        id: `a_${Date.now()}`,
+        role: 'assistant',
+        content: res.reply || 'Tidak ada teks balasan dari model.',
+        actions: (res.proposedActions ?? []).map((action) => ({
+          action,
+          status: 'pending',
+        })),
+      };
+      setTurns((prev) => [...prev, assistantTurn]);
+    } catch (err) {
+      setErrorMsg(formatInvokeError(err, 'Gagal memproses permintaan ke AI lokal.'));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const updateActionState = (
+    turnId: string,
+    actionId: string,
+    patch: Partial<ActionCardState>,
+  ) => {
+    setTurns((prev) =>
+      prev.map((turn) =>
+        turn.id !== turnId || !turn.actions
+          ? turn
+          : {
+              ...turn,
+              actions: turn.actions.map((item) =>
+                item.action.actionId === actionId ? { ...item, ...patch } : item,
+              ),
+            },
+      ),
+    );
+  };
+
+  const handleApplyAction = async (turnId: string, action: AiProposedAction) => {
+    updateActionState(turnId, action.actionId, { status: 'applying' });
+    setErrorMsg('');
+    try {
+      const res = await invoke<AiApplyActionResult>('ai_apply_action', { action });
+      updateActionState(turnId, action.actionId, {
+        status: 'applied',
+        resultMessage: res.message,
+      });
+      await onReload();
+      notify('success', res.message);
+    } catch (err) {
+      updateActionState(turnId, action.actionId, { status: 'pending' });
+      const msg = formatInvokeError(err, 'Gagal menerapkan perubahan ke database.');
+      setErrorMsg(msg);
+      notify('error', msg);
+    }
+  };
+
+  const handleCancelAction = (turnId: string, actionId: string) => {
+    updateActionState(turnId, actionId, {
+      status: 'cancelled',
+      resultMessage: 'Dibatalkan oleh pengguna.',
+    });
+  };
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-slate-900/25 backdrop-blur-[1px]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <section
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="local-ai-drawer-title"
+        className="flex h-full w-full max-w-[540px] flex-col border-l border-[#E2E8F0] bg-white text-[#0F172A] shadow-2xl"
+      >
+        {/* Header */}
+        <header className="flex items-center justify-between gap-3 border-b border-[#E2E8F0] bg-white px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#99F6E4] bg-[#F0FDFA] text-[#0F766E]">
+              <Sparkles className="h-4.5 w-4.5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2
+                  id="local-ai-drawer-title"
+                  className="truncate text-sm font-semibold text-[#0F172A]"
+                >
+                  Asisten AI Lokal
+                </h2>
+                <span className="inline-flex items-center gap-1 rounded-full border border-[#99F6E4] bg-[#F0FDFA] px-2 py-0.5 text-[10px] font-semibold text-[#0F766E]">
+                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                  100% Offline
+                </span>
+              </div>
+              <p className="truncate text-xs text-[#475569]">
+                {connectedUrl && selectedModel
+                  ? `${activePresetMeta.label} • ${selectedModel}`
+                  : 'Opsional • Berjalan di perangkat lokal'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSetupExpanded((v) => !v)}
+              aria-expanded={setupExpanded}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-medium text-[#334155] transition hover:bg-slate-100"
+            >
+              <span>Server</span>
+              {setupExpanded ? (
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Tutup Asisten AI Lokal"
+              className="rounded-lg p-2 text-[#475569] transition hover:bg-slate-100 hover:text-[#0F172A] focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+
+        {/* Panel Koneksi & Preset Provider */}
+        {setupExpanded && (
+          <div className="max-h-[54vh] space-y-3 overflow-y-auto border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#334155]">
+                Pilih Preset Provider Lokal
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleDetectServers()}
+                disabled={detecting || checking}
+                className={`${btnSecondary} px-3 py-1.5 text-xs`}
+              >
+                {detecting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F766E]" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                )}
+                <span>{detecting ? 'Memindai...' : 'Deteksi Server Otomatis'}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {PROVIDER_PRESETS.map((preset) => {
+                const isSelected = selectedPreset === preset.id;
+                const activeProvider = detectedById.get(preset.id);
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleSelectPreset(preset)}
+                    className={`flex flex-col items-start rounded-xl border p-3 text-left transition focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none ${
+                      isSelected
+                        ? 'border-[#0F766E] bg-white ring-1 ring-[#0F766E]/25'
+                        : 'border-[#E2E8F0] bg-white hover:border-[#CBD5E1]'
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-1.5">
+                      <span className="text-xs font-semibold text-[#0F172A]">{preset.label}</span>
+                      {activeProvider ? (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-0.5 text-[10px] font-semibold text-[#047857]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#059669]" />
+                          Aktif
+                        </span>
+                      ) : (
+                        <span className="rounded-full border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 text-[10px] font-medium text-[#475569]">
+                          {preset.badge}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-[#475569]">
+                      {preset.ramDisclaimer}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+              <div className="sm:col-span-7">
+                <label htmlFor="local-ai-url" className={labelCls}>
+                  URL Endpoint Loopback
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    id="local-ai-url"
+                    type="url"
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    placeholder="http://127.0.0.1:11434/v1"
+                    className={`${inputCls} py-1.5 text-xs`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleCheckConnection()}
+                    disabled={checking || detecting}
+                    className={`${btnSecondary} shrink-0 px-2.5 py-1.5 text-xs`}
+                  >
+                    {checking ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      'Cek'
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="sm:col-span-5">
+                <label htmlFor="local-ai-model" className={labelCls}>
+                  Model Terpasang
+                </label>
+                <select
+                  id="local-ai-model"
+                  value={selectedModel}
+                  onChange={(e) => setSelectedModel(e.target.value)}
+                  disabled={models.length === 0}
+                  className={`${inputCls} py-1.5 text-xs disabled:bg-slate-100`}
+                >
+                  {models.length === 0 ? (
+                    <option value="">Belum ada model</option>
+                  ) : (
+                    models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+            </div>
+
+            {/* Catatan Patokan RAM & Privasi */}
+            <div className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-[11px] leading-relaxed text-[#475569]">
+              <p className="flex items-start gap-1.5">
+                <Cpu className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0F766E]" aria-hidden="true" />
+                <span>
+                  <strong className="text-[#0F172A]">Patokan RAM model:</strong>{' '}
+                  Rekomendasi ringan: <code className="font-mono text-[#0F172A]">qwen2.5:1.5b</code>{' '}
+                  — min. 4 GB RAM; <code className="font-mono text-[#0F172A]">qwen2.5:3b</code> —
+                  min. 8 GB RAM.
+                </span>
+              </p>
+              <p className="mt-1 flex items-start gap-1.5">
+                <ShieldCheck
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0F766E]"
+                  aria-hidden="true"
+                />
+                <span>
+                  Proses AI berjalan 100% lokal di perangkat Anda sehingga data siswa tidak pernah
+                  dikirim ke internet.
+                </span>
+              </p>
+            </div>
+
+            {!connectedUrl && (
+              <div className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-[11px] leading-relaxed text-[#92400E]">
+                <strong className="font-semibold">Panduan {activePresetMeta.label}:</strong>{' '}
+                {activePresetMeta.setupGuide}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Banner Error */}
+        {errorMsg && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 border-b border-[#FECACA] bg-[#FEF2F2] px-5 py-2.5 text-xs text-[#B91C1C]"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="flex-1">{errorMsg}</span>
+            <button
+              type="button"
+              onClick={() => setErrorMsg('')}
+              aria-label="Tutup pesan galat"
+              className="rounded p-0.5 hover:bg-black/5"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        {/* Area Percakapan */}
+        <div className="flex-1 space-y-4 overflow-y-auto bg-white px-5 py-4">
+          {turns.length === 0 ? (
+            <div className="space-y-4 py-4">
+              <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#0F172A]">
+                  <Bot className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+                  <span>Mulai Tanya Asisten BK Lokal</span>
+                </div>
+                <p className="mt-1.5 text-xs leading-relaxed text-[#475569]">
+                  Tanyakan ringkasan siswa, progres RPL, jadwal minggu ini, atau minta draf agenda
+                  baru. Setiap perubahan data selalu meminta konfirmasi Anda terlebih dahulu.
+                </p>
+              </div>
+
+              <div>
+                <p className="mb-2 text-[11px] font-semibold tracking-wide text-[#475569] uppercase">
+                  Contoh Pertanyaan Cepat
+                </p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {QUICK_PROMPTS.map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      disabled={sending}
+                      onClick={() => void handleSendMessage(item.prompt)}
+                      className="rounded-xl border border-[#E2E8F0] bg-white px-3 py-2.5 text-left transition hover:border-[#0F766E] hover:bg-[#F0FDFA]/40 focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none disabled:opacity-50"
+                    >
+                      <p className="text-xs font-semibold text-[#0F172A]">{item.label}</p>
+                      <p className="mt-0.5 line-clamp-2 text-[11px] text-[#475569]">
+                        {item.prompt}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : (
+            turns.map((turn) => (
+              <div
+                key={turn.id}
+                className={`flex flex-col ${turn.role === 'user' ? 'items-end' : 'items-start'}`}
+              >
+                <div
+                  className={`max-w-[92%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
+                    turn.role === 'user'
+                      ? 'bg-[#0F766E] text-white'
+                      : 'border border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A]'
+                  }`}
+                >
+                  {turn.content}
+                </div>
+
+                {turn.actions && turn.actions.length > 0 && (
+                  <div className="mt-2.5 w-full space-y-2.5">
+                    {turn.actions.map((item) => {
+                      const rows = actionDetailRows(item.action);
+                      const isRpl = item.action.actionType === 'update_rpl_status';
+                      return (
+                        <div
+                          key={item.action.actionId}
+                          className="rounded-xl border border-[#CBD5E1] bg-white p-3.5 shadow-xs"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              {isRpl ? (
+                                <FileCheck2
+                                  className="h-4 w-4 shrink-0 text-[#0F766E]"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <CalendarPlus
+                                  className="h-4 w-4 shrink-0 text-[#0F766E]"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <div>
+                                <p className="text-xs font-semibold text-[#0F172A]">
+                                  Konfirmasi: {actionHeading(item.action.actionType)}
+                                </p>
+                                <p className="text-[11px] text-[#475569]">{item.action.summary}</p>
+                              </div>
+                            </div>
+                          </div>
+
+                          <dl className="mt-2.5 divide-y divide-[#E2E8F0] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1">
+                            {rows.map((row) => (
+                              <div
+                                key={`${row.label}-${row.value}`}
+                                className="flex items-start justify-between gap-3 py-1.5 text-[11px]"
+                              >
+                                <dt className="shrink-0 font-medium text-[#475569]">{row.label}</dt>
+                                <dd className="text-right font-semibold text-[#0F172A]">
+                                  {row.value}
+                                </dd>
+                              </div>
+                            ))}
+                          </dl>
+
+                          {item.status === 'applied' ? (
+                            <div className="mt-3 flex items-center gap-1.5 rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] px-3 py-2 text-xs font-medium text-[#047857]">
+                              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                              <span>{item.resultMessage || 'Perubahan diterapkan.'}</span>
+                            </div>
+                          ) : item.status === 'cancelled' ? (
+                            <div className="mt-3 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs text-[#475569]">
+                              {item.resultMessage || 'Usulan dibatalkan.'}
+                            </div>
+                          ) : (
+                            <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                disabled={item.status === 'applying'}
+                                onClick={() => handleCancelAction(turn.id, item.action.actionId)}
+                                className={`${btnSecondary} px-3 py-1.5 text-xs`}
+                              >
+                                Batalkan
+                              </button>
+                              <button
+                                type="button"
+                                disabled={item.status === 'applying'}
+                                onClick={() => void handleApplyAction(turn.id, item.action)}
+                                className={`${btnPrimary} px-3 py-1.5 text-xs`}
+                              >
+                                {item.status === 'applying' ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                                )}
+                                <span>Terapkan Perubahan</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+
+          {sending && (
+            <div className="flex items-center gap-2 text-xs text-[#475569]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F766E]" aria-hidden="true" />
+              <span>Memproses secara lokal di perangkat...</span>
+            </div>
+          )}
+          <div ref={chatEndRef} />
+        </div>
+
+        {/* Input Chat */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleSendMessage();
+          }}
+          className="border-t border-[#E2E8F0] bg-white px-5 py-3.5"
+        >
+          {turns.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {QUICK_PROMPTS.map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  disabled={sending}
+                  onClick={() => void handleSendMessage(item.prompt)}
+                  className="rounded-full border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-[11px] font-medium text-[#334155] transition hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-50"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="flex items-end gap-2">
+            <label htmlFor="local-ai-prompt" className="sr-only">
+              Tulis pesan untuk Asisten AI Lokal
+            </label>
+            <textarea
+              id="local-ai-prompt"
+              rows={2}
+              value={inputText}
+              onChange={(e) => setInputText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSendMessage();
+                }
+              }}
+              placeholder={
+                selectedModel
+                  ? 'Tulis pertanyaan atau minta draf agenda...'
+                  : 'Deteksi / pilih model terlebih dahulu...'
+              }
+              className={`${inputCls} min-h-[44px] resize-none py-2 text-xs`}
+            />
+            <button
+              type="submit"
+              disabled={sending || !inputText.trim()}
+              aria-label="Kirim pesan"
+              className={`${btnPrimary} h-10 shrink-0 px-3.5`}
+            >
+              {sending ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Send className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}
