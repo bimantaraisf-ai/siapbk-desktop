@@ -1,6 +1,6 @@
 [package]
 name = "si-guru-bk"
-version = "0.5.1"
+version = "0.5.2"
 description = "SI Guru BK â€” Sistem Informasi Guru BK"
 authors = ["you"]
 edition = "2024"
