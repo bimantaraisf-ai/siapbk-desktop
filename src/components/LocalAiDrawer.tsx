@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import {
   AlertCircle,
   Bot,
@@ -8,17 +10,21 @@ import {
   ChevronDown,
   ChevronUp,
   Cpu,
+  Download,
   FileCheck2,
+  HardDrive,
   Loader2,
+  Power,
+  PowerOff,
   RefreshCw,
   Send,
   ShieldCheck,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import { formatInvokeError, isTauriRuntime } from '../lib/db';
-import { btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
-import { invoke } from '@tauri-apps/api/core';
+import { Modal, btnDanger, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
 
 type ProviderPresetId = 'ollama' | 'lm_studio' | 'llama_server' | 'custom';
 
@@ -33,6 +39,28 @@ export interface LocalConnectionStatus {
   baseUrl: string;
   reachable: boolean;
   models: string[];
+}
+
+export interface AiManagedStatus {
+  installed: boolean;
+  running: boolean;
+  baseUrl: string | null;
+  modelName: string | null;
+  diskUsageBytes: number;
+  hasIncompleteDownload: boolean;
+}
+
+interface AiRuntimeProgress {
+  stage: string;
+  percent: number | null;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  message: string;
+}
+
+interface AiManagedUninstallResult {
+  freedBytes: number;
+  status: AiManagedStatus;
 }
 
 export interface AiChatMessageInput {
@@ -143,7 +171,7 @@ const PROVIDER_PRESETS: ProviderPresetMeta[] = [
   },
   {
     id: 'llama_server',
-    label: 'llama-server (llama.cpp)',
+    label: 'llama-server manual',
     badge: 'Paling Ringan',
     defaultUrl: 'http://127.0.0.1:8080/v1',
     ramDisclaimer:
@@ -159,7 +187,7 @@ const PROVIDER_PRESETS: ProviderPresetMeta[] = [
     ramDisclaimer:
       'Minimal RAM bergantung aplikasi & bobot model (1.5B ≥ 4 GB, 3B ≥ 8 GB, 7B+ ≥ 16 GB).',
     setupGuide:
-      'Pastikan server OpenAI-compatible berjalan di alamat loopback (127.0.0.1, localhost, atau [::1]) lalu klik Cek Koneksi.',
+      'Pastikan server OpenAI-compatible berjalan di alamat loopback (127.0.0.1, localhost, atau [::1]) lalu klik Cek.',
   },
 ];
 
@@ -181,6 +209,17 @@ const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
     prompt: 'Usulkan agenda konseling tindak lanjut besok pukul 09:00 di Ruang BK.',
   },
 ];
+
+function formatBytesId(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${Math.round(kb)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${Math.round(mb)} MB`;
+  const gb = mb / 1024;
+  return `${gb.toFixed(1).replace('.', ',')} GB`;
+}
 
 function actionDetailRows(action: AiProposedAction): Array<{ label: string; value: string }> {
   if (action.actionType === 'create_calendar_event') {
@@ -238,6 +277,18 @@ export function LocalAiDrawer({
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
+  const [managedStatus, setManagedStatus] = useState<AiManagedStatus | null>(null);
+  const [loadingStatus, setLoadingStatus] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [cancellingInstall, setCancellingInstall] = useState(false);
+  const [installProgress, setInstallProgress] = useState<AiRuntimeProgress | null>(null);
+  const [installError, setInstallError] = useState('');
+  const [startingRuntime, setStartingRuntime] = useState(false);
+  const [stoppingRuntime, setStoppingRuntime] = useState(false);
+  const [uninstallConfirmOpen, setUninstallConfirmOpen] = useState(false);
+  const [uninstalling, setUninstalling] = useState(false);
+
+  const [advancedExpanded, setAdvancedExpanded] = useState(false);
   const [selectedPreset, setSelectedPreset] = useState<ProviderPresetId>('ollama');
   const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:11434/v1');
   const [detectedProviders, setDetectedProviders] = useState<DetectedLocalProvider[]>([]);
@@ -266,20 +317,195 @@ export function LocalAiDrawer({
     return map;
   }, [detectedProviders]);
 
+  const connectManagedEndpoint = useCallback(
+    async (status: AiManagedStatus) => {
+      if (!status.running || !status.baseUrl) return;
+      setBaseUrl(status.baseUrl);
+      setConnectedUrl(status.baseUrl);
+      try {
+        const conn = await invoke<LocalConnectionStatus>('ai_check_connection', {
+          baseUrl: status.baseUrl,
+        });
+        const list =
+          conn.models.length > 0
+            ? conn.models
+            : status.modelName
+              ? [status.modelName]
+              : [];
+        setModels(list);
+        setSelectedModel(list[0] ?? status.modelName ?? '');
+      } catch {
+        if (status.modelName) {
+          setModels([status.modelName]);
+          setSelectedModel(status.modelName);
+        }
+      }
+      setSetupExpanded(false);
+    },
+    [],
+  );
+
+  const refreshManagedStatus = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setLoadingStatus(true);
+    try {
+      const status = await invoke<AiManagedStatus>('ai_managed_status');
+      setManagedStatus(status);
+      if (status.running && status.baseUrl) {
+        await connectManagedEndpoint(status);
+      }
+    } catch (err) {
+      setErrorMsg(formatInvokeError(err, 'Gagal memeriksa status runtime AI lokal.'));
+    } finally {
+      setLoadingStatus(false);
+    }
+  }, [connectManagedEndpoint]);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshManagedStatus();
+  }, [open, refreshManagedStatus]);
+
+  useEffect(() => {
+    if (!open || !isTauriRuntime()) return;
+    let active = true;
+    const unlistenPromise = listen<AiRuntimeProgress>('ai-runtime-progress', (event) => {
+      if (active) setInstallProgress(event.payload);
+    });
+    return () => {
+      active = false;
+      void unlistenPromise.then((fn) => fn());
+    };
+  }, [open]);
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !uninstallConfirmOpen) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, uninstallConfirmOpen]);
 
   useEffect(() => {
     if (open) {
       chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [open, turns, sending]);
+
+  const handleStartManaged = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setErrorMsg('Asisten AI Lokal memerlukan aplikasi desktop SI Guru BK (runtime Tauri).');
+      return;
+    }
+    setStartingRuntime(true);
+    setErrorMsg('');
+    try {
+      const status = await invoke<AiManagedStatus>('ai_managed_start');
+      setManagedStatus(status);
+      await connectManagedEndpoint(status);
+      notify('success', 'AI lokal aktif dan siap digunakan.');
+    } catch (err) {
+      setErrorMsg(formatInvokeError(err, 'Gagal menyalakan mesin AI lokal.'));
+    } finally {
+      setStartingRuntime(false);
+    }
+  }, [connectManagedEndpoint, notify]);
+
+  const handleStopManaged = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setStoppingRuntime(true);
+    setErrorMsg('');
+    try {
+      const prevUrl = managedStatus?.baseUrl;
+      const status = await invoke<AiManagedStatus>('ai_managed_stop');
+      setManagedStatus(status);
+      if (prevUrl && connectedUrl === prevUrl) {
+        setConnectedUrl('');
+        setModels([]);
+        setSelectedModel('');
+      }
+      notify('info', 'AI lokal dimatikan untuk menghemat RAM.');
+    } catch (err) {
+      setErrorMsg(formatInvokeError(err, 'Gagal mematikan mesin AI lokal.'));
+    } finally {
+      setStoppingRuntime(false);
+    }
+  }, [connectedUrl, managedStatus?.baseUrl, notify]);
+
+  const handleManagedInstall = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setErrorMsg('Asisten AI Lokal memerlukan aplikasi desktop SI Guru BK (runtime Tauri).');
+      return;
+    }
+    setInstalling(true);
+    setCancellingInstall(false);
+    setInstallError('');
+    setErrorMsg('');
+    setInstallProgress({
+      stage: 'resolving',
+      percent: null,
+      downloadedBytes: 0,
+      totalBytes: null,
+      message: 'Menyiapkan pengunduhan runtime & model AI lokal...',
+    });
+
+    try {
+      const installedStatus = await invoke<AiManagedStatus>('ai_managed_install');
+      setManagedStatus(installedStatus);
+      setInstallProgress({
+        stage: 'starting',
+        percent: 100,
+        downloadedBytes: installedStatus.diskUsageBytes,
+        totalBytes: installedStatus.diskUsageBytes,
+        message: 'Instalasi selesai. Menyalakan mesin AI lokal...',
+      });
+      setInstalling(false);
+      await handleStartManaged();
+    } catch (err) {
+      setInstalling(false);
+      setInstallProgress(null);
+      setInstallError(formatInvokeError(err, 'Pengunduhan runtime AI lokal gagal.'));
+      void refreshManagedStatus();
+    }
+  }, [handleStartManaged, refreshManagedStatus]);
+
+  const handleCancelInstall = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setCancellingInstall(true);
+    try {
+      await invoke('ai_managed_cancel_install');
+    } catch (err) {
+      setErrorMsg(formatInvokeError(err, 'Gagal membatalkan pengunduhan AI lokal.'));
+    } finally {
+      setCancellingInstall(false);
+    }
+  }, []);
+
+  const handleConfirmUninstall = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setUninstalling(true);
+    setErrorMsg('');
+    try {
+      const prevUrl = managedStatus?.baseUrl;
+      const res = await invoke<AiManagedUninstallResult>('ai_managed_uninstall');
+      setManagedStatus(res.status);
+      if (prevUrl && connectedUrl === prevUrl) {
+        setConnectedUrl('');
+        setModels([]);
+        setSelectedModel('');
+      }
+      setUninstallConfirmOpen(false);
+      notify(
+        'success',
+        `File AI berhasil dihapus. Ruang penyimpanan dibebaskan: ${formatBytesId(res.freedBytes)}.`,
+      );
+    } catch (err) {
+      setErrorMsg(formatInvokeError(err, 'Gagal menghapus berkas AI lokal.'));
+    } finally {
+      setUninstalling(false);
+    }
+  }, [connectedUrl, managedStatus?.baseUrl, notify]);
 
   const applyDetectedProvider = useCallback((provider: DetectedLocalProvider) => {
     const presetId: ProviderPresetId =
@@ -313,8 +539,7 @@ export function LocalAiDrawer({
         setConnectedUrl('');
         setModels([]);
         setSelectedModel('');
-        setSetupExpanded(true);
-        notify('info', 'Belum ada server AI lokal aktif pada port standar.');
+        notify('info', 'Belum ada server AI lokal eksternal aktif pada port standar.');
       }
     } catch (err) {
       setErrorMsg(formatInvokeError(err, 'Gagal memindai server AI lokal.'));
@@ -378,8 +603,12 @@ export function LocalAiDrawer({
       setErrorMsg('Asisten AI Lokal memerlukan aplikasi desktop SI Guru BK (runtime Tauri).');
       return;
     }
-    if (!selectedModel.trim()) {
-      setErrorMsg('Pilih model terlebih dahulu atau jalankan Deteksi Server Otomatis.');
+    if (!connectedUrl || !selectedModel.trim()) {
+      setErrorMsg(
+        managedStatus?.installed
+          ? 'Nyalakan AI lokal terlebih dahulu atau pilih server eksternal.'
+          : 'Klik "Unduh & Aktifkan AI Lokal" atau hubungkan server eksternal terlebih dahulu.',
+      );
       setSetupExpanded(true);
       return;
     }
@@ -402,7 +631,7 @@ export function LocalAiDrawer({
       }));
       const res = await invoke<AiChatResponse>('ai_chat', {
         request: {
-          baseUrl,
+          baseUrl: connectedUrl,
           model: selectedModel,
           messages: historyPayload,
         },
@@ -471,11 +700,15 @@ export function LocalAiDrawer({
 
   if (!open) return null;
 
+  const isManagedRunning = Boolean(managedStatus?.running);
+  const isManagedInstalled = Boolean(managedStatus?.installed);
+  const diskUsageLabel = formatBytesId(managedStatus?.diskUsageBytes ?? 0);
+
   return (
     <div
       className="fixed inset-0 z-50 flex justify-end bg-slate-900/25 backdrop-blur-[1px]"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !uninstallConfirmOpen) onClose();
       }}
     >
       <section
@@ -505,7 +738,9 @@ export function LocalAiDrawer({
               </div>
               <p className="truncate text-xs text-[#475569]">
                 {connectedUrl && selectedModel
-                  ? `${activePresetMeta.label} • ${selectedModel}`
+                  ? isManagedRunning && connectedUrl === managedStatus?.baseUrl
+                    ? `AI Instan Aktif • ${selectedModel}`
+                    : `${activePresetMeta.label} • ${selectedModel}`
                   : 'Opsional • Berjalan di perangkat lokal'}
               </p>
             </div>
@@ -518,7 +753,7 @@ export function LocalAiDrawer({
               aria-expanded={setupExpanded}
               className="inline-flex items-center gap-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-medium text-[#334155] transition hover:bg-slate-100"
             >
-              <span>Server</span>
+              <span>Kelola AI</span>
               {setupExpanded ? (
                 <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
@@ -536,146 +771,365 @@ export function LocalAiDrawer({
           </div>
         </header>
 
-        {/* Panel Koneksi & Preset Provider */}
+        {/* Panel Mode Instan & Pengaturan Lanjutan */}
         {setupExpanded && (
-          <div className="max-h-[54vh] space-y-3 overflow-y-auto border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-[#334155]">
-                Pilih Preset Provider Lokal
-              </span>
-              <button
-                type="button"
-                onClick={() => void handleDetectServers()}
-                disabled={detecting || checking}
-                className={`${btnSecondary} px-3 py-1.5 text-xs`}
-              >
-                {detecting ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F766E]" aria-hidden="true" />
-                ) : (
-                  <RefreshCw className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
-                )}
-                <span>{detecting ? 'Memindai...' : 'Deteksi Server Otomatis'}</span>
-              </button>
-            </div>
+          <div className="max-h-[58vh] space-y-3 overflow-y-auto border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-4">
+            {loadingStatus && !managedStatus ? (
+              <div className="flex items-center gap-2 rounded-xl border border-[#E2E8F0] bg-white px-4 py-3 text-xs text-[#475569]">
+                <Loader2 className="h-4 w-4 animate-spin text-[#0F766E]" aria-hidden="true" />
+                <span>Memeriksa kesiapan AI lokal di perangkat...</span>
+              </div>
+            ) : installing ? (
+              /* Progress Unduhan */
+              <div className="space-y-3 rounded-xl border border-[#99F6E4] bg-white p-4 shadow-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#0F172A]">
+                    Menyiapkan AI Lokal Otomatis
+                  </span>
+                  <span className="text-xs font-semibold tabular-nums text-[#0F766E]">
+                    {installProgress?.percent !== null && installProgress?.percent !== undefined
+                      ? `${installProgress.percent}%`
+                      : '...'}
+                  </span>
+                </div>
 
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {PROVIDER_PRESETS.map((preset) => {
-                const isSelected = selectedPreset === preset.id;
-                const activeProvider = detectedById.get(preset.id);
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => handleSelectPreset(preset)}
-                    className={`flex flex-col items-start rounded-xl border p-3 text-left transition focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none ${
-                      isSelected
-                        ? 'border-[#0F766E] bg-white ring-1 ring-[#0F766E]/25'
-                        : 'border-[#E2E8F0] bg-white hover:border-[#CBD5E1]'
+                <div
+                  role="progressbar"
+                  aria-label="Progres pengunduhan AI lokal"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={installProgress?.percent ?? undefined}
+                  className="h-2.5 w-full overflow-hidden rounded-full bg-[#E2E8F0]"
+                >
+                  <div
+                    className={`h-full rounded-full bg-[#0F766E] transition-all duration-200 ${
+                      installProgress?.percent === null || installProgress?.percent === undefined
+                        ? 'w-full animate-pulse opacity-80'
+                        : ''
                     }`}
-                  >
-                    <div className="flex w-full items-center justify-between gap-1.5">
-                      <span className="text-xs font-semibold text-[#0F172A]">{preset.label}</span>
-                      {activeProvider ? (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-0.5 text-[10px] font-semibold text-[#047857]">
-                          <span className="h-1.5 w-1.5 rounded-full bg-[#059669]" />
-                          Aktif
-                        </span>
-                      ) : (
-                        <span className="rounded-full border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 text-[10px] font-medium text-[#475569]">
-                          {preset.badge}
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1.5 text-[11px] leading-relaxed text-[#475569]">
-                      {preset.ramDisclaimer}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
-              <div className="sm:col-span-7">
-                <label htmlFor="local-ai-url" className={labelCls}>
-                  URL Endpoint Loopback
-                </label>
-                <div className="flex gap-1.5">
-                  <input
-                    id="local-ai-url"
-                    type="url"
-                    value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
-                    placeholder="http://127.0.0.1:11434/v1"
-                    className={`${inputCls} py-1.5 text-xs`}
+                    style={
+                      installProgress?.percent !== null && installProgress?.percent !== undefined
+                        ? { width: `${installProgress.percent}%` }
+                        : undefined
+                    }
                   />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#475569]">
+                  <span>{installProgress?.message || 'Mengunduh berkas AI...'}</span>
+                  {installProgress && installProgress.downloadedBytes > 0 && (
+                    <span className="font-medium tabular-nums text-[#0F172A]">
+                      {formatBytesId(installProgress.downloadedBytes)}
+                      {installProgress.totalBytes
+                        ? ` / ${formatBytesId(installProgress.totalBytes)}`
+                        : ''}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex justify-end">
                   <button
                     type="button"
-                    onClick={() => void handleCheckConnection()}
-                    disabled={checking || detecting}
-                    className={`${btnSecondary} shrink-0 px-2.5 py-1.5 text-xs`}
+                    disabled={cancellingInstall}
+                    onClick={() => void handleCancelInstall()}
+                    className={`${btnSecondary} px-3 py-1.5 text-xs`}
                   >
-                    {checking ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      'Cek'
-                    )}
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{cancellingInstall ? 'Membatalkan...' : 'Batalkan Unduhan'}</span>
                   </button>
                 </div>
               </div>
+            ) : !isManagedInstalled ? (
+              /* Mode Instan — Belum Terpasang */
+              <div className="space-y-3 rounded-xl border border-[#E2E8F0] bg-white p-4 shadow-xs">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#0F172A]">
+                      Asisten AI Lokal Siap Pakai
+                    </h3>
+                    <p className="mt-0.5 text-xs text-[#475569]">
+                      Pasang mesin & model ringan otomatis tanpa perlu instalasi manual.
+                    </p>
+                  </div>
+                </div>
 
-              <div className="sm:col-span-5">
-                <label htmlFor="local-ai-model" className={labelCls}>
-                  Model Terpasang
-                </label>
-                <select
-                  id="local-ai-model"
-                  value={selectedModel}
-                  onChange={(e) => setSelectedModel(e.target.value)}
-                  disabled={models.length === 0}
-                  className={`${inputCls} py-1.5 text-xs disabled:bg-slate-100`}
-                >
-                  {models.length === 0 ? (
-                    <option value="">Belum ada model</option>
-                  ) : (
-                    models.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))
-                  )}
-                </select>
+                {installError && (
+                  <div
+                    role="alert"
+                    className="space-y-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-xs text-[#B91C1C]"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                      <div className="space-y-1">
+                        <p className="font-medium">{installError}</p>
+                        <p className="text-[11px] text-[#991B1B]">
+                          Berkas sementara yang belum selesai sudah dibersihkan otomatis agar tidak
+                          korup.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => void handleManagedInstall()}
+                        className={`${btnPrimary} px-3 py-1.5 text-xs`}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Coba Unduh Ulang</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-stretch">
+                  <button
+                    type="button"
+                    disabled={startingRuntime}
+                    onClick={() => void handleManagedInstall()}
+                    className={`${btnPrimary} shrink-0 px-4 py-2.5 text-xs sm:self-center`}
+                  >
+                    {startingRuntime ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Download className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    <span>
+                      {startingRuntime ? 'Menyalakan AI...' : 'Unduh & Aktifkan AI Lokal'}
+                    </span>
+                  </button>
+
+                  <div className="flex-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-[11px] leading-relaxed text-[#334155]">
+                    Unduh sekali ~1,1 GB, setelah itu 100% offline tanpa internet. Minimal RAM 4 GB
+                    dan ruang penyimpanan kosong ±1,5 GB.
+                  </div>
+                </div>
               </div>
-            </div>
+            ) : (
+              /* Status Terpasang & Penghemat Ruang Penyimpanan */
+              <div className="space-y-3 rounded-xl border border-[#E2E8F0] bg-white p-4 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                        isManagedRunning
+                          ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#047857]'
+                          : 'border-[#CBD5E1] bg-[#F8FAFC] text-[#475569]'
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          isManagedRunning ? 'bg-[#059669]' : 'bg-[#64748B]'
+                        }`}
+                      />
+                      {isManagedRunning ? 'Aktif' : 'Nonaktif'}
+                    </span>
+                    <span className="truncate text-xs font-medium text-[#0F172A]">
+                      {managedStatus?.modelName || 'qwen2.5-1.5b-instruct-q4_k_m.gguf'}
+                    </span>
+                  </div>
 
-            {/* Catatan Patokan RAM & Privasi */}
-            <div className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-[11px] leading-relaxed text-[#475569]">
-              <p className="flex items-start gap-1.5">
-                <Cpu className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0F766E]" aria-hidden="true" />
-                <span>
-                  <strong className="text-[#0F172A]">Patokan RAM model:</strong>{' '}
-                  Rekomendasi ringan: <code className="font-mono text-[#0F172A]">qwen2.5:1.5b</code>{' '}
-                  — min. 4 GB RAM; <code className="font-mono text-[#0F172A]">qwen2.5:3b</code> —
-                  min. 8 GB RAM.
-                </span>
-              </p>
-              <p className="mt-1 flex items-start gap-1.5">
-                <ShieldCheck
-                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0F766E]"
-                  aria-hidden="true"
-                />
-                <span>
-                  Proses AI berjalan 100% lokal di perangkat Anda sehingga data siswa tidak pernah
-                  dikirim ke internet.
-                </span>
-              </p>
-            </div>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[#475569]">
+                    <HardDrive className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                    <span>Terpakai: {diskUsageLabel}</span>
+                  </span>
+                </div>
 
-            {!connectedUrl && (
-              <div className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-[11px] leading-relaxed text-[#92400E]">
-                <strong className="font-semibold">Panduan {activePresetMeta.label}:</strong>{' '}
-                {activePresetMeta.setupGuide}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  {isManagedRunning ? (
+                    <button
+                      type="button"
+                      disabled={stoppingRuntime}
+                      onClick={() => void handleStopManaged()}
+                      className={`${btnSecondary} px-3 py-1.5 text-xs`}
+                    >
+                      {stoppingRuntime ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <PowerOff className="h-3.5 w-3.5 text-[#475569]" aria-hidden="true" />
+                      )}
+                      <span>{stoppingRuntime ? 'Mematikan...' : 'Matikan AI'}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={startingRuntime}
+                      onClick={() => void handleStartManaged()}
+                      className={`${btnPrimary} px-3 py-1.5 text-xs`}
+                    >
+                      {startingRuntime ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>{startingRuntime ? 'Menyalakan...' : 'Nyalakan AI'}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={uninstalling || startingRuntime || stoppingRuntime}
+                    onClick={() => setUninstallConfirmOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-1.5 text-xs font-medium text-[#B91C1C] transition hover:bg-[#FEE2E2] focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:outline-none disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Hapus File AI (~{diskUsageLabel})</span>
+                  </button>
+                </div>
               </div>
             )}
+
+            {/* Mode Lanjutan (Terlipat) */}
+            <div className="rounded-xl border border-[#E2E8F0] bg-white">
+              <button
+                type="button"
+                aria-expanded={advancedExpanded}
+                onClick={() => setAdvancedExpanded((v) => !v)}
+                className="flex w-full items-center justify-between px-4 py-2.5 text-left text-xs font-semibold text-[#334155] transition hover:bg-[#F8FAFC]"
+              >
+                <span>Pengaturan Server Eksternal (Lanjutan)</span>
+                {advancedExpanded ? (
+                  <ChevronUp className="h-4 w-4 text-[#64748B]" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 text-[#64748B]" aria-hidden="true" />
+                )}
+              </button>
+
+              {advancedExpanded && (
+                <div className="space-y-3 border-t border-[#E2E8F0] px-4 py-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-[#475569]">
+                      Pilih Provider Manual / Eksternal
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleDetectServers()}
+                      disabled={detecting || checking}
+                      className={`${btnSecondary} px-2.5 py-1 text-[11px]`}
+                    >
+                      {detecting ? (
+                        <Loader2
+                          className="h-3 w-3 animate-spin text-[#0F766E]"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <RefreshCw className="h-3 w-3 text-[#0F766E]" aria-hidden="true" />
+                      )}
+                      <span>{detecting ? 'Memindai...' : 'Deteksi Server Otomatis'}</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {PROVIDER_PRESETS.map((preset) => {
+                      const isSelected = selectedPreset === preset.id;
+                      const activeProvider = detectedById.get(preset.id);
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => handleSelectPreset(preset)}
+                          className={`flex flex-col items-start rounded-xl border p-2.5 text-left transition focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none ${
+                            isSelected
+                              ? 'border-[#0F766E] bg-[#F0FDFA]/40 ring-1 ring-[#0F766E]/25'
+                              : 'border-[#E2E8F0] bg-white hover:border-[#CBD5E1]'
+                          }`}
+                        >
+                          <div className="flex w-full items-center justify-between gap-1.5">
+                            <span className="text-xs font-semibold text-[#0F172A]">
+                              {preset.label}
+                            </span>
+                            {activeProvider ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-0.5 text-[10px] font-semibold text-[#047857]">
+                                <span className="h-1.5 w-1.5 rounded-full bg-[#059669]" />
+                                Aktif
+                              </span>
+                            ) : (
+                              <span className="rounded-full border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 text-[10px] font-medium text-[#475569]">
+                                {preset.badge}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 text-[11px] leading-relaxed text-[#475569]">
+                            {preset.ramDisclaimer}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                    <div className="sm:col-span-7">
+                      <label htmlFor="local-ai-url" className={labelCls}>
+                        URL Endpoint Loopback
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          id="local-ai-url"
+                          type="url"
+                          value={baseUrl}
+                          onChange={(e) => setBaseUrl(e.target.value)}
+                          placeholder="http://127.0.0.1:11434/v1"
+                          className={`${inputCls} py-1.5 text-xs`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleCheckConnection()}
+                          disabled={checking || detecting}
+                          className={`${btnSecondary} shrink-0 px-2.5 py-1.5 text-xs`}
+                        >
+                          {checking ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            'Cek'
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="sm:col-span-5">
+                      <label htmlFor="local-ai-model" className={labelCls}>
+                        Model Terpasang
+                      </label>
+                      <select
+                        id="local-ai-model"
+                        value={selectedModel}
+                        onChange={(e) => setSelectedModel(e.target.value)}
+                        disabled={models.length === 0}
+                        className={`${inputCls} py-1.5 text-xs disabled:bg-slate-100`}
+                      >
+                        {models.length === 0 ? (
+                          <option value="">Belum ada model</option>
+                        ) : (
+                          models.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-[11px] leading-relaxed text-[#475569]">
+                    <p className="flex items-start gap-1.5">
+                      <Cpu className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0F766E]" aria-hidden="true" />
+                      <span>
+                        <strong className="text-[#0F172A]">Patokan RAM model:</strong>{' '}
+                        <code className="font-mono text-[#0F172A]">qwen2.5:1.5b</code> — min. 4 GB
+                        RAM; <code className="font-mono text-[#0F172A]">qwen2.5:3b</code> — min. 8
+                        GB RAM.
+                      </span>
+                    </p>
+                  </div>
+
+                  {!connectedUrl && (
+                    <div className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-[11px] leading-relaxed text-[#92400E]">
+                      <strong className="font-semibold">Panduan {activePresetMeta.label}:</strong>{' '}
+                      {activePresetMeta.setupGuide}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -888,9 +1342,9 @@ export function LocalAiDrawer({
                 }
               }}
               placeholder={
-                selectedModel
+                connectedUrl && selectedModel
                   ? 'Tulis pertanyaan atau minta draf agenda...'
-                  : 'Deteksi / pilih model terlebih dahulu...'
+                  : 'Aktifkan AI lokal di atas untuk mulai bertanya...'
               }
               className={`${inputCls} min-h-[44px] resize-none py-2 text-xs`}
             />
@@ -909,6 +1363,52 @@ export function LocalAiDrawer({
           </div>
         </form>
       </section>
+
+      {/* Dialog Konfirmasi Hapus File AI */}
+      <Modal
+        open={uninstallConfirmOpen}
+        onClose={() => {
+          if (!uninstalling) setUninstallConfirmOpen(false);
+        }}
+        title="Hapus File AI Lokal?"
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-4">
+          <p className="text-xs leading-relaxed text-[#334155]">
+            Tindakan ini akan menghentikan mesin AI lokal dan menghapus berkas{' '}
+            <code className="font-mono text-[#0F172A]">llama-server</code> serta model{' '}
+            <code className="font-mono text-[#0F172A]">.gguf</code> untuk membebaskan sekitar{' '}
+            <strong>~{diskUsageLabel}</strong> ruang penyimpanan.
+          </p>
+          <div className="rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] px-3.5 py-2.5 text-xs leading-relaxed text-[#065F46]">
+            Data siswa, dokumen RPL, catatan konseling, asesmen, dan brankas keamanan BK Anda{' '}
+            <strong>tidak akan terhapus</strong>. Anda dapat mengunduh ulang AI lokal kapan saja.
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={uninstalling}
+              onClick={() => setUninstallConfirmOpen(false)}
+              className={btnSecondary}
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={uninstalling}
+              onClick={() => void handleConfirmUninstall()}
+              className={btnDanger}
+            >
+              {uninstalling ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+              )}
+              <span>{uninstalling ? 'Menghapus...' : 'Ya, Hapus File AI'}</span>
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
