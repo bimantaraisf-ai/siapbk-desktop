@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read as _, Write as _};
 use std::net::TcpListener;
@@ -7,23 +8,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use reqwest::header::AUTHORIZATION;
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 use zip::ZipArchive;
 
 use crate::db::DbState;
-use crate::gdrive::read_response_text_capped;
 use crate::local_ai::ensure_db_unlocked;
 
-const GITHUB_LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest";
-const MODEL_DOWNLOAD_URL: &str =
+pub const LLAMA_SERVER_WINDOWS_URLS: [&str; 2] = [
+    "https://github.com/bimantaraisf-ai/siapbk-desktop/releases/download/ai-runtime-v1/llama-b12927-bin-win-cpu-x64.zip",
+    "https://github.com/ggml-org/llama.cpp/releases/download/b12927/llama-b12927-bin-win-cpu-x64.zip",
+];
+pub const LLAMA_SERVER_ZIP_SHA256: &str =
+    "b69818710c098cb5bc8ea523916e9ea655d7247c1bd16a37853af6f81d5e018d";
+pub const QWEN_MODEL_URL: &str =
     "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf";
+pub const QWEN_MODEL_SHA256: &str =
+    "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e";
+
 const DEFAULT_MODEL_FILENAME: &str = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
+const LLAMA_ARCHIVE_FILENAME: &str = "llama-b12927-bin-win-cpu-x64.zip";
 const PREFERRED_PORT: u16 = 8080;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(180);
-const MAX_GITHUB_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 512;
 
@@ -40,6 +50,9 @@ struct ManagedProcessSlot {
     child: Option<Child>,
     port: Option<u16>,
     model_name: Option<String>,
+    session_api_key: Option<Zeroizing<String>>,
+    #[cfg(test)]
+    test_active: bool,
 }
 
 #[derive(Default)]
@@ -67,6 +80,11 @@ impl AiManagedProcessState {
         }
         guard.port = None;
         guard.model_name = None;
+        guard.session_api_key = None;
+        #[cfg(test)]
+        {
+            guard.test_active = false;
+        }
         Ok(())
     }
 
@@ -75,17 +93,67 @@ impl AiManagedProcessState {
             .inner
             .lock()
             .map_err(|_| "Kunci internal proses AI tidak tersedia.".to_string())?;
-        let still_running = match guard.child.as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(None)),
-            None => false,
+        let still_running = {
+            #[cfg(test)]
+            if guard.test_active {
+                true
+            } else {
+                match guard.child.as_mut() {
+                    Some(child) => matches!(child.try_wait(), Ok(None)),
+                    None => false,
+                }
+            }
+            #[cfg(not(test))]
+            match guard.child.as_mut() {
+                Some(child) => matches!(child.try_wait(), Ok(None)),
+                None => false,
+            }
         };
         if !still_running {
             guard.child = None;
             guard.port = None;
             guard.model_name = None;
+            guard.session_api_key = None;
             return Ok(None);
         }
         Ok(guard.port.map(|p| (p, guard.model_name.clone())))
+    }
+
+    pub(crate) fn session_api_key_for_url(
+        &self,
+        normalized_base_url: &str,
+    ) -> Option<Zeroizing<String>> {
+        let mut guard = self.inner.lock().ok()?;
+        let still_running = {
+            #[cfg(test)]
+            if guard.test_active {
+                true
+            } else {
+                match guard.child.as_mut() {
+                    Some(child) => matches!(child.try_wait(), Ok(None)),
+                    None => false,
+                }
+            }
+            #[cfg(not(test))]
+            match guard.child.as_mut() {
+                Some(child) => matches!(child.try_wait(), Ok(None)),
+                None => false,
+            }
+        };
+        if !still_running {
+            guard.child = None;
+            guard.port = None;
+            guard.model_name = None;
+            guard.session_api_key = None;
+            return None;
+        }
+        let port = guard.port?;
+        let managed_base = format!("http://127.0.0.1:{port}/v1");
+        if normalized_base_url == managed_base {
+            guard.session_api_key.clone()
+        } else {
+            None
+        }
     }
 
     fn is_installing(&self) -> bool {
@@ -94,6 +162,14 @@ impl AiManagedProcessState {
 
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel_install)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_session(&self, port: u16, api_key: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.port = Some(port);
+        guard.session_api_key = Some(Zeroizing::new(api_key.to_string()));
+        guard.test_active = true;
     }
 }
 
@@ -138,18 +214,6 @@ pub struct AiManagedUninstallResult {
     pub status: AiManagedStatus,
 }
 
-#[derive(Deserialize)]
-struct GithubReleaseResponse {
-    #[serde(default)]
-    assets: Vec<GithubReleaseAsset>,
-}
-
-#[derive(Deserialize)]
-struct GithubReleaseAsset {
-    name: String,
-    browser_download_url: String,
-}
-
 pub struct RuntimePaths {
     pub root_dir: PathBuf,
     pub bin_dir: PathBuf,
@@ -167,22 +231,29 @@ impl RuntimePaths {
     }
 }
 
-fn find_server_binary_in(dir: &Path, depth: usize) -> Option<PathBuf> {
-    if !dir.is_dir() || depth > 3 {
-        return None;
+pub fn generate_session_api_key() -> Result<String, String> {
+    let mut raw = Zeroizing::new([0u8; 24]);
+    getrandom::fill(raw.as_mut())
+        .map_err(|_| "Gagal membangkitkan kunci sesi acak untuk AI lokal.".to_string())?;
+    let mut hex = String::with_capacity(48);
+    for byte in raw.iter() {
+        let _ = write!(&mut hex, "{byte:02x}");
     }
+    Ok(hex)
+}
+
+fn format_sha256_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn find_server_binary_in(dir: &Path) -> Option<PathBuf> {
     let direct = dir.join(SERVER_BIN_NAME);
     if direct.is_file() {
         return Some(direct);
-    }
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir()
-            && let Some(found) = find_server_binary_in(&path, depth + 1)
-        {
-            return Some(found);
-        }
     }
     None
 }
@@ -324,26 +395,20 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<(), String
         {
             return Err("Arsip ZIP mengandung symlink yang tidak diizinkan.".to_string());
         }
-
-        let target_path = canon_dest.join(&rel_path);
-        if !target_path.starts_with(&canon_dest) {
-            return Err("Target ekstraksi ZIP keluar dari direktori runtime.".to_string());
-        }
-
         if entry.is_dir() {
-            fs::create_dir_all(&target_path)
-                .map_err(|err| format!("Gagal membuat subdirektori runtime: {err}"))?;
             continue;
         }
 
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("Gagal menyiapkan folder berkas runtime: {err}"))?;
-            let canon_parent = fs::canonicalize(parent)
-                .map_err(|err| format!("Gagal memverifikasi folder induk runtime: {err}"))?;
-            if !canon_parent.starts_with(&canon_dest) {
-                return Err("Folder induk target ekstraksi keluar dari direktori runtime.".to_string());
-            }
+        // Ratakan ke `dest_dir/` agar `llama-server.exe` dan seluruh `.dll` sejajar di `ai-runtime/bin/`.
+        let Some(file_name) = rel_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if file_name.is_empty() || file_name == "." || file_name == ".." {
+            return Err("Nama berkas dalam arsip ZIP tidak valid.".to_string());
+        }
+        let target_path = canon_dest.join(file_name);
+        if !target_path.starts_with(&canon_dest) {
+            return Err("Target ekstraksi ZIP keluar dari direktori runtime.".to_string());
         }
 
         let mut out = File::create(&target_path)
@@ -365,47 +430,69 @@ fn calc_percent(downloaded: u64, total: Option<u64>) -> Option<u8> {
     Some(((downloaded.saturating_mul(100)) / total).min(100) as u8)
 }
 
-pub async fn download_to_file_atomic<F>(
+#[derive(Clone, Copy)]
+pub struct DownloadSpec<'a> {
+    pub dest_path: &'a Path,
+    pub expected_sha256: &'a str,
+    pub stage: &'a str,
+    pub label: &'a str,
+}
+
+#[derive(Debug)]
+enum DownloadFailure {
+    Cancelled(String),
+    Failed(String),
+}
+
+async fn download_to_file_atomic<F>(
     client: &reqwest::Client,
     url: &str,
-    dest_path: &Path,
-    stage: &str,
-    label: &str,
+    spec: DownloadSpec<'_>,
     cancel_flag: &AtomicBool,
     mut on_progress: F,
-) -> Result<u64, String>
+) -> Result<u64, DownloadFailure>
 where
     F: FnMut(AiRuntimeProgress),
 {
+    let dest_path = spec.dest_path;
+    let expected_sha256 = spec.expected_sha256;
+    let stage = spec.stage;
+    let label = spec.label;
+
     if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("Gagal menyiapkan direktori unduhan: {err}"))?;
+        fs::create_dir_all(parent).map_err(|err| {
+            DownloadFailure::Failed(format!("Gagal menyiapkan direktori unduhan: {err}"))
+        })?;
     }
 
     let part_path = temp_part_path(dest_path);
     let _ = fs::remove_file(&part_path);
 
-    let result: Result<u64, String> = async {
+    let result: Result<u64, DownloadFailure> = async {
         if cancel_flag.load(Ordering::SeqCst) {
-            return Err("Unduhan dibatalkan oleh pengguna.".to_string());
+            return Err(DownloadFailure::Cancelled(
+                "Unduhan dibatalkan oleh pengguna.".to_string(),
+            ));
         }
 
         let mut resp = client
             .get(url)
             .send()
             .await
-            .map_err(|err| format!("Gagal mengunduh {label}: {err}"))?;
+            .map_err(|err| DownloadFailure::Failed(format!("Gagal mengunduh {label}: {err}")))?;
         if !resp.status().is_success() {
-            return Err(format!(
+            return Err(DownloadFailure::Failed(format!(
                 "Gagal mengunduh {label} (HTTP {}).",
                 resp.status().as_u16()
-            ));
+            )));
         }
 
         let total_bytes = resp.content_length();
-        let file = File::create(&part_path)
-            .map_err(|err| format!("Gagal membuat berkas sementara .part: {err}"))?;
+        let file = File::create(&part_path).map_err(|err| {
+            DownloadFailure::Failed(format!("Gagal membuat berkas sementara .part: {err}"))
+        })?;
         let mut writer = BufWriter::new(file);
+        let mut hasher = Sha256::new();
         let mut downloaded_bytes = 0u64;
         let mut last_emit = Instant::now();
 
@@ -417,17 +504,18 @@ where
             message: format!("Mengunduh {label}..."),
         });
 
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|err| format!("Koneksi terputus saat mengunduh {label}: {err}"))?
-        {
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            DownloadFailure::Failed(format!("Koneksi terputus saat mengunduh {label}: {err}"))
+        })? {
             if cancel_flag.load(Ordering::SeqCst) {
-                return Err("Unduhan dibatalkan oleh pengguna.".to_string());
+                return Err(DownloadFailure::Cancelled(
+                    "Unduhan dibatalkan oleh pengguna.".to_string(),
+                ));
             }
-            writer
-                .write_all(&chunk)
-                .map_err(|err| format!("Gagal menulis data {label} ke disk: {err}"))?;
+            hasher.update(&chunk);
+            writer.write_all(&chunk).map_err(|err| {
+                DownloadFailure::Failed(format!("Gagal menulis data {label} ke disk: {err}"))
+            })?;
             downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
 
             if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
@@ -442,41 +530,54 @@ where
             }
         }
 
-        writer
-            .flush()
-            .map_err(|err| format!("Gagal flush berkas sementara {label}: {err}"))?;
-        let inner_file = writer
-            .into_inner()
-            .map_err(|err| format!("Gagal menutup buffer berkas {label}: {err}"))?;
-        inner_file
-            .sync_all()
-            .map_err(|err| format!("Gagal menyinkronkan berkas {label} ke disk: {err}"))?;
+        writer.flush().map_err(|err| {
+            DownloadFailure::Failed(format!("Gagal flush berkas sementara {label}: {err}"))
+        })?;
+        let inner_file = writer.into_inner().map_err(|err| {
+            DownloadFailure::Failed(format!("Gagal menutup buffer berkas {label}: {err}"))
+        })?;
+        inner_file.sync_all().map_err(|err| {
+            DownloadFailure::Failed(format!("Gagal menyinkronkan berkas {label} ke disk: {err}"))
+        })?;
         drop(inner_file);
 
         if downloaded_bytes == 0 {
-            return Err(format!("Berkas {label} kosong (0 byte)."));
+            return Err(DownloadFailure::Failed(format!(
+                "Berkas {label} kosong (0 byte)."
+            )));
         }
-        if let Some(expected) = total_bytes
-            && downloaded_bytes != expected
+        if let Some(expected_len) = total_bytes
+            && downloaded_bytes != expected_len
         {
-            return Err(format!(
-                "Ukuran unduhan {label} tidak cocok ({downloaded_bytes} dari {expected} byte)."
-            ));
+            return Err(DownloadFailure::Failed(format!(
+                "Ukuran unduhan {label} tidak cocok ({downloaded_bytes} dari {expected_len} byte)."
+            )));
+        }
+
+        let actual_sha256 = format_sha256_hex(&hasher.finalize());
+        if !actual_sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
+            return Err(DownloadFailure::Failed(format!(
+                "Verifikasi integritas SHA-256 berkas {label} gagal (berkas tidak sesuai atau korup)."
+            )));
         }
 
         if dest_path.exists() {
-            fs::remove_file(dest_path)
-                .map_err(|err| format!("Gagal mengganti berkas lama {label}: {err}"))?;
+            fs::remove_file(dest_path).map_err(|err| {
+                DownloadFailure::Failed(format!("Gagal mengganti berkas lama {label}: {err}"))
+            })?;
         }
-        fs::rename(&part_path, dest_path)
-            .map_err(|err| format!("Gagal memindahkan berkas {label} ke lokasi final: {err}"))?;
+        fs::rename(&part_path, dest_path).map_err(|err| {
+            DownloadFailure::Failed(format!(
+                "Gagal memindahkan berkas {label} ke lokasi final: {err}"
+            ))
+        })?;
 
         on_progress(AiRuntimeProgress {
             stage: stage.to_string(),
             percent: Some(100),
             downloaded_bytes,
             total_bytes: total_bytes.or(Some(downloaded_bytes)),
-            message: format!("Unduhan {label} selesai."),
+            message: format!("Unduhan {label} selesai dan terverifikasi."),
         });
         Ok(downloaded_bytes)
     }
@@ -488,11 +589,52 @@ where
     result
 }
 
+pub async fn download_with_fallback_and_sha256<F>(
+    client: &reqwest::Client,
+    urls: &[&str],
+    spec: DownloadSpec<'_>,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(AiRuntimeProgress),
+{
+    let mut last_err = String::new();
+    for (idx, url) in urls.iter().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("Unduhan dibatalkan oleh pengguna.".to_string());
+        }
+        if idx > 0 {
+            on_progress(AiRuntimeProgress {
+                stage: spec.stage.to_string(),
+                percent: None,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: format!(
+                    "Sumber utama tidak tersedia, mencoba sumber cadangan untuk {}...",
+                    spec.label
+                ),
+            });
+        }
+        match download_to_file_atomic(client, url, spec, cancel_flag, &mut on_progress).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(DownloadFailure::Cancelled(msg)) => return Err(msg),
+            Err(DownloadFailure::Failed(msg)) => {
+                last_err = msg;
+            }
+        }
+    }
+    Err(format!(
+        "Gagal mengunduh {} dari semua sumber yang tersedia: {last_err}",
+        spec.label
+    ))
+}
+
 fn build_download_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(15))
-        .user_agent("SI-Guru-BK-Desktop/0.4.0")
+        .user_agent("SI-Guru-BK-Desktop/0.5.0")
         .build()
         .map_err(|_| "Gagal menginisialisasi klien HTTPS untuk mengunduh runtime AI.".to_string())
 }
@@ -514,7 +656,7 @@ pub fn get_managed_status_in_dir(
 ) -> Result<AiManagedStatus, String> {
     ensure_db_unlocked(db_state)?;
     let paths = RuntimePaths::from_app_dir(app_dir);
-    let bin_exists = find_server_binary_in(&paths.bin_dir, 0).is_some();
+    let bin_exists = find_server_binary_in(&paths.bin_dir).is_some();
     let model_path = find_installed_model(&paths.models_dir);
     let (disk_usage_bytes, has_incomplete_download) = scan_dir_usage_and_part(&paths.root_dir);
 
@@ -539,44 +681,6 @@ pub fn get_managed_status_in_dir(
         disk_usage_bytes,
         has_incomplete_download,
     })
-}
-
-async fn resolve_latest_llama_win_asset(
-    client: &reqwest::Client,
-    release_api_url: &str,
-) -> Result<(String, String), String> {
-    let resp = client
-        .get(release_api_url)
-        .send()
-        .await
-        .map_err(|err| format!("Gagal memeriksa rilis llama.cpp di GitHub: {err}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "GitHub API mengembalikan status HTTP {}.",
-            resp.status().as_u16()
-        ));
-    }
-    let body = read_response_text_capped(
-        resp,
-        MAX_GITHUB_JSON_BYTES,
-        "Gagal membaca metadata rilis llama.cpp.",
-        "Metadata rilis llama.cpp terlalu besar.",
-    )
-    .await?;
-    let parsed: GithubReleaseResponse = serde_json::from_str(&body)
-        .map_err(|_| "Format metadata rilis GitHub llama.cpp tidak valid.".to_string())?;
-    let asset = parsed
-        .assets
-        .into_iter()
-        .find(|a| {
-            let lower = a.name.to_ascii_lowercase();
-            lower.contains("bin-win-cpu-x64") && lower.ends_with(".zip")
-        })
-        .ok_or_else(|| {
-            "Aset Windows CPU x64 (bin-win-cpu-x64.zip) tidak ditemukan pada rilis terbaru llama.cpp."
-                .to_string()
-        })?;
-    Ok((asset.name, asset.browser_download_url))
 }
 
 pub async fn install_managed_runtime_in_dir<F>(
@@ -613,25 +717,17 @@ where
 
     let client = build_download_http_client(1800)?;
 
-    on_progress(AiRuntimeProgress {
-        stage: "resolving".to_string(),
-        percent: None,
-        downloaded_bytes: 0,
-        total_bytes: None,
-        message: "Mencari rilis terbaru llama-server (Windows CPU x64)...".to_string(),
-    });
-
-    if find_server_binary_in(&paths.bin_dir, 0).is_none() {
-        let (asset_name, asset_url) =
-            resolve_latest_llama_win_asset(&client, GITHUB_LATEST_RELEASE_URL).await?;
-        let zip_dest = paths.bin_dir.join(&asset_name);
-
-        download_to_file_atomic(
+    if find_server_binary_in(&paths.bin_dir).is_none() {
+        let zip_dest = paths.bin_dir.join(LLAMA_ARCHIVE_FILENAME);
+        download_with_fallback_and_sha256(
             &client,
-            &asset_url,
-            &zip_dest,
-            "downloading_runtime",
-            "llama-server",
+            &LLAMA_SERVER_WINDOWS_URLS,
+            DownloadSpec {
+                dest_path: &zip_dest,
+                expected_sha256: LLAMA_SERVER_ZIP_SHA256,
+                stage: "downloading_runtime",
+                label: "llama-server",
+            },
             &proc_state.cancel_install,
             &mut on_progress,
         )
@@ -649,9 +745,9 @@ where
         let _ = fs::remove_file(&zip_dest);
         extract_res?;
 
-        if find_server_binary_in(&paths.bin_dir, 0).is_none() {
+        if find_server_binary_in(&paths.bin_dir).is_none() {
             return Err(
-                "Ekstraksi selesai, tetapi berkas llama-server tidak ditemukan di arsip."
+                "Ekstraksi selesai, tetapi berkas llama-server tidak ditemukan di folder bin/."
                     .to_string(),
             );
         }
@@ -659,12 +755,15 @@ where
 
     let model_dest = paths.models_dir.join(DEFAULT_MODEL_FILENAME);
     if !model_dest.is_file() {
-        download_to_file_atomic(
+        download_with_fallback_and_sha256(
             &client,
-            MODEL_DOWNLOAD_URL,
-            &model_dest,
-            "downloading_model",
-            "model Qwen2.5-1.5B (Q4_K_M)",
+            &[QWEN_MODEL_URL],
+            DownloadSpec {
+                dest_path: &model_dest,
+                expected_sha256: QWEN_MODEL_SHA256,
+                stage: "downloading_model",
+                label: "model Qwen2.5-1.5B (Q4_K_M)",
+            },
             &proc_state.cancel_install,
             &mut on_progress,
         )
@@ -707,21 +806,24 @@ pub async fn start_managed_runtime_in_dir(
     }
 
     let paths = RuntimePaths::from_app_dir(app_dir);
-    let bin_path = find_server_binary_in(&paths.bin_dir, 0).ok_or_else(|| {
+    let bin_path = find_server_binary_in(&paths.bin_dir).ok_or_else(|| {
         "Runtime llama-server belum terpasang. Unduh runtime AI terlebih dahulu.".to_string()
     })?;
+    let abs_bin_path = fs::canonicalize(&bin_path).unwrap_or(bin_path);
+    let abs_bin_dir = fs::canonicalize(&paths.bin_dir).unwrap_or_else(|_| paths.bin_dir.clone());
     let model_path = find_installed_model(&paths.models_dir).ok_or_else(|| {
         "Berkas model .gguf belum terpasang. Unduh model AI terlebih dahulu.".to_string()
     })?;
 
     let port = find_available_loopback_port(PREFERRED_PORT)?;
+    let api_key = Zeroizing::new(generate_session_api_key()?);
     let model_name = model_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(DEFAULT_MODEL_FILENAME)
         .to_string();
 
-    let mut cmd = Command::new(&bin_path);
+    let mut cmd = Command::new(&abs_bin_path);
     cmd.arg("-m")
         .arg(&model_path)
         .arg("--host")
@@ -730,7 +832,9 @@ pub async fn start_managed_runtime_in_dir(
         .arg(port.to_string())
         .arg("-c")
         .arg("4096")
-        .current_dir(bin_path.parent().unwrap_or(&paths.bin_dir))
+        .arg("--api-key")
+        .arg(api_key.as_str())
+        .current_dir(&abs_bin_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -753,10 +857,12 @@ pub async fn start_managed_runtime_in_dir(
         guard.child = Some(child);
         guard.port = Some(port);
         guard.model_name = Some(model_name);
+        guard.session_api_key = Some(api_key.clone());
     }
 
     let health_client = build_loopback_health_client()?;
     let health_url = format!("http://127.0.0.1:{port}/v1/models");
+    let auth_header = Zeroizing::new(format!("Bearer {}", api_key.as_str()));
     let started_at = Instant::now();
 
     loop {
@@ -764,7 +870,11 @@ pub async fn start_managed_runtime_in_dir(
             return Err("Proses llama-server berhenti sebelum siap menerima permintaan.".to_string());
         }
 
-        if let Ok(resp) = health_client.get(&health_url).send().await
+        if let Ok(resp) = health_client
+            .get(&health_url)
+            .header(AUTHORIZATION, auth_header.as_str())
+            .send()
+            .await
             && resp.status().is_success()
         {
             return get_managed_status_in_dir(db_state, proc_state, app_dir);
@@ -825,8 +935,10 @@ pub fn uninstall_managed_runtime_in_dir(
 mod tests {
     use super::*;
     use crate::db::{DbPaths, setup_pin_with_paths};
+    use std::sync::atomic::AtomicUsize;
+    use zip::CompressionMethod;
     use zip::write::SimpleFileOptions;
-    use zip::{CompressionMethod, ZipWriter};
+    use zip::ZipWriter;
 
     struct TempDirGuard(PathBuf);
     impl TempDirGuard {
@@ -859,6 +971,10 @@ mod tests {
             setup_pin_with_paths(&mut guard, &paths, "123456".to_string()).unwrap();
         }
         (dir, db_state)
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        format_sha256_hex(&Sha256::digest(data))
     }
 
     #[test]
@@ -901,8 +1017,194 @@ mod tests {
     }
 
     #[test]
-    fn zip_slip_protection_and_part_cleanup_on_failed_or_cancelled_download() {
-        let dir = TempDirGuard::new("zip_and_part");
+    fn sha256_verification_accepts_match_and_removes_part_on_mismatch() {
+        let dir = TempDirGuard::new("sha256_check");
+        let payload = b"model-gguf-verified-content-123456";
+        let expected = sha256_hex(payload);
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let url = format!("http://{}:{}/model.gguf", addr.ip(), addr.port());
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok(req) = server.recv() {
+                    let _ = req.respond(tiny_http::Response::from_data(payload.as_slice()));
+                }
+            }
+        });
+
+        let client = build_download_http_client(5).unwrap();
+        let dest = dir.0.join("models").join("model.gguf");
+        let part = temp_part_path(&dest);
+        let cancel = AtomicBool::new(false);
+
+        // Hash tidak cocok -> tolak & hapus .part
+        let bad_hash = "0".repeat(64);
+        let err = tauri::async_runtime::block_on(download_to_file_atomic(
+            &client,
+            &url,
+            DownloadSpec {
+                dest_path: &dest,
+                expected_sha256: &bad_hash,
+                stage: "downloading_model",
+                label: "model uji",
+            },
+            &cancel,
+            |_| {},
+        ))
+        .unwrap_err();
+        match err {
+            DownloadFailure::Failed(msg) => assert!(msg.contains("SHA-256")),
+            DownloadFailure::Cancelled(_) => panic!("Expected SHA-256 failure, got cancellation"),
+        }
+        assert!(!part.exists());
+        assert!(!dest.exists());
+
+        // Hash cocok (uji huruf kapital untuk memastikan case-insensitive) -> sukses
+        let upper_expected = expected.to_ascii_uppercase();
+        let written = tauri::async_runtime::block_on(download_to_file_atomic(
+            &client,
+            &url,
+            DownloadSpec {
+                dest_path: &dest,
+                expected_sha256: &upper_expected,
+                stage: "downloading_model",
+                label: "model uji",
+            },
+            &cancel,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert!(!part.exists());
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn ordered_fallback_switches_on_failure_and_stops_immediately_on_cancel() {
+        let dir = TempDirGuard::new("fallback");
+        let valid_bytes = b"valid-llama-zip-payload";
+        let valid_sha = sha256_hex(valid_bytes);
+
+        let srv1 = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url1 = format!(
+            "http://{}:{}/primary.zip",
+            srv1.server_addr().to_ip().unwrap().ip(),
+            srv1.server_addr().to_ip().unwrap().port()
+        );
+        let srv2 = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url2 = format!(
+            "http://{}:{}/fallback.zip",
+            srv2.server_addr().to_ip().unwrap().ip(),
+            srv2.server_addr().to_ip().unwrap().port()
+        );
+
+        let srv2_hits = Arc::new(AtomicUsize::new(0));
+        let srv2_hits_clone = Arc::clone(&srv2_hits);
+
+        let h1 = std::thread::spawn(move || {
+            if let Ok(req) = srv1.recv() {
+                let _ = req.respond(tiny_http::Response::empty(503));
+            }
+        });
+        let h2 = std::thread::spawn(move || {
+            if let Ok(req) = srv2.recv() {
+                srv2_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(tiny_http::Response::from_data(valid_bytes.as_slice()));
+            }
+        });
+
+        let client = build_download_http_client(5).unwrap();
+        let dest = dir.0.join("bin").join("runtime.zip");
+        let part = temp_part_path(&dest);
+        let cancel = AtomicBool::new(false);
+
+        let urls = [url1.as_str(), url2.as_str()];
+        let bytes = tauri::async_runtime::block_on(download_with_fallback_and_sha256(
+            &client,
+            &urls,
+            DownloadSpec {
+                dest_path: &dest,
+                expected_sha256: &valid_sha,
+                stage: "downloading_runtime",
+                label: "llama-server",
+            },
+            &cancel,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(bytes, valid_bytes.len() as u64);
+        assert_eq!(srv2_hits.load(Ordering::SeqCst), 1);
+        assert!(!part.exists());
+        assert!(dest.is_file());
+        let _ = h1.join();
+        let _ = h2.join();
+
+        // Uji pembatalan: harus langsung berhenti sebelum menyentuh URL berikutnya
+        let srv_cancel_2 = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let cancel_url2 = format!(
+            "http://{}:{}/never.zip",
+            srv_cancel_2.server_addr().to_ip().unwrap().ip(),
+            srv_cancel_2.server_addr().to_ip().unwrap().port()
+        );
+        let never_hits = Arc::new(AtomicUsize::new(0));
+        let never_hits_clone = Arc::clone(&never_hits);
+        let _h_never = std::thread::spawn(move || {
+            while let Ok(req) = srv_cancel_2.recv() {
+                never_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(tiny_http::Response::from_data(valid_bytes.as_slice()));
+            }
+        });
+
+        cancel.store(true, Ordering::SeqCst);
+        let cancel_dest = dir.0.join("bin").join("cancelled.zip");
+        let cancel_err = tauri::async_runtime::block_on(download_with_fallback_and_sha256(
+            &client,
+            &[url1.as_str(), cancel_url2.as_str()],
+            DownloadSpec {
+                dest_path: &cancel_dest,
+                expected_sha256: &valid_sha,
+                stage: "downloading_runtime",
+                label: "llama-server",
+            },
+            &cancel,
+            |_| {},
+        ))
+        .unwrap_err();
+        assert!(cancel_err.contains("dibatalkan"));
+        assert_eq!(never_hits.load(Ordering::SeqCst), 0);
+        assert!(!cancel_dest.exists());
+    }
+
+    #[test]
+    fn zip_extraction_flattens_subfolders_and_blocks_zip_slip() {
+        let dir = TempDirGuard::new("zip_flatten_and_slip");
+
+        // 1. Arsip terbungkus subfolder harus meratakan llama-server.exe + .dll sejajar di bin/
+        let good_zip = dir.0.join("good.zip");
+        {
+            let mut writer = ZipWriter::new(File::create(&good_zip).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer
+                .start_file(format!("llama-b12927/bin/{SERVER_BIN_NAME}"), opts)
+                .unwrap();
+            writer.write_all(b"bin-bytes").unwrap();
+            writer
+                .start_file("llama-b12927/bin/ggml.dll", opts)
+                .unwrap();
+            writer.write_all(b"dll-bytes").unwrap();
+            writer.finish().unwrap();
+        }
+        let bin_dir = dir.0.join("bin");
+        extract_zip_safely(&good_zip, &bin_dir).unwrap();
+        assert!(bin_dir.join(SERVER_BIN_NAME).is_file());
+        assert!(bin_dir.join("ggml.dll").is_file());
+        assert_eq!(fs::read(bin_dir.join(SERVER_BIN_NAME)).unwrap(), b"bin-bytes");
+
+        // 2. Arsip zip-slip harus ditolak tanpa menulis keluar folder
         let evil_zip = dir.0.join("evil.zip");
         {
             let mut writer = ZipWriter::new(File::create(&evil_zip).unwrap());
@@ -911,60 +1213,36 @@ mod tests {
             writer.write_all(b"evil").unwrap();
             writer.finish().unwrap();
         }
-        let extract_dir = dir.0.join("extract");
-        let err = extract_zip_safely(&evil_zip, &extract_dir).unwrap_err();
+        let err = extract_zip_safely(&evil_zip, &bin_dir).unwrap_err();
         assert!(err.contains("zip-slip") || err.contains("tidak aman"));
         assert!(!dir.0.join("escape.txt").exists());
+    }
 
-        // Simulasikan unduhan terputus (Content-Length 1000 tapi hanya 10 byte lalu EOF)
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let url = format!("http://{}:{}/model.gguf", addr.ip(), addr.port());
+    #[test]
+    fn session_api_key_is_random_and_only_matches_active_managed_url() {
+        let k1 = generate_session_api_key().unwrap();
+        let k2 = generate_session_api_key().unwrap();
+        assert!(k1.len() >= 32);
+        assert!(k2.len() >= 32);
+        assert_ne!(k1, k2);
+        assert!(k1.chars().all(|c| c.is_ascii_hexdigit()));
 
-        let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut req_buf = [0u8; 512];
-                let _ = stream.read(&mut req_buf);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n0123456789",
-                );
-                let _ = stream.flush();
-            }
-        });
+        let proc_state = AiManagedProcessState::new();
+        proc_state.set_test_session(8080, &k1);
 
-        let client = build_download_http_client(5).unwrap();
-        let dest_model = dir.0.join("models").join("model.gguf");
-        let part_file = temp_part_path(&dest_model);
-        let cancel_flag = AtomicBool::new(false);
+        assert_eq!(
+            proc_state
+                .session_api_key_for_url("http://127.0.0.1:8080/v1")
+                .as_deref()
+                .map(String::as_str),
+            Some(k1.as_str())
+        );
+        // Server eksternal atau port lain TIDAK boleh mendapat token
+        assert!(proc_state.session_api_key_for_url("http://127.0.0.1:11434/v1").is_none());
+        assert!(proc_state.session_api_key_for_url("http://localhost:8080/v1").is_none());
 
-        let fail_res = tauri::async_runtime::block_on(download_to_file_atomic(
-            &client,
-            &url,
-            &dest_model,
-            "downloading_model",
-            "model uji",
-            &cancel_flag,
-            |_| {},
-        ));
-        assert!(fail_res.is_err());
-        assert!(!part_file.exists());
-        assert!(!dest_model.exists());
-        let _ = handle.join();
-
-        // Uji pembatalan aktif -> tidak meninggalkan .part
-        cancel_flag.store(true, Ordering::SeqCst);
-        let cancel_res = tauri::async_runtime::block_on(download_to_file_atomic(
-            &client,
-            &url,
-            &dest_model,
-            "downloading_model",
-            "model uji",
-            &cancel_flag,
-            |_| {},
-        ));
-        assert!(cancel_res.unwrap_err().contains("dibatalkan"));
-        assert!(!part_file.exists());
-        assert!(!dest_model.exists());
+        proc_state.stop_sync().unwrap();
+        assert!(proc_state.session_api_key_for_url("http://127.0.0.1:8080/v1").is_none());
     }
 
     #[test]
@@ -1006,7 +1284,6 @@ mod tests {
         assert_eq!(res.status.disk_usage_bytes, 0);
         assert!(!res.status.has_incomplete_download);
 
-        // Database & salt brankas tetap utuh
         assert!(db_paths.db_path.is_file());
         assert!(db_paths.salt_path.is_file());
         assert_eq!(fs::metadata(&db_paths.db_path).unwrap().len(), db_size_before);

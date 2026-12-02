@@ -363,6 +363,7 @@ export function LocalAiDrawer({
 
   useEffect(() => {
     if (!open) return;
+    setAdvancedExpanded(false);
     void refreshManagedStatus();
   }, [open, refreshManagedStatus]);
 
@@ -882,21 +883,23 @@ export function LocalAiDrawer({
                 )}
 
                 <div className="flex flex-col gap-2.5 sm:flex-row sm:items-stretch">
-                  <button
-                    type="button"
-                    disabled={startingRuntime}
-                    onClick={() => void handleManagedInstall()}
-                    className={`${btnPrimary} shrink-0 px-4 py-2.5 text-xs sm:self-center`}
-                  >
-                    {startingRuntime ? (
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Download className="h-4 w-4" aria-hidden="true" />
-                    )}
-                    <span>
-                      {startingRuntime ? 'Menyalakan AI...' : 'Unduh & Aktifkan AI Lokal'}
-                    </span>
-                  </button>
+                  {!installError && (
+                    <button
+                      type="button"
+                      disabled={startingRuntime}
+                      onClick={() => void handleManagedInstall()}
+                      className={`${btnPrimary} shrink-0 px-4 py-2.5 text-xs sm:self-center`}
+                    >
+                      {startingRuntime ? (
+                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Download className="h-4 w-4" aria-hidden="true" />
+                      )}
+                      <span>
+                        {startingRuntime ? 'Menyalakan AI...' : 'Unduh & Aktifkan AI Lokal'}
+                      </span>
+                    </button>
+                  )}
 
                   <div className="flex-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-[11px] leading-relaxed text-[#334155]">
                     Unduh sekali ~1,1 GB, setelah itu 100% offline tanpa internet. Minimal RAM 4 GB

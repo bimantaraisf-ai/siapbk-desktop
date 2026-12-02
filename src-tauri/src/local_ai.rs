@@ -16,6 +16,7 @@ use crate::calendar::{
 };
 use crate::db::DbState;
 use crate::gdrive::read_response_text_capped;
+use crate::local_ai_manager::AiManagedProcessState;
 
 const DETECT_TIMEOUT_MS: u64 = 600;
 const CHECK_TIMEOUT_SECS: u64 = 3;
@@ -291,10 +292,14 @@ fn build_local_http_client(timeout: Duration) -> Result<reqwest::Client, String>
 async fn fetch_models_from_base_url(
     client: &reqwest::Client,
     normalized_base_url: &str,
+    bearer_token: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let endpoint = format!("{normalized_base_url}/models");
-    let resp = client
-        .get(&endpoint)
+    let mut req = client.get(&endpoint);
+    if let Some(token) = bearer_token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|err| format!("Server AI lokal tidak dapat dijangkau ({err})."))?;
@@ -334,17 +339,23 @@ async fn fetch_models_from_base_url(
 
 pub async fn detect_local_servers(
     db_state: &DbState,
+    proc_state: &AiManagedProcessState,
 ) -> Result<Vec<DetectedLocalProvider>, String> {
     ensure_db_unlocked(db_state)?;
 
     let mut handles = Vec::with_capacity(LOCAL_PRESETS.len());
     for preset in LOCAL_PRESETS {
+        let managed_key = proc_state.session_api_key_for_url(preset.base_url);
         handles.push(tauri::async_runtime::spawn(async move {
             let client =
                 build_local_http_client(Duration::from_millis(DETECT_TIMEOUT_MS)).ok()?;
-            let models = fetch_models_from_base_url(&client, preset.base_url)
-                .await
-                .ok()?;
+            let models = fetch_models_from_base_url(
+                &client,
+                preset.base_url,
+                managed_key.as_deref().map(String::as_str),
+            )
+            .await
+            .ok()?;
             Some(DetectedLocalProvider {
                 id: preset.id.to_string(),
                 name: preset.name.to_string(),
@@ -365,12 +376,19 @@ pub async fn detect_local_servers(
 
 pub async fn check_local_connection(
     db_state: &DbState,
+    proc_state: &AiManagedProcessState,
     base_url: String,
 ) -> Result<LocalConnectionStatus, String> {
     ensure_db_unlocked(db_state)?;
     let normalized = normalize_and_validate_loopback_base_url(&base_url)?;
+    let managed_key = proc_state.session_api_key_for_url(&normalized);
     let client = build_local_http_client(Duration::from_secs(CHECK_TIMEOUT_SECS))?;
-    let models = fetch_models_from_base_url(&client, &normalized).await?;
+    let models = fetch_models_from_base_url(
+        &client,
+        &normalized,
+        managed_key.as_deref().map(String::as_str),
+    )
+    .await?;
     Ok(LocalConnectionStatus {
         base_url: normalized,
         reachable: true,
@@ -1296,10 +1314,12 @@ fn parse_tool_arguments(raw: &JsonValue) -> Result<JsonValue, String> {
 
 pub async fn run_ai_chat(
     db_state: &DbState,
+    proc_state: &AiManagedProcessState,
     request: AiChatRequest,
 ) -> Result<AiChatResponse, String> {
     ensure_db_unlocked(db_state)?;
     let normalized_base = normalize_and_validate_loopback_base_url(&request.base_url)?;
+    let managed_key = proc_state.session_api_key_for_url(&normalized_base);
 
     let model = request.model.trim().to_string();
     if model.is_empty() {
@@ -1351,9 +1371,11 @@ pub async fn run_ai_chat(
             body["tool_choice"] = json!("auto");
         }
 
-        let resp = client
-            .post(&endpoint)
-            .json(&body)
+        let mut req = client.post(&endpoint).json(&body);
+        if let Some(ref token) = managed_key {
+            req = req.bearer_auth(token.as_str());
+        }
+        let resp = req
             .send()
             .await
             .map_err(|err| format!("Gagal menghubungi server AI lokal ({err})."))?;
@@ -1617,13 +1639,16 @@ mod tests {
     #[test]
     fn all_ai_commands_reject_when_db_locked() {
         let locked_db = DbState::new();
+        let proc_state = AiManagedProcessState::new();
 
-        let detect_err = tauri::async_runtime::block_on(detect_local_servers(&locked_db))
-            .unwrap_err();
+        let detect_err =
+            tauri::async_runtime::block_on(detect_local_servers(&locked_db, &proc_state))
+                .unwrap_err();
         assert!(detect_err.contains("terkunci"));
 
         let check_err = tauri::async_runtime::block_on(check_local_connection(
             &locked_db,
+            &proc_state,
             "http://127.0.0.1:11434".to_string(),
         ))
         .unwrap_err();
@@ -1631,6 +1656,7 @@ mod tests {
 
         let chat_err = tauri::async_runtime::block_on(run_ai_chat(
             &locked_db,
+            &proc_state,
             AiChatRequest {
                 base_url: "http://127.0.0.1:11434".to_string(),
                 model: "qwen2.5:3b".to_string(),
@@ -1933,8 +1959,10 @@ mod tests {
             );
         });
 
+        let proc_state = AiManagedProcessState::new();
         let chat_res = tauri::async_runtime::block_on(run_ai_chat(
             &db_state,
+            &proc_state,
             AiChatRequest {
                 base_url,
                 model: "qwen2.5:1.5b".to_string(),
@@ -1972,5 +2000,63 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM calendar_events;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn bearer_token_injected_only_for_active_managed_url() {
+        let (_dir, db_state) = setup_unlocked_db("bearer_scope");
+        let managed_srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let managed_port = managed_srv.server_addr().to_ip().unwrap().port();
+        let other_srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let other_port = other_srv.server_addr().to_ip().unwrap().port();
+
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let proc_state = AiManagedProcessState::new();
+        proc_state.set_test_session(managed_port, secret);
+
+        let expected_auth = format!("Bearer {secret}");
+        let h_managed = std::thread::spawn(move || {
+            let req = managed_srv.recv().unwrap();
+            let auth = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Authorization"))
+                .map(|h| h.value.as_str().to_string());
+            assert_eq!(auth.as_deref(), Some(expected_auth.as_str()));
+            let _ = req.respond(tiny_http::Response::from_string(
+                r#"{"data":[{"id":"qwen2.5-1.5b"}]}"#,
+            ));
+        });
+        let h_other = std::thread::spawn(move || {
+            let req = other_srv.recv().unwrap();
+            let auth = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Authorization"))
+                .map(|h| h.value.as_str().to_string());
+            assert_eq!(auth, None);
+            let _ = req.respond(tiny_http::Response::from_string(
+                r#"{"data":[{"id":"external-model"}]}"#,
+            ));
+        });
+
+        let managed_status = tauri::async_runtime::block_on(check_local_connection(
+            &db_state,
+            &proc_state,
+            format!("http://127.0.0.1:{managed_port}/v1"),
+        ))
+        .unwrap();
+        assert_eq!(managed_status.models, vec!["qwen2.5-1.5b"]);
+
+        let other_status = tauri::async_runtime::block_on(check_local_connection(
+            &db_state,
+            &proc_state,
+            format!("http://127.0.0.1:{other_port}/v1"),
+        ))
+        .unwrap();
+        assert_eq!(other_status.models, vec!["external-model"]);
+
+        h_managed.join().unwrap();
+        h_other.join().unwrap();
     }
 }

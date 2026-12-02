@@ -626,24 +626,27 @@ mod commands {
     #[tauri::command]
     pub async fn ai_detect_local_servers(
         state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
     ) -> Result<Vec<DetectedLocalProvider>, String> {
-        detect_local_servers(&state).await
+        detect_local_servers(&state, &proc_state).await
     }
 
     #[tauri::command]
     pub async fn ai_check_connection(
         state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
         base_url: String,
     ) -> Result<LocalConnectionStatus, String> {
-        check_local_connection(&state, base_url).await
+        check_local_connection(&state, &proc_state, base_url).await
     }
 
     #[tauri::command]
     pub async fn ai_chat(
         state: State<'_, DbState>,
+        proc_state: State<'_, AiManagedProcessState>,
         request: AiChatRequest,
     ) -> Result<AiChatResponse, String> {
-        run_ai_chat(&state, request).await
+        run_ai_chat(&state, &proc_state, request).await
     }
 
     #[tauri::command]
