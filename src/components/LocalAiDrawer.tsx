@@ -48,6 +48,9 @@ export interface AiManagedStatus {
   modelName: string | null;
   diskUsageBytes: number;
   hasIncompleteDownload: boolean;
+  installing: boolean;
+  lastProgress: AiRuntimeProgress | null;
+  lastInstallError: string | null;
 }
 
 interface AiRuntimeProgress {
@@ -305,6 +308,7 @@ export function LocalAiDrawer({
   const [turns, setTurns] = useState<ChatTurn[]>([]);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const autoStartOnReadyRef = useRef(false);
 
   const activePresetMeta = useMemo(
     () => PROVIDER_PRESETS.find((p) => p.id === selectedPreset) ?? PROVIDER_PRESETS[0],
@@ -345,39 +349,61 @@ export function LocalAiDrawer({
     [],
   );
 
-  const refreshManagedStatus = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    setLoadingStatus(true);
-    try {
-      const status = await invoke<AiManagedStatus>('ai_managed_status');
+  const syncManagedStatus = useCallback(
+    async (status: AiManagedStatus) => {
       setManagedStatus(status);
+      setInstalling(status.installing);
+      if (status.installing) {
+        setInstallProgress((prev) => {
+          if (
+            prev &&
+            status.lastProgress &&
+            prev.downloadedBytes > status.lastProgress.downloadedBytes
+          ) {
+            return prev;
+          }
+          return (
+            status.lastProgress ?? {
+              stage: 'resolving',
+              percent: null,
+              downloadedBytes: 0,
+              totalBytes: null,
+              message: 'Pengunduhan AI lokal sedang berjalan di latar belakang...',
+            }
+          );
+        });
+        setInstallError('');
+      } else {
+        setInstallProgress(null);
+        setInstallError(status.lastInstallError ?? '');
+      }
       if (status.running && status.baseUrl) {
         await connectManagedEndpoint(status);
       }
+    },
+    [connectManagedEndpoint],
+  );
+
+  const refreshManagedStatus = useCallback(async () => {
+    if (!isTauriRuntime()) return null;
+    setLoadingStatus(true);
+    try {
+      const status = await invoke<AiManagedStatus>('ai_managed_status');
+      await syncManagedStatus(status);
+      return status;
     } catch (err) {
       setErrorMsg(formatInvokeError(err, 'Gagal memeriksa status runtime AI lokal.'));
+      return null;
     } finally {
       setLoadingStatus(false);
     }
-  }, [connectManagedEndpoint]);
+  }, [syncManagedStatus]);
 
   useEffect(() => {
     if (!open) return;
     setAdvancedExpanded(false);
     void refreshManagedStatus();
   }, [open, refreshManagedStatus]);
-
-  useEffect(() => {
-    if (!open || !isTauriRuntime()) return;
-    let active = true;
-    const unlistenPromise = listen<AiRuntimeProgress>('ai-runtime-progress', (event) => {
-      if (active) setInstallProgress(event.payload);
-    });
-    return () => {
-      active = false;
-      void unlistenPromise.then((fn) => fn());
-    };
-  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -403,15 +429,51 @@ export function LocalAiDrawer({
     setErrorMsg('');
     try {
       const status = await invoke<AiManagedStatus>('ai_managed_start');
-      setManagedStatus(status);
-      await connectManagedEndpoint(status);
+      await syncManagedStatus(status);
       notify('success', 'AI lokal aktif dan siap digunakan.');
     } catch (err) {
       setErrorMsg(formatInvokeError(err, 'Gagal menyalakan mesin AI lokal.'));
     } finally {
       setStartingRuntime(false);
     }
-  }, [connectManagedEndpoint, notify]);
+  }, [notify, syncManagedStatus]);
+
+  useEffect(() => {
+    if (!open || !isTauriRuntime()) return;
+    let active = true;
+    const unlistenPromise = listen<AiRuntimeProgress>('ai-runtime-progress', (event) => {
+      if (!active) return;
+      const payload = event.payload;
+      if (payload.stage === 'ready') {
+        setInstalling(false);
+        setInstallError('');
+        setInstallProgress(payload);
+        const shouldAutoStart = autoStartOnReadyRef.current;
+        autoStartOnReadyRef.current = false;
+        void refreshManagedStatus().then((status) => {
+          if (shouldAutoStart && active && status?.installed && !status.running) {
+            void handleStartManaged();
+          }
+        });
+        return;
+      }
+      if (payload.stage === 'error' || payload.stage === 'cancelled') {
+        autoStartOnReadyRef.current = false;
+        setInstalling(false);
+        setInstallProgress(null);
+        setInstallError(payload.message || 'Pengunduhan runtime AI lokal gagal.');
+        void refreshManagedStatus();
+        return;
+      }
+      setInstalling(true);
+      setInstallError('');
+      setInstallProgress(payload);
+    });
+    return () => {
+      active = false;
+      void unlistenPromise.then((fn) => fn());
+    };
+  }, [open, refreshManagedStatus, handleStartManaged]);
 
   const handleStopManaged = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -420,7 +482,7 @@ export function LocalAiDrawer({
     try {
       const prevUrl = managedStatus?.baseUrl;
       const status = await invoke<AiManagedStatus>('ai_managed_stop');
-      setManagedStatus(status);
+      await syncManagedStatus(status);
       if (prevUrl && connectedUrl === prevUrl) {
         setConnectedUrl('');
         setModels([]);
@@ -432,44 +494,45 @@ export function LocalAiDrawer({
     } finally {
       setStoppingRuntime(false);
     }
-  }, [connectedUrl, managedStatus?.baseUrl, notify]);
+  }, [connectedUrl, managedStatus?.baseUrl, notify, syncManagedStatus]);
 
   const handleManagedInstall = useCallback(async () => {
     if (!isTauriRuntime()) {
       setErrorMsg('Asisten AI Lokal memerlukan aplikasi desktop SI Guru BK (runtime Tauri).');
       return;
     }
+    autoStartOnReadyRef.current = true;
     setInstalling(true);
     setCancellingInstall(false);
     setInstallError('');
     setErrorMsg('');
-    setInstallProgress({
-      stage: 'resolving',
-      percent: null,
-      downloadedBytes: 0,
-      totalBytes: null,
-      message: 'Menyiapkan pengunduhan runtime & model AI lokal...',
-    });
+    setInstallProgress((prev) =>
+      prev && prev.downloadedBytes > 0
+        ? prev
+        : {
+            stage: 'resolving',
+            percent: null,
+            downloadedBytes: 0,
+            totalBytes: null,
+            message: 'Menyiapkan pengunduhan runtime & model AI lokal...',
+          },
+    );
 
     try {
-      const installedStatus = await invoke<AiManagedStatus>('ai_managed_install');
-      setManagedStatus(installedStatus);
-      setInstallProgress({
-        stage: 'starting',
-        percent: 100,
-        downloadedBytes: installedStatus.diskUsageBytes,
-        totalBytes: installedStatus.diskUsageBytes,
-        message: 'Instalasi selesai. Menyalakan mesin AI lokal...',
-      });
-      setInstalling(false);
-      await handleStartManaged();
+      const status = await invoke<AiManagedStatus>('ai_managed_install');
+      await syncManagedStatus(status);
+      if (!status.installing && status.installed && !status.running) {
+        autoStartOnReadyRef.current = false;
+        await handleStartManaged();
+      }
     } catch (err) {
+      autoStartOnReadyRef.current = false;
       setInstalling(false);
       setInstallProgress(null);
       setInstallError(formatInvokeError(err, 'Pengunduhan runtime AI lokal gagal.'));
       void refreshManagedStatus();
     }
-  }, [handleStartManaged, refreshManagedStatus]);
+  }, [handleStartManaged, refreshManagedStatus, syncManagedStatus]);
 
   const handleCancelInstall = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -490,7 +553,7 @@ export function LocalAiDrawer({
     try {
       const prevUrl = managedStatus?.baseUrl;
       const res = await invoke<AiManagedUninstallResult>('ai_managed_uninstall');
-      setManagedStatus(res.status);
+      await syncManagedStatus(res.status);
       if (prevUrl && connectedUrl === prevUrl) {
         setConnectedUrl('');
         setModels([]);
@@ -506,7 +569,7 @@ export function LocalAiDrawer({
     } finally {
       setUninstalling(false);
     }
-  }, [connectedUrl, managedStatus?.baseUrl, notify]);
+  }, [connectedUrl, managedStatus?.baseUrl, notify, syncManagedStatus]);
 
   const applyDetectedProvider = useCallback((provider: DetectedLocalProvider) => {
     const presetId: ProviderPresetId =
@@ -703,6 +766,9 @@ export function LocalAiDrawer({
 
   const isManagedRunning = Boolean(managedStatus?.running);
   const isManagedInstalled = Boolean(managedStatus?.installed);
+  const hasIncompleteDownload = Boolean(managedStatus?.hasIncompleteDownload);
+  const isIntegrityOrCancelError =
+    /sha-256|integritas|korup|dibatalkan|zip/i.test(installError) || !hasIncompleteDownload;
   const diskUsageLabel = formatBytesId(managedStatus?.diskUsageBytes ?? 0);
 
   return (
@@ -864,8 +930,9 @@ export function LocalAiDrawer({
                       <div className="space-y-1">
                         <p className="font-medium">{installError}</p>
                         <p className="text-[11px] text-[#991B1B]">
-                          Berkas sementara yang belum selesai sudah dibersihkan otomatis agar tidak
-                          korup.
+                          {isIntegrityOrCancelError
+                            ? 'Berkas sementara dibersihkan demi keamanan.'
+                            : 'Progres unduhan tersimpan sementara dan dapat dilanjutkan tanpa mengulang dari awal.'}
                         </p>
                       </div>
                     </div>
@@ -876,7 +943,11 @@ export function LocalAiDrawer({
                         className={`${btnPrimary} px-3 py-1.5 text-xs`}
                       >
                         <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Coba Unduh Ulang</span>
+                        <span>
+                          {hasIncompleteDownload && !isIntegrityOrCancelError
+                            ? 'Lanjutkan Unduhan AI'
+                            : 'Coba Unduh Ulang'}
+                        </span>
                       </button>
                     </div>
                   </div>
@@ -896,14 +967,19 @@ export function LocalAiDrawer({
                         <Download className="h-4 w-4" aria-hidden="true" />
                       )}
                       <span>
-                        {startingRuntime ? 'Menyalakan AI...' : 'Unduh & Aktifkan AI Lokal'}
+                        {startingRuntime
+                          ? 'Menyalakan AI...'
+                          : hasIncompleteDownload
+                            ? 'Lanjutkan Unduhan AI'
+                            : 'Unduh & Aktifkan AI Lokal'}
                       </span>
                     </button>
                   )}
 
                   <div className="flex-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-[11px] leading-relaxed text-[#334155]">
-                    Unduh sekali ~1,1 GB, setelah itu 100% offline tanpa internet. Minimal RAM 4 GB
-                    dan ruang penyimpanan kosong ±1,5 GB.
+                    {hasIncompleteDownload
+                      ? `Progres unduhan sebelumnya masih tersimpan (${diskUsageLabel}) dan akan diteruskan tanpa mengulang dari awal.`
+                      : 'Unduh sekali ~1,1 GB, setelah itu 100% offline tanpa internet. Minimal RAM 4 GB dan ruang penyimpanan kosong ±1,5 GB.'}
                   </div>
                 </div>
               </div>
@@ -916,15 +992,15 @@ export function LocalAiDrawer({
                       className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
                         isManagedRunning
                           ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#047857]'
-                          : 'border-[#CBD5E1] bg-[#F8FAFC] text-[#475569]'
+                          : 'border-[#99F6E4] bg-[#F0FDFA] text-[#0F766E]'
                       }`}
                     >
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
-                          isManagedRunning ? 'bg-[#059669]' : 'bg-[#64748B]'
+                          isManagedRunning ? 'bg-[#059669]' : 'bg-[#0F766E]'
                         }`}
                       />
-                      {isManagedRunning ? 'Aktif' : 'Nonaktif'}
+                      {isManagedRunning ? 'Aktif' : 'Siap Dipakai'}
                     </span>
                     <span className="truncate text-xs font-medium text-[#0F172A]">
                       {managedStatus?.modelName || 'qwen2.5-1.5b-instruct-q4_k_m.gguf'}
@@ -936,6 +1012,14 @@ export function LocalAiDrawer({
                     <span>Terpakai: {diskUsageLabel}</span>
                   </span>
                 </div>
+
+                {!isManagedRunning && (
+                  <p className="text-[11px] leading-relaxed text-[#475569]">
+                    Mesin dan model AI lokal sudah terpasang di perangkat. Tekan{' '}
+                    <strong className="font-semibold text-[#0F172A]">Nyalakan AI</strong> untuk
+                    mulai menggunakan asisten.
+                  </p>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   {isManagedRunning ? (

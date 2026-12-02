@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use reqwest::header::AUTHORIZATION;
+use reqwest::StatusCode;
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, RANGE};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
@@ -56,20 +57,23 @@ struct ManagedProcessSlot {
 }
 
 #[derive(Default)]
-pub struct AiManagedProcessState {
-    inner: Mutex<ManagedProcessSlot>,
+struct InstallTrackingState {
+    last_progress: Option<AiRuntimeProgress>,
+    last_install_error: Option<String>,
+}
+
+#[derive(Default)]
+struct AiManagedProcessInner {
+    process: Mutex<ManagedProcessSlot>,
+    install_tracking: Mutex<InstallTrackingState>,
     cancel_install: Arc<AtomicBool>,
     installing: AtomicBool,
 }
 
-impl AiManagedProcessState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn stop_sync(&self) -> Result<(), String> {
+impl AiManagedProcessInner {
+    fn stop_sync(&self) -> Result<(), String> {
         let mut guard = self
-            .inner
+            .process
             .lock()
             .map_err(|_| "Kunci internal proses AI tidak tersedia.".to_string())?;
         if let Some(mut child) = guard.child.take() {
@@ -87,10 +91,32 @@ impl AiManagedProcessState {
         }
         Ok(())
     }
+}
+
+impl Drop for AiManagedProcessInner {
+    fn drop(&mut self) {
+        let _ = self.stop_sync();
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct AiManagedProcessState {
+    inner: Arc<AiManagedProcessInner>,
+}
+
+impl AiManagedProcessState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn stop_sync(&self) -> Result<(), String> {
+        self.inner.stop_sync()
+    }
 
     fn active_process_info(&self) -> Result<Option<(u16, Option<String>)>, String> {
         let mut guard = self
             .inner
+            .process
             .lock()
             .map_err(|_| "Kunci internal proses AI tidak tersedia.".to_string())?;
         let still_running = {
@@ -123,7 +149,7 @@ impl AiManagedProcessState {
         &self,
         normalized_base_url: &str,
     ) -> Option<Zeroizing<String>> {
-        let mut guard = self.inner.lock().ok()?;
+        let mut guard = self.inner.process.lock().ok()?;
         let still_running = {
             #[cfg(test)]
             if guard.test_active {
@@ -157,32 +183,46 @@ impl AiManagedProcessState {
     }
 
     fn is_installing(&self) -> bool {
-        self.installing.load(Ordering::SeqCst)
+        self.inner.installing.load(Ordering::SeqCst)
+    }
+
+    fn set_last_progress(&self, progress: Option<AiRuntimeProgress>) {
+        if let Ok(mut guard) = self.inner.install_tracking.lock() {
+            guard.last_progress = progress;
+        }
+    }
+
+    fn set_last_install_error(&self, err: Option<String>) {
+        if let Ok(mut guard) = self.inner.install_tracking.lock() {
+            guard.last_install_error = err;
+        }
+    }
+
+    fn install_tracking_snapshot(&self) -> (Option<AiRuntimeProgress>, Option<String>) {
+        self.inner
+            .install_tracking
+            .lock()
+            .map(|g| (g.last_progress.clone(), g.last_install_error.clone()))
+            .unwrap_or((None, None))
     }
 
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel_install)
+        Arc::clone(&self.inner.cancel_install)
     }
 
     #[cfg(test)]
     pub(crate) fn set_test_session(&self, port: u16, api_key: &str) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.process.lock().unwrap();
         guard.port = Some(port);
         guard.session_api_key = Some(Zeroizing::new(api_key.to_string()));
         guard.test_active = true;
     }
 }
 
-impl Drop for AiManagedProcessState {
+struct InstallGuard(AiManagedProcessState);
+impl Drop for InstallGuard {
     fn drop(&mut self) {
-        let _ = self.stop_sync();
-    }
-}
-
-struct InstallGuard<'a>(&'a AtomicBool);
-impl Drop for InstallGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.inner.installing.store(false, Ordering::SeqCst);
     }
 }
 
@@ -195,6 +235,9 @@ pub struct AiManagedStatus {
     pub model_name: Option<String>,
     pub disk_usage_bytes: u64,
     pub has_incomplete_download: bool,
+    pub installing: bool,
+    pub last_progress: Option<AiRuntimeProgress>,
+    pub last_install_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -250,9 +293,13 @@ fn format_sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+fn is_valid_nonempty_file(path: &Path) -> bool {
+    path.is_file() && fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+}
+
 fn find_server_binary_in(dir: &Path) -> Option<PathBuf> {
     let direct = dir.join(SERVER_BIN_NAME);
-    if direct.is_file() {
+    if is_valid_nonempty_file(&direct) {
         return Some(direct);
     }
     None
@@ -263,13 +310,13 @@ fn find_installed_model(models_dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let preferred = models_dir.join(DEFAULT_MODEL_FILENAME);
-    if preferred.is_file() {
+    if is_valid_nonempty_file(&preferred) {
         return Some(preferred);
     }
     let entries = fs::read_dir(models_dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file()
+        if is_valid_nonempty_file(&path)
             && path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -299,10 +346,11 @@ fn scan_dir_usage_and_part(dir: &Path) -> (u64, bool) {
                     stack.push(path);
                 } else if meta.is_file() {
                     total = total.saturating_add(meta.len());
-                    if path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("part"))
+                    if meta.len() > 0
+                        && path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("part"))
                     {
                         has_part = true;
                     }
@@ -441,7 +489,68 @@ pub struct DownloadSpec<'a> {
 #[derive(Debug)]
 enum DownloadFailure {
     Cancelled(String),
-    Failed(String),
+    IntegrityFailed(String),
+    NetworkOrIo(String),
+}
+
+impl DownloadFailure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Cancelled(m) | Self::IntegrityFailed(m) | Self::NetworkOrIo(m) => m,
+        }
+    }
+}
+
+fn parse_content_range(header_val: &str) -> (Option<u64>, Option<u64>) {
+    let trimmed = header_val.trim();
+    if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes ")) {
+        return (None, None);
+    }
+    let Some((range_part, total_part)) = trimmed[6..].split_once('/') else {
+        return (None, None);
+    };
+    let Some((start_str, _end_str)) = range_part.split_once('-') else {
+        return (None, None);
+    };
+    let start = start_str.trim().parse::<u64>().ok();
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        total_part.trim().parse::<u64>().ok()
+    };
+    (start, total)
+}
+
+fn verify_file_sha256_streaming(path: &Path, expected_sha256: &str) -> Result<bool, String> {
+    let mut file = File::open(path)
+        .map_err(|err| format!("Gagal membuka berkas sementara untuk verifikasi SHA-256: {err}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|err| format!("Gagal membaca berkas sementara saat verifikasi SHA-256: {err}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let actual = format_sha256_hex(&hasher.finalize());
+    Ok(actual.eq_ignore_ascii_case(expected_sha256.trim()))
+}
+
+fn finalize_part_to_dest(part_path: &Path, dest_path: &Path, label: &str) -> Result<(), DownloadFailure> {
+    if dest_path.exists() {
+        fs::remove_file(dest_path).map_err(|err| {
+            DownloadFailure::NetworkOrIo(format!("Gagal mengganti berkas lama {label}: {err}"))
+        })?;
+    }
+    fs::rename(part_path, dest_path).map_err(|err| {
+        DownloadFailure::NetworkOrIo(format!(
+            "Gagal memindahkan berkas {label} ke lokasi final: {err}"
+        ))
+    })?;
+    Ok(())
 }
 
 async fn download_to_file_atomic<F>(
@@ -461,116 +570,244 @@ where
 
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
-            DownloadFailure::Failed(format!("Gagal menyiapkan direktori unduhan: {err}"))
+            DownloadFailure::NetworkOrIo(format!("Gagal menyiapkan direktori unduhan: {err}"))
         })?;
     }
 
     let part_path = temp_part_path(dest_path);
-    let _ = fs::remove_file(&part_path);
+    let mut allow_416_retry = true;
 
-    let result: Result<u64, DownloadFailure> = async {
+    loop {
         if cancel_flag.load(Ordering::SeqCst) {
+            let _ = fs::remove_file(&part_path);
             return Err(DownloadFailure::Cancelled(
                 "Unduhan dibatalkan oleh pengguna.".to_string(),
             ));
         }
 
-        let mut resp = client
-            .get(url)
-            .send()
+        let existing_bytes = fs::metadata(&part_path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let mut req = client.get(url);
+        if existing_bytes > 0 {
+            req = req.header(RANGE, format!("bytes={existing_bytes}-"));
+        }
+
+        let mut resp = req.send().await.map_err(|err| {
+            DownloadFailure::NetworkOrIo(format!("Gagal mengunduh {label}: {err}"))
+        })?;
+        let status = resp.status();
+
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && existing_bytes > 0 {
+            let part_clone = part_path.clone();
+            let sha_clone = expected_sha256.to_string();
+            let valid_complete = tauri::async_runtime::spawn_blocking(move || {
+                verify_file_sha256_streaming(&part_clone, &sha_clone)
+            })
             .await
-            .map_err(|err| DownloadFailure::Failed(format!("Gagal mengunduh {label}: {err}")))?;
-        if !resp.status().is_success() {
-            return Err(DownloadFailure::Failed(format!(
-                "Gagal mengunduh {label} (HTTP {}).",
-                resp.status().as_u16()
+            .map_err(|_| {
+                DownloadFailure::NetworkOrIo(format!("Gagal memverifikasi berkas {label}."))
+            })?;
+
+            if matches!(valid_complete, Ok(true)) {
+                finalize_part_to_dest(&part_path, dest_path, label)?;
+                on_progress(AiRuntimeProgress {
+                    stage: stage.to_string(),
+                    percent: Some(100),
+                    downloaded_bytes: existing_bytes,
+                    total_bytes: Some(existing_bytes),
+                    message: format!("Unduhan {label} selesai dan terverifikasi."),
+                });
+                return Ok(existing_bytes);
+            }
+
+            let _ = fs::remove_file(&part_path);
+            if allow_416_retry {
+                allow_416_retry = false;
+                continue;
+            }
+            return Err(DownloadFailure::NetworkOrIo(format!(
+                "Gagal mengunduh {label} (HTTP 416)."
             )));
         }
 
-        let total_bytes = resp.content_length();
-        let file = File::create(&part_path).map_err(|err| {
-            DownloadFailure::Failed(format!("Gagal membuat berkas sementara .part: {err}"))
-        })?;
+        if !status.is_success() {
+            return Err(DownloadFailure::NetworkOrIo(format!(
+                "Gagal mengunduh {label} (HTTP {}).",
+                status.as_u16()
+            )));
+        }
+
+        let (file, mut downloaded_bytes, total_bytes) =
+            if status == StatusCode::PARTIAL_CONTENT && existing_bytes > 0 {
+                let range_header = resp
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok());
+                let (offset_ok, parsed_total) = match range_header {
+                    Some(hdr) => parse_content_range(hdr),
+                    None => (Some(existing_bytes), None),
+                };
+                match offset_ok {
+                    Some(0) => {
+                        let f = File::create(&part_path).map_err(|err| {
+                            DownloadFailure::NetworkOrIo(format!(
+                                "Gagal membuat berkas sementara .part: {err}"
+                            ))
+                        })?;
+                        (f, 0u64, parsed_total.or_else(|| resp.content_length()))
+                    }
+                    Some(start) if start == existing_bytes => {
+                        let f = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&part_path)
+                            .map_err(|err| {
+                                DownloadFailure::NetworkOrIo(format!(
+                                    "Gagal membuka berkas sementara .part untuk resume: {err}"
+                                ))
+                            })?;
+                        let total = parsed_total.or_else(|| {
+                            resp.content_length()
+                                .map(|rem| existing_bytes.saturating_add(rem))
+                        });
+                        (f, existing_bytes, total)
+                    }
+                    _ => {
+                        return Err(DownloadFailure::NetworkOrIo(format!(
+                            "Header Content-Range server untuk {label} tidak sesuai offset lokal."
+                        )));
+                    }
+                }
+            } else {
+                // Server membalas 200 OK atau unduhan baru dari byte 0: tulis ulang .part dari awal.
+                let f = File::create(&part_path).map_err(|err| {
+                    DownloadFailure::NetworkOrIo(format!(
+                        "Gagal membuat berkas sementara .part: {err}"
+                    ))
+                })?;
+                (f, 0u64, resp.content_length())
+            };
+
         let mut writer = BufWriter::new(file);
-        let mut hasher = Sha256::new();
-        let mut downloaded_bytes = 0u64;
         let mut last_emit = Instant::now();
+        let verb = if downloaded_bytes > 0 {
+            "Melanjutkan unduhan"
+        } else {
+            "Mengunduh"
+        };
 
         on_progress(AiRuntimeProgress {
             stage: stage.to_string(),
-            percent: calc_percent(0, total_bytes),
-            downloaded_bytes: 0,
+            percent: calc_percent(downloaded_bytes, total_bytes),
+            downloaded_bytes,
             total_bytes,
-            message: format!("Mengunduh {label}..."),
+            message: format!("{verb} {label}..."),
         });
 
-        while let Some(chunk) = resp.chunk().await.map_err(|err| {
-            DownloadFailure::Failed(format!("Koneksi terputus saat mengunduh {label}: {err}"))
-        })? {
-            if cancel_flag.load(Ordering::SeqCst) {
-                return Err(DownloadFailure::Cancelled(
-                    "Unduhan dibatalkan oleh pengguna.".to_string(),
-                ));
-            }
-            hasher.update(&chunk);
-            writer.write_all(&chunk).map_err(|err| {
-                DownloadFailure::Failed(format!("Gagal menulis data {label} ke disk: {err}"))
-            })?;
-            downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        drop(writer);
+                        let _ = fs::remove_file(&part_path);
+                        return Err(DownloadFailure::Cancelled(
+                            "Unduhan dibatalkan oleh pengguna.".to_string(),
+                        ));
+                    }
+                    if let Err(err) = writer.write_all(&chunk) {
+                        drop(writer);
+                        return Err(DownloadFailure::NetworkOrIo(format!(
+                            "Gagal menulis data {label} ke disk: {err}"
+                        )));
+                    }
+                    downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
 
-            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                last_emit = Instant::now();
-                on_progress(AiRuntimeProgress {
-                    stage: stage.to_string(),
-                    percent: calc_percent(downloaded_bytes, total_bytes),
-                    downloaded_bytes,
-                    total_bytes,
-                    message: format!("Mengunduh {label}..."),
-                });
+                    if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                        last_emit = Instant::now();
+                        on_progress(AiRuntimeProgress {
+                            stage: stage.to_string(),
+                            percent: calc_percent(downloaded_bytes, total_bytes),
+                            downloaded_bytes,
+                            total_bytes,
+                            message: format!("Mengunduh {label}..."),
+                        });
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    // Flush agar byte yang sudah diterima tersimpan aman di .part untuk resume.
+                    let _ = writer.flush();
+                    drop(writer);
+                    return Err(DownloadFailure::NetworkOrIo(format!(
+                        "Koneksi terputus saat mengunduh {label}: {err}"
+                    )));
+                }
             }
         }
 
         writer.flush().map_err(|err| {
-            DownloadFailure::Failed(format!("Gagal flush berkas sementara {label}: {err}"))
+            DownloadFailure::NetworkOrIo(format!("Gagal flush berkas sementara {label}: {err}"))
         })?;
         let inner_file = writer.into_inner().map_err(|err| {
-            DownloadFailure::Failed(format!("Gagal menutup buffer berkas {label}: {err}"))
+            DownloadFailure::NetworkOrIo(format!("Gagal menutup buffer berkas {label}: {err}"))
         })?;
         inner_file.sync_all().map_err(|err| {
-            DownloadFailure::Failed(format!("Gagal menyinkronkan berkas {label} ke disk: {err}"))
+            DownloadFailure::NetworkOrIo(format!(
+                "Gagal menyinkronkan berkas {label} ke disk: {err}"
+            ))
         })?;
         drop(inner_file);
 
         if downloaded_bytes == 0 {
-            return Err(DownloadFailure::Failed(format!(
+            return Err(DownloadFailure::NetworkOrIo(format!(
                 "Berkas {label} kosong (0 byte)."
             )));
         }
-        if let Some(expected_len) = total_bytes
-            && downloaded_bytes != expected_len
-        {
-            return Err(DownloadFailure::Failed(format!(
-                "Ukuran unduhan {label} tidak cocok ({downloaded_bytes} dari {expected_len} byte)."
-            )));
+        if let Some(expected_len) = total_bytes {
+            if downloaded_bytes < expected_len {
+                return Err(DownloadFailure::NetworkOrIo(format!(
+                    "Unduhan {label} terhenti di {downloaded_bytes} dari {expected_len} byte."
+                )));
+            }
+            if downloaded_bytes > expected_len {
+                let _ = fs::remove_file(&part_path);
+                return Err(DownloadFailure::IntegrityFailed(format!(
+                    "Ukuran unduhan {label} melebihi total yang diharapkan ({downloaded_bytes} dari {expected_len} byte)."
+                )));
+            }
         }
 
-        let actual_sha256 = format_sha256_hex(&hasher.finalize());
-        if !actual_sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
-            return Err(DownloadFailure::Failed(format!(
+        on_progress(AiRuntimeProgress {
+            stage: stage.to_string(),
+            percent: calc_percent(downloaded_bytes, total_bytes),
+            downloaded_bytes,
+            total_bytes,
+            message: format!("Memverifikasi integritas SHA-256 {label}..."),
+        });
+
+        let part_clone = part_path.clone();
+        let sha_clone = expected_sha256.to_string();
+        let hash_ok = tauri::async_runtime::spawn_blocking(move || {
+            verify_file_sha256_streaming(&part_clone, &sha_clone)
+        })
+        .await
+        .map_err(|_| {
+            DownloadFailure::NetworkOrIo(format!("Gagal menjalankan verifikasi SHA-256 {label}."))
+        })?
+        .map_err(DownloadFailure::NetworkOrIo)?;
+
+        if !hash_ok {
+            let _ = fs::remove_file(&part_path);
+            return Err(DownloadFailure::IntegrityFailed(format!(
                 "Verifikasi integritas SHA-256 berkas {label} gagal (berkas tidak sesuai atau korup)."
             )));
         }
 
-        if dest_path.exists() {
-            fs::remove_file(dest_path).map_err(|err| {
-                DownloadFailure::Failed(format!("Gagal mengganti berkas lama {label}: {err}"))
-            })?;
-        }
-        fs::rename(&part_path, dest_path).map_err(|err| {
-            DownloadFailure::Failed(format!(
-                "Gagal memindahkan berkas {label} ke lokasi final: {err}"
-            ))
-        })?;
+        finalize_part_to_dest(&part_path, dest_path, label)?;
 
         on_progress(AiRuntimeProgress {
             stage: stage.to_string(),
@@ -579,36 +816,39 @@ where
             total_bytes: total_bytes.or(Some(downloaded_bytes)),
             message: format!("Unduhan {label} selesai dan terverifikasi."),
         });
-        Ok(downloaded_bytes)
+        return Ok(downloaded_bytes);
     }
-    .await;
-
-    if result.is_err() {
-        let _ = fs::remove_file(&part_path);
-    }
-    result
 }
 
-pub async fn download_with_fallback_and_sha256<F>(
+async fn download_with_fallback_inner<F>(
     client: &reqwest::Client,
     urls: &[&str],
     spec: DownloadSpec<'_>,
     cancel_flag: &AtomicBool,
     mut on_progress: F,
-) -> Result<u64, String>
+) -> Result<u64, DownloadFailure>
 where
     F: FnMut(AiRuntimeProgress),
 {
-    let mut last_err = String::new();
+    let part_path = temp_part_path(spec.dest_path);
+    let mut last_failure: Option<DownloadFailure> = None;
     for (idx, url) in urls.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
-            return Err("Unduhan dibatalkan oleh pengguna.".to_string());
+            let _ = fs::remove_file(&part_path);
+            return Err(DownloadFailure::Cancelled(
+                "Unduhan dibatalkan oleh pengguna.".to_string(),
+            ));
         }
         if idx > 0 {
+            let saved_bytes = fs::metadata(&part_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .unwrap_or(0);
             on_progress(AiRuntimeProgress {
                 stage: spec.stage.to_string(),
                 percent: None,
-                downloaded_bytes: 0,
+                downloaded_bytes: saved_bytes,
                 total_bytes: None,
                 message: format!(
                     "Sumber utama tidak tersedia, mencoba sumber cadangan untuk {}...",
@@ -618,16 +858,44 @@ where
         }
         match download_to_file_atomic(client, url, spec, cancel_flag, &mut on_progress).await {
             Ok(bytes) => return Ok(bytes),
-            Err(DownloadFailure::Cancelled(msg)) => return Err(msg),
-            Err(DownloadFailure::Failed(msg)) => {
-                last_err = msg;
+            Err(DownloadFailure::Cancelled(msg)) => {
+                return Err(DownloadFailure::Cancelled(msg));
+            }
+            Err(failure) => {
+                last_failure = Some(failure);
             }
         }
     }
-    Err(format!(
-        "Gagal mengunduh {} dari semua sumber yang tersedia: {last_err}",
-        spec.label
-    ))
+
+    match last_failure {
+        Some(DownloadFailure::IntegrityFailed(msg)) => Err(DownloadFailure::IntegrityFailed(
+            format!("Gagal mengunduh {} dari semua sumber yang tersedia: {msg}", spec.label),
+        )),
+        Some(other) => Err(DownloadFailure::NetworkOrIo(format!(
+            "Gagal mengunduh {} dari semua sumber yang tersedia: {}",
+            spec.label,
+            other.message()
+        ))),
+        None => Err(DownloadFailure::NetworkOrIo(format!(
+            "Tidak ada sumber unduhan yang tersedia untuk {}.",
+            spec.label
+        ))),
+    }
+}
+
+pub async fn download_with_fallback_and_sha256<F>(
+    client: &reqwest::Client,
+    urls: &[&str],
+    spec: DownloadSpec<'_>,
+    cancel_flag: &AtomicBool,
+    on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(AiRuntimeProgress),
+{
+    download_with_fallback_inner(client, urls, spec, cancel_flag, on_progress)
+        .await
+        .map_err(|err| err.message().to_string())
 }
 
 fn build_download_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -672,6 +940,8 @@ pub fn get_managed_status_in_dir(
                 .and_then(|n| n.to_str())
                 .map(ToString::to_string)
         });
+    let installing = proc_state.is_installing();
+    let (last_progress, last_install_error) = proc_state.install_tracking_snapshot();
 
     Ok(AiManagedStatus {
         installed: bin_exists && model_path.is_some(),
@@ -680,60 +950,69 @@ pub fn get_managed_status_in_dir(
         model_name,
         disk_usage_bytes,
         has_incomplete_download,
+        installing,
+        last_progress,
+        last_install_error,
     })
 }
 
-pub async fn install_managed_runtime_in_dir<F>(
-    db_state: &DbState,
+#[derive(Clone)]
+struct InstallSources {
+    llama_urls: Vec<String>,
+    llama_sha256: String,
+    model_urls: Vec<String>,
+    model_sha256: String,
+}
+
+impl InstallSources {
+    fn production() -> Self {
+        Self {
+            llama_urls: LLAMA_SERVER_WINDOWS_URLS
+                .iter()
+                .map(|u| (*u).to_string())
+                .collect(),
+            llama_sha256: LLAMA_SERVER_ZIP_SHA256.to_string(),
+            model_urls: vec![QWEN_MODEL_URL.to_string()],
+            model_sha256: QWEN_MODEL_SHA256.to_string(),
+        }
+    }
+}
+
+async fn run_background_install_task<F>(
     proc_state: &AiManagedProcessState,
     app_dir: &Path,
-    mut on_progress: F,
-) -> Result<AiManagedStatus, String>
+    sources: &InstallSources,
+    on_progress: &mut F,
+) -> Result<(), DownloadFailure>
 where
-    F: FnMut(AiRuntimeProgress),
+    F: FnMut(AiRuntimeProgress) + Send,
 {
-    ensure_db_unlocked(db_state)?;
-    if proc_state.active_process_info()?.is_some() {
-        return Err(
-            "Hentikan server AI lokal terlebih dahulu sebelum memasang atau memperbarui runtime."
-                .to_string(),
-        );
-    }
-    if proc_state
-        .installing
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("Proses pengunduhan runtime AI lokal sedang berjalan.".to_string());
-    }
-    let _install_guard = InstallGuard(&proc_state.installing);
-    proc_state.cancel_install.store(false, Ordering::SeqCst);
-
     let paths = RuntimePaths::from_app_dir(app_dir);
-    fs::create_dir_all(&paths.bin_dir)
-        .map_err(|err| format!("Gagal menyiapkan folder bin runtime AI: {err}"))?;
-    fs::create_dir_all(&paths.models_dir)
-        .map_err(|err| format!("Gagal menyiapkan folder model AI: {err}"))?;
+    let client = build_download_http_client(1800).map_err(DownloadFailure::NetworkOrIo)?;
 
-    let client = build_download_http_client(1800)?;
+    let mut emit = |progress: AiRuntimeProgress| {
+        proc_state.set_last_progress(Some(progress.clone()));
+        on_progress(progress);
+    };
 
     if find_server_binary_in(&paths.bin_dir).is_none() {
         let zip_dest = paths.bin_dir.join(LLAMA_ARCHIVE_FILENAME);
-        download_with_fallback_and_sha256(
+        let url_refs: Vec<&str> = sources.llama_urls.iter().map(String::as_str).collect();
+        download_with_fallback_inner(
             &client,
-            &LLAMA_SERVER_WINDOWS_URLS,
+            &url_refs,
             DownloadSpec {
                 dest_path: &zip_dest,
-                expected_sha256: LLAMA_SERVER_ZIP_SHA256,
+                expected_sha256: &sources.llama_sha256,
                 stage: "downloading_runtime",
                 label: "llama-server",
             },
-            &proc_state.cancel_install,
-            &mut on_progress,
+            &proc_state.inner.cancel_install,
+            &mut emit,
         )
         .await?;
 
-        on_progress(AiRuntimeProgress {
+        emit(AiRuntimeProgress {
             stage: "extracting".to_string(),
             percent: None,
             downloaded_bytes: 0,
@@ -741,44 +1020,194 @@ where
             message: "Mengekstrak biner llama-server ke folder lokal...".to_string(),
         });
 
-        let extract_res = extract_zip_safely(&zip_dest, &paths.bin_dir);
+        let zip_clone = zip_dest.clone();
+        let bin_clone = paths.bin_dir.clone();
+        let extract_res =
+            tauri::async_runtime::spawn_blocking(move || extract_zip_safely(&zip_clone, &bin_clone))
+                .await
+                .map_err(|_| {
+                    DownloadFailure::NetworkOrIo("Gagal menjalankan ekstraksi arsip ZIP.".to_string())
+                })?;
         let _ = fs::remove_file(&zip_dest);
-        extract_res?;
+        extract_res.map_err(DownloadFailure::IntegrityFailed)?;
 
         if find_server_binary_in(&paths.bin_dir).is_none() {
-            return Err(
+            return Err(DownloadFailure::IntegrityFailed(
                 "Ekstraksi selesai, tetapi berkas llama-server tidak ditemukan di folder bin/."
                     .to_string(),
-            );
+            ));
         }
     }
 
     let model_dest = paths.models_dir.join(DEFAULT_MODEL_FILENAME);
-    if !model_dest.is_file() {
-        download_with_fallback_and_sha256(
+    if !is_valid_nonempty_file(&model_dest) {
+        let model_refs: Vec<&str> = sources.model_urls.iter().map(String::as_str).collect();
+        download_with_fallback_inner(
             &client,
-            &[QWEN_MODEL_URL],
+            &model_refs,
             DownloadSpec {
                 dest_path: &model_dest,
-                expected_sha256: QWEN_MODEL_SHA256,
+                expected_sha256: &sources.model_sha256,
                 stage: "downloading_model",
                 label: "model Qwen2.5-1.5B (Q4_K_M)",
             },
-            &proc_state.cancel_install,
-            &mut on_progress,
+            &proc_state.inner.cancel_install,
+            &mut emit,
         )
         .await?;
     }
 
-    on_progress(AiRuntimeProgress {
-        stage: "ready".to_string(),
-        percent: Some(100),
+    Ok(())
+}
+
+async fn install_managed_runtime_with_sources<F>(
+    db_state: &DbState,
+    proc_state: &AiManagedProcessState,
+    app_dir: &Path,
+    sources: InstallSources,
+    mut on_progress: F,
+) -> Result<(AiManagedStatus, Option<tauri::async_runtime::JoinHandle<()>>), String>
+where
+    F: FnMut(AiRuntimeProgress) + Send + 'static,
+{
+    ensure_db_unlocked(db_state)?;
+    if proc_state.is_installing() {
+        return get_managed_status_in_dir(db_state, proc_state, app_dir).map(|s| (s, None));
+    }
+    if proc_state.active_process_info()?.is_some() {
+        return Err(
+            "Hentikan server AI lokal terlebih dahulu sebelum memasang atau memperbarui runtime."
+                .to_string(),
+        );
+    }
+    if proc_state
+        .inner
+        .installing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return get_managed_status_in_dir(db_state, proc_state, app_dir).map(|s| (s, None));
+    }
+    let install_guard = InstallGuard(proc_state.clone());
+
+    let paths = RuntimePaths::from_app_dir(app_dir);
+    fs::create_dir_all(&paths.bin_dir)
+        .map_err(|err| format!("Gagal menyiapkan folder bin runtime AI: {err}"))?;
+    fs::create_dir_all(&paths.models_dir)
+        .map_err(|err| format!("Gagal menyiapkan folder model AI: {err}"))?;
+
+    let model_dest = paths.models_dir.join(DEFAULT_MODEL_FILENAME);
+    if find_server_binary_in(&paths.bin_dir).is_some() && is_valid_nonempty_file(&model_dest) {
+        let ready = AiRuntimeProgress {
+            stage: "ready".to_string(),
+            percent: Some(100),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: "Runtime dan model AI lokal siap digunakan.".to_string(),
+        };
+        proc_state.set_last_install_error(None);
+        proc_state.set_last_progress(Some(ready.clone()));
+        drop(install_guard);
+        on_progress(ready);
+        return get_managed_status_in_dir(db_state, proc_state, app_dir).map(|s| (s, None));
+    }
+
+    proc_state
+        .inner
+        .cancel_install
+        .store(false, Ordering::SeqCst);
+    proc_state.set_last_install_error(None);
+    let init_progress = AiRuntimeProgress {
+        stage: "resolving".to_string(),
+        percent: None,
         downloaded_bytes: 0,
         total_bytes: None,
-        message: "Runtime dan model AI lokal siap digunakan.".to_string(),
+        message: "Menyiapkan pengunduhan runtime & model AI lokal...".to_string(),
+    };
+    proc_state.set_last_progress(Some(init_progress.clone()));
+    on_progress(init_progress);
+
+    let bg_proc = proc_state.clone();
+    let bg_dir = app_dir.to_path_buf();
+    let handle = tauri::async_runtime::spawn(async move {
+        let _install_guard = install_guard;
+        let result = run_background_install_task(
+            &bg_proc,
+            &bg_dir,
+            &sources,
+            &mut on_progress,
+        )
+        .await;
+
+        // Drop `_install_guard` sebelum emit agar `ai_managed_status()` melihat `installing = false`.
+        match result {
+            Ok(()) => {
+                bg_proc.set_last_install_error(None);
+                let ready = AiRuntimeProgress {
+                    stage: "ready".to_string(),
+                    percent: Some(100),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    message: "Runtime dan model AI lokal siap digunakan.".to_string(),
+                };
+                bg_proc.set_last_progress(Some(ready.clone()));
+                drop(_install_guard);
+                // Jangan auto-start llama-server di sini karena brankas mungkin sedang terkunci.
+                on_progress(ready);
+            }
+            Err(DownloadFailure::Cancelled(msg)) => {
+                let paths = RuntimePaths::from_app_dir(&bg_dir);
+                remove_part_files_in(&paths.root_dir);
+                bg_proc.set_last_install_error(Some(msg.clone()));
+                let cancelled = AiRuntimeProgress {
+                    stage: "cancelled".to_string(),
+                    percent: None,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    message: msg,
+                };
+                bg_proc.set_last_progress(Some(cancelled.clone()));
+                drop(_install_guard);
+                on_progress(cancelled);
+            }
+            Err(DownloadFailure::IntegrityFailed(msg)) | Err(DownloadFailure::NetworkOrIo(msg)) => {
+                bg_proc.set_last_install_error(Some(msg.clone()));
+                let failed = AiRuntimeProgress {
+                    stage: "error".to_string(),
+                    percent: None,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    message: msg,
+                };
+                bg_proc.set_last_progress(Some(failed.clone()));
+                drop(_install_guard);
+                on_progress(failed);
+            }
+        }
     });
 
-    get_managed_status_in_dir(db_state, proc_state, app_dir)
+    let status = get_managed_status_in_dir(db_state, proc_state, app_dir)?;
+    Ok((status, Some(handle)))
+}
+
+pub async fn install_managed_runtime_in_dir<F>(
+    db_state: &DbState,
+    proc_state: &AiManagedProcessState,
+    app_dir: &Path,
+    on_progress: F,
+) -> Result<AiManagedStatus, String>
+where
+    F: FnMut(AiRuntimeProgress) + Send + 'static,
+{
+    install_managed_runtime_with_sources(
+        db_state,
+        proc_state,
+        app_dir,
+        InstallSources::production(),
+        on_progress,
+    )
+    .await
+    .map(|(status, _)| status)
 }
 
 pub fn cancel_managed_install_in_dir(
@@ -787,10 +1216,15 @@ pub fn cancel_managed_install_in_dir(
     app_dir: &Path,
 ) -> Result<(), String> {
     ensure_db_unlocked(db_state)?;
-    proc_state.cancel_install.store(true, Ordering::SeqCst);
+    proc_state
+        .inner
+        .cancel_install
+        .store(true, Ordering::SeqCst);
     if !proc_state.is_installing() {
         let paths = RuntimePaths::from_app_dir(app_dir);
         remove_part_files_in(&paths.root_dir);
+        proc_state.set_last_install_error(None);
+        proc_state.set_last_progress(None);
     }
     Ok(())
 }
@@ -852,6 +1286,7 @@ pub async fn start_managed_runtime_in_dir(
     {
         let mut guard = proc_state
             .inner
+            .process
             .lock()
             .map_err(|_| "Kunci internal proses AI tidak tersedia.".to_string())?;
         guard.child = Some(child);
@@ -923,6 +1358,8 @@ pub fn uninstall_managed_runtime_in_dir(
         fs::remove_dir_all(&paths.root_dir)
             .map_err(|err| format!("Gagal menghapus folder runtime AI lokal: {err}"))?;
     }
+    proc_state.set_last_progress(None);
+    proc_state.set_last_install_error(None);
 
     let status = get_managed_status_in_dir(db_state, proc_state, app_dir)?;
     Ok(AiManagedUninstallResult {
@@ -985,6 +1422,9 @@ mod tests {
         let initial = get_managed_status_in_dir(&db_state, &proc_state, &dir.0).unwrap();
         assert!(!initial.installed);
         assert!(!initial.running);
+        assert!(!initial.installing);
+        assert!(initial.last_progress.is_none());
+        assert!(initial.last_install_error.is_none());
         assert_eq!(initial.base_url, None);
         assert_eq!(initial.model_name, None);
         assert_eq!(initial.disk_usage_bytes, 0);
@@ -1055,8 +1495,8 @@ mod tests {
         ))
         .unwrap_err();
         match err {
-            DownloadFailure::Failed(msg) => assert!(msg.contains("SHA-256")),
-            DownloadFailure::Cancelled(_) => panic!("Expected SHA-256 failure, got cancellation"),
+            DownloadFailure::IntegrityFailed(msg) => assert!(msg.contains("SHA-256")),
+            other => panic!("Expected SHA-256 IntegrityFailed, got {other:?}"),
         }
         assert!(!part.exists());
         assert!(!dest.exists());
@@ -1334,5 +1774,416 @@ mod tests {
                 .unwrap_err()
                 .contains("terkunci")
         );
+    }
+
+    #[test]
+    fn install_is_idempotent_when_already_installing_and_preserves_part() {
+        let (dir, db_state) = setup_unlocked_db("idempotent_install");
+        let proc_state = AiManagedProcessState::new();
+        let paths = RuntimePaths::from_app_dir(&dir.0);
+        fs::create_dir_all(&paths.models_dir).unwrap();
+        let part_path = paths
+            .models_dir
+            .join(format!("{DEFAULT_MODEL_FILENAME}.part"));
+        let partial_bytes = vec![0xABu8; 256];
+        fs::write(&part_path, &partial_bytes).unwrap();
+
+        proc_state.inner.installing.store(true, Ordering::SeqCst);
+        proc_state.set_last_progress(Some(AiRuntimeProgress {
+            stage: "downloading_model".to_string(),
+            percent: Some(42),
+            downloaded_bytes: 256,
+            total_bytes: Some(600),
+            message: "Mengunduh model...".to_string(),
+        }));
+
+        let status = tauri::async_runtime::block_on(install_managed_runtime_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            |_| {},
+        ))
+        .unwrap();
+
+        assert!(status.installing);
+        assert!(status.has_incomplete_download);
+        assert_eq!(
+            status.last_progress.as_ref().and_then(|p| p.percent),
+            Some(42)
+        );
+        assert!(part_path.is_file());
+        assert_eq!(fs::read(&part_path).unwrap(), partial_bytes);
+
+        proc_state.inner.installing.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn range_resume_206_and_416_continue_part_and_verify_full_sha256() {
+        let dir = TempDirGuard::new("range_resume_206");
+        let full_payload = b"PART1-HEADER-BYTES||PART2-REMAINING-BYTES";
+        let split_at = 18usize;
+        let expected_sha = sha256_hex(full_payload);
+        let total_len = full_payload.len();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let url = format!("http://{}:{}/model.gguf", addr.ip(), addr.port());
+
+        let srv_handle = std::thread::spawn(move || {
+            // Request 1: 206 Partial Content dari offset 18
+            if let Ok(req) = server.recv() {
+                let range_val = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Range"))
+                    .map(|h| h.value.as_str().to_string());
+                assert_eq!(range_val.as_deref(), Some("bytes=18-"));
+                let rem = &full_payload[split_at..];
+                let resp = tiny_http::Response::from_data(rem)
+                    .with_status_code(206)
+                    .with_header(
+                        tiny_http::Header::from_bytes(
+                            "Content-Range",
+                            format!("bytes {split_at}-{}/{total_len}", total_len - 1),
+                        )
+                        .unwrap(),
+                    );
+                let _ = req.respond(resp);
+            }
+            // Request 2: 416 saat .part sudah utuh
+            if let Ok(req) = server.recv() {
+                let _ = req.respond(tiny_http::Response::empty(416));
+            }
+            // Request 3 & 4: 416 saat .part korup -> harus hapus .part & ulang bersih 200 OK
+            if let Ok(req) = server.recv() {
+                let _ = req.respond(tiny_http::Response::empty(416));
+            }
+            if let Ok(req) = server.recv() {
+                let _ = req.respond(tiny_http::Response::from_data(full_payload.as_slice()));
+            }
+        });
+
+        let client = build_download_http_client(5).unwrap();
+        let dest = dir.0.join("models").join("resumed.gguf");
+        let part = temp_part_path(&dest);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&part, &full_payload[..split_at]).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let mut progress_events = Vec::new();
+        let bytes = tauri::async_runtime::block_on(download_to_file_atomic(
+            &client,
+            &url,
+            DownloadSpec {
+                dest_path: &dest,
+                expected_sha256: &expected_sha,
+                stage: "downloading_model",
+                label: "model resume",
+            },
+            &cancel,
+            |p| progress_events.push(p),
+        ))
+        .unwrap();
+
+        assert_eq!(bytes, total_len as u64);
+        assert!(!part.exists());
+        assert_eq!(fs::read(&dest).unwrap(), full_payload);
+        assert!(progress_events.iter().any(|p| p.downloaded_bytes == split_at as u64
+            && p.total_bytes == Some(total_len as u64)));
+        assert_eq!(progress_events.last().and_then(|p| p.percent), Some(100));
+
+        // Uji 416 saat .part sudah utuh dan lolos SHA-256
+        let _ = fs::remove_file(&dest);
+        fs::write(&part, full_payload.as_slice()).unwrap();
+        let bytes_416_ok = tauri::async_runtime::block_on(download_to_file_atomic(
+            &client,
+            &url,
+            DownloadSpec {
+                dest_path: &dest,
+                expected_sha256: &expected_sha,
+                stage: "downloading_model",
+                label: "model 416 valid",
+            },
+            &cancel,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(bytes_416_ok, total_len as u64);
+        assert!(!part.exists());
+        assert_eq!(fs::read(&dest).unwrap(), full_payload);
+
+        // Uji 416 saat .part korup -> hapus .part dan ulangi bersih dari byte 0
+        let _ = fs::remove_file(&dest);
+        fs::write(&part, b"corrupted-oversized-part-data").unwrap();
+        let bytes_416_retry = tauri::async_runtime::block_on(download_to_file_atomic(
+            &client,
+            &url,
+            DownloadSpec {
+                dest_path: &dest,
+                expected_sha256: &expected_sha,
+                stage: "downloading_model",
+                label: "model 416 retry",
+            },
+            &cancel,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(bytes_416_retry, total_len as u64);
+        assert!(!part.exists());
+        assert_eq!(fs::read(&dest).unwrap(), full_payload);
+
+        let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn part_preserved_on_network_error_and_removed_on_sha256_or_cancel() {
+        let dir = TempDirGuard::new("part_lifecycle");
+        let payload = b"0123456789abcdef";
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let url = format!("http://{}:{}/file.bin", addr.ip(), addr.port());
+
+        let srv_handle = std::thread::spawn(move || {
+            // 1. Network error (HTTP 503) -> .part harus tetap ada
+            if let Ok(req) = server.recv() {
+                let _ = req.respond(tiny_http::Response::empty(503));
+            }
+            // 2. Payload penuh dengan hash salah -> .part harus dihapus
+            if let Ok(req) = server.recv() {
+                let _ = req.respond(tiny_http::Response::from_data(payload.as_slice()));
+            }
+        });
+
+        let client = build_download_http_client(5).unwrap();
+        let dest = dir.0.join("models").join("test.gguf");
+        let part = temp_part_path(&dest);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&part, b"partial-10").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 1. Error jaringan mempertahankan .part
+        let net_err = tauri::async_runtime::block_on(download_to_file_atomic(
+            &client,
+            &url,
+            DownloadSpec {
+                dest_path: &dest,
+                expected_sha256: &sha256_hex(payload),
+                stage: "downloading_model",
+                label: "model jaringan",
+            },
+            &cancel,
+            |_| {},
+        ))
+        .unwrap_err();
+        assert!(matches!(net_err, DownloadFailure::NetworkOrIo(_)));
+        assert!(part.is_file());
+        assert_eq!(fs::read(&part).unwrap(), b"partial-10");
+
+        // 2. Gagal SHA-256 langsung menghapus .part
+        let wrong_sha = "f".repeat(64);
+        let sha_err = tauri::async_runtime::block_on(download_to_file_atomic(
+            &client,
+            &url,
+            DownloadSpec {
+                dest_path: &dest,
+                expected_sha256: &wrong_sha,
+                stage: "downloading_model",
+                label: "model sha",
+            },
+            &cancel,
+            |_| {},
+        ))
+        .unwrap_err();
+        assert!(matches!(sha_err, DownloadFailure::IntegrityFailed(_)));
+        assert!(!part.exists());
+
+        // 3. Pembatalan langsung menghapus .part
+        fs::write(&part, b"partial-cancel").unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        let cancel_err = tauri::async_runtime::block_on(download_to_file_atomic(
+            &client,
+            &url,
+            DownloadSpec {
+                dest_path: &dest,
+                expected_sha256: &sha256_hex(payload),
+                stage: "downloading_model",
+                label: "model batal",
+            },
+            &cancel,
+            |_| {},
+        ))
+        .unwrap_err();
+        assert!(matches!(cancel_err, DownloadFailure::Cancelled(_)));
+        assert!(!part.exists());
+
+        let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn install_preserves_existing_gguf_and_completes_when_db_locked_without_autostart() {
+        let (dir, db_state) = setup_unlocked_db("preserve_gguf_and_bg");
+        let proc_state = AiManagedProcessState::new();
+        let paths = RuntimePaths::from_app_dir(&dir.0);
+        fs::create_dir_all(&paths.bin_dir).unwrap();
+        fs::create_dir_all(&paths.models_dir).unwrap();
+
+        let existing_model_bytes = b"existing-valid-gguf-content-must-not-be-deleted";
+        let model_path = paths.models_dir.join(DEFAULT_MODEL_FILENAME);
+        fs::write(&model_path, existing_model_bytes).unwrap();
+
+        // Kasus A: bin dan gguf sudah ada -> tidak menghapus .gguf dan tidak mengunduh ulang
+        fs::write(paths.bin_dir.join(SERVER_BIN_NAME), b"bin-data").unwrap();
+        let status_existing = tauri::async_runtime::block_on(install_managed_runtime_in_dir(
+            &db_state,
+            &proc_state,
+            &dir.0,
+            |_| {},
+        ))
+        .unwrap();
+        assert!(status_existing.installed);
+        assert!(!status_existing.installing);
+        assert_eq!(fs::read(&model_path).unwrap(), existing_model_bytes);
+
+        // Kasus B: hanya .gguf yang ada, bin belum ada -> background task unduh zip,
+        // brankas dikunci saat proses berjalan, .gguf tetap utuh, dan tidak auto-start.
+        fs::remove_file(paths.bin_dir.join(SERVER_BIN_NAME)).unwrap();
+        let zip_path = dir.0.join("runtime_test.zip");
+        {
+            let mut writer = ZipWriter::new(File::create(&zip_path).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer
+                .start_file(format!("pkg/{SERVER_BIN_NAME}"), opts)
+                .unwrap();
+            writer.write_all(b"new-server-binary").unwrap();
+            writer.finish().unwrap();
+        }
+        let zip_bytes = fs::read(&zip_path).unwrap();
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = srv.server_addr().to_ip().unwrap();
+        let zip_url = format!("http://{}:{}/llama.zip", addr.ip(), addr.port());
+        let srv_handle = std::thread::spawn(move || {
+            if let Ok(req) = srv.recv() {
+                std::thread::sleep(Duration::from_millis(60));
+                let _ = req.respond(tiny_http::Response::from_data(zip_bytes));
+            }
+        });
+
+        let sources = InstallSources {
+            llama_urls: vec![zip_url],
+            llama_sha256: zip_sha,
+            model_urls: vec!["http://127.0.0.1:9/should-not-be-called".to_string()],
+            model_sha256: "0".repeat(64),
+        };
+
+        let (start_status, handle) = tauri::async_runtime::block_on(
+            install_managed_runtime_with_sources(&db_state, &proc_state, &dir.0, sources, |_| {}),
+        )
+        .unwrap();
+        assert!(start_status.installing);
+        assert!(start_status.last_progress.is_some());
+
+        // Kunci brankas di tengah unduhan latar belakang
+        {
+            let mut guard = db_state.lock_conn().unwrap();
+            crate::db::lock_slot(&mut guard);
+        }
+
+        if let Some(h) = handle {
+            tauri::async_runtime::block_on(h).unwrap();
+        }
+        let _ = srv_handle.join();
+
+        // Buka kunci kembali untuk memeriksa status akhir
+        {
+            let mut guard = db_state.lock_conn().unwrap();
+            crate::db::unlock_with_paths(&mut guard, &DbPaths::from_dir(&dir.0), "123456".to_string())
+                .unwrap();
+        }
+
+        let final_status = get_managed_status_in_dir(&db_state, &proc_state, &dir.0).unwrap();
+        assert!(final_status.installed);
+        assert!(!final_status.running);
+        assert!(!final_status.installing);
+        assert_eq!(
+            final_status.last_progress.as_ref().map(|p| p.stage.as_str()),
+            Some("ready")
+        );
+        assert!(final_status.last_install_error.is_none());
+        assert_eq!(fs::read(&model_path).unwrap(), existing_model_bytes);
+        assert_eq!(
+            fs::read(paths.bin_dir.join(SERVER_BIN_NAME)).unwrap(),
+            b"new-server-binary"
+        );
+    }
+
+    #[test]
+    fn managed_status_reports_installing_and_last_progress_accurately() {
+        let (dir, db_state) = setup_unlocked_db("status_progress_sync");
+        let proc_state = AiManagedProcessState::new();
+
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = srv.server_addr().to_ip().unwrap();
+        let url = format!("http://{}:{}/llama.zip", addr.ip(), addr.port());
+
+        let zip_path = dir.0.join("srv.zip");
+        {
+            let mut writer = ZipWriter::new(File::create(&zip_path).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file(SERVER_BIN_NAME, opts).unwrap();
+            writer.write_all(b"bin-ok").unwrap();
+            writer.finish().unwrap();
+        }
+        let zip_bytes = fs::read(&zip_path).unwrap();
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let srv_handle = std::thread::spawn(move || {
+            if let Ok(req) = srv.recv() {
+                let _ = gate_rx.recv_timeout(Duration::from_secs(3));
+                let _ = req.respond(tiny_http::Response::from_data(zip_bytes));
+            }
+        });
+
+        let paths = RuntimePaths::from_app_dir(&dir.0);
+        fs::create_dir_all(&paths.models_dir).unwrap();
+        fs::write(paths.models_dir.join(DEFAULT_MODEL_FILENAME), b"gguf-ok").unwrap();
+
+        let sources = InstallSources {
+            llama_urls: vec![url],
+            llama_sha256: zip_sha,
+            model_urls: vec!["http://127.0.0.1:9/unused".to_string()],
+            model_sha256: "0".repeat(64),
+        };
+
+        let (initial, handle) = tauri::async_runtime::block_on(
+            install_managed_runtime_with_sources(&db_state, &proc_state, &dir.0, sources, |_| {}),
+        )
+        .unwrap();
+        assert!(initial.installing);
+        assert_eq!(
+            initial.last_progress.as_ref().map(|p| p.stage.as_str()),
+            Some("resolving")
+        );
+
+        let mid = get_managed_status_in_dir(&db_state, &proc_state, &dir.0).unwrap();
+        assert!(mid.installing);
+        assert!(mid.last_progress.is_some());
+
+        let _ = gate_tx.send(());
+        if let Some(h) = handle {
+            tauri::async_runtime::block_on(h).unwrap();
+        }
+        let _ = srv_handle.join();
+
+        let done = get_managed_status_in_dir(&db_state, &proc_state, &dir.0).unwrap();
+        assert!(!done.installing);
+        assert!(done.installed);
+        assert_eq!(
+            done.last_progress.as_ref().map(|p| p.stage.as_str()),
+            Some("ready")
+        );
+        assert!(done.last_install_error.is_none());
     }
 }
