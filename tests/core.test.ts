@@ -53,6 +53,7 @@ import {
   createSociometrySession,
   createStudentInboxItem,
   deleteStudent,
+  deleteBkCaseDocument,
   exportAllTables,
   getSchoolSettings,
   getServiceActivityReport,
@@ -62,6 +63,7 @@ import {
   listAkpdQuestions,
   listAkpdResponses,
   listBehaviorLogs,
+  listBkCaseDocuments,
   listBkEvaluations,
   listBkJournals,
   listCounselingRecords,
@@ -75,10 +77,12 @@ import {
   listStudentInbox,
   listStudents,
   markRplRealizedAndSyncJournal,
+  nextBkCaseDocumentNumber,
   promoteAndGraduateStudents,
   restoreAllTables,
   saveAkpdResponse,
   saveBehaviorLog,
+  saveBkCaseDocument,
   saveBkEvaluation,
   saveCounselingRecord,
   saveCustomInstrumentWithItems,
@@ -159,6 +163,8 @@ import {
 } from '../src/lib/excel.ts';
 import { applyAppTheme, getStoredTheme } from '../src/lib/theme.ts';
 import {
+  buildCaseDocumentDocxBytes,
+  buildCaseDocumentPdfBytes,
   buildEvaluationDocxBytes,
   buildEvaluationPdfBytes,
   buildJournalDocxBytes,
@@ -636,7 +642,8 @@ test('Fondasi SQLite + Modul 1-4 end-to-end verification (SQLite)', async () => 
     const tables = await db.select<{ name: string }[]>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
     );
-    assert.equal(tables.length, 19);
+    assert.equal(tables.length, 20);
+    assert.ok(tables.some((t) => t.name === 'bk_case_documents'));
     await runEndToEndVerification(db);
   } finally {
     raw.close();
@@ -2685,4 +2692,141 @@ test('smart dapodik import, academic year, promotion wizard, and alumni isolatio
   const raka360 = await getStudent360Detail(db, raka.id);
   assert.equal(raka360.counselingRecords.length, 1);
   assert.equal(raka360.counselingRecords[0].summary, 'Perencanaan studi lanjut');
+});
+
+test('Tahap 2 POP BK: 4 dokumen kasus, penomoran otomatis, sinkronisasi jurnal anti-duplikat & ekspor PDF/DOCX', async () => {
+  const db = createBrowserLocalDb(`pop_bk_docs_${Date.now()}`);
+  await seedDatabase(db);
+  const settings = await getSchoolSettings(db);
+
+  const studentId = await saveStudent(db, {
+    nisn: '0098877665',
+    nis: '25001',
+    full_name: 'Citra Kirana',
+    gender: 'P',
+    class_name: 'XI-IPA-1',
+    grade_level: 'XI',
+    cohort_year: '2025',
+    birth_place_date: 'Bandung, 2009-03-15',
+    address: 'Jl. Kenanga No. 8',
+    parent_name: 'Ibu Dewi',
+    parent_phone: '08123456789',
+    family_condition: 'Baik',
+    is_kip: 0,
+    risk_flag: 0,
+    status: 'active',
+  });
+
+  // 1. Home Visit + auto-sync jurnal
+  const hv = await saveBkCaseDocument(db, {
+    doc_type: 'home_visit',
+    student_id: studentId,
+    event_date: '2026-12-07',
+    event_time: '09.00 WIB',
+    location: 'Jl. Kenanga No. 8',
+    payload_json: JSON.stringify({
+      studentName: 'Citra Kirana',
+      studentNisn: '0098877665',
+      studentClass: 'XI-IPA-1',
+      studentAddress: 'Jl. Kenanga No. 8',
+      parentName: 'Ibu Dewi',
+      counselorName: 'Ibu Ratna',
+      coCounselorName: 'Wali Kelas XI-IPA-1',
+      familyMet: 'Ibu Dewi',
+      familyRelation: 'Ibu Kandung',
+      purpose: 'Koordinasi kedisiplinan masuk pagi',
+      familyEnvironmentFindings: 'Lingkungan rumah kondusif',
+      agreementPlan: 'Orang tua mendampingi jadwal bangun pagi',
+    }),
+    sync_to_journal: true,
+  });
+  assert.equal(hv.document.document_number, '001/BK-HV/XII/2026');
+  assert.equal(hv.journalEntry?.source_type, 'home_visit');
+  assert.equal(hv.journalEntry?.jumlah_perempuan, 1);
+
+  // Update dokumen yang sama tidak menduplikasi entri Jurnal BK
+  await saveBkCaseDocument(db, {
+    id: hv.document.id,
+    doc_type: 'home_visit',
+    document_number: hv.document.document_number,
+    student_id: studentId,
+    event_date: '2026-12-08',
+    event_time: '09.30 WIB',
+    location: 'Jl. Kenanga No. 8',
+    payload_json: hv.document.payload_json,
+    sync_to_journal: true,
+  });
+  const journals = (await listBkJournals(db)).filter(
+    (j) => j.source_type === 'home_visit' && j.source_id === hv.document.id,
+  );
+  assert.equal(journals.length, 1);
+  assert.equal(journals[0].tanggal, '2026-12-08');
+
+  // Penomoran otomatis berikutnya tidak bentrok
+  const nextHvNum = await nextBkCaseDocumentNumber(db, 'home_visit', '2026-12-09');
+  assert.equal(nextHvNum, '002/BK-HV/XII/2026');
+
+  // 2. Konferensi Kasus, 3. Informed Consent, 4. Referral
+  const cc = await saveBkCaseDocument(db, {
+    doc_type: 'case_conference',
+    student_id: studentId,
+    event_date: '2026-12-07',
+    event_time: '13.00 WIB',
+    location: 'Ruang BK',
+    payload_json: JSON.stringify({
+      studentName: 'Citra Kirana',
+      studentClass: 'XI-IPA-1',
+      chairperson: 'Ibu Ratna',
+      notetaker: 'Pak Budi',
+      participants: [{ name: 'Wali Kelas', role: 'Wali Kelas XI-IPA-1' }],
+      problemDescription: 'Penurunan fokus belajar',
+      participantInputs: 'Perlu pendampingan belajar',
+      jointDecision: 'Jadwal mentoring mingguan',
+    }),
+    sync_to_journal: true,
+  });
+  assert.equal(cc.document.document_number, '001/BK-KK/XII/2026');
+
+  const ic = await saveBkCaseDocument(db, {
+    doc_type: 'informed_consent',
+    student_id: studentId,
+    event_date: '2026-12-07',
+    event_time: '08.00 WIB',
+    location: 'Ruang BK',
+    payload_json: JSON.stringify({
+      studentName: 'Citra Kirana',
+      parentName: 'Ibu Dewi',
+      consentStatus: 'Setuju',
+    }),
+    sync_to_journal: false,
+  });
+  assert.equal(ic.document.document_number, '001/BK-IC/XII/2026');
+
+  const rf = await saveBkCaseDocument(db, {
+    doc_type: 'referral',
+    student_id: studentId,
+    event_date: '2026-12-07',
+    event_time: '11.00 WIB',
+    location: 'RSUD',
+    payload_json: JSON.stringify({
+      studentName: 'Citra Kirana',
+      targetAgency: 'Psikolog Klinis',
+      referralNeedDescription: 'Asesmen lanjutan',
+      parentConsentConfirmed: true,
+    }),
+    sync_to_journal: false,
+  });
+  assert.equal(rf.document.document_number, '001/BK-ATK/XII/2026');
+
+  // Ekspor PDF & DOCX untuk semua dokumen berhasil menghasilkan byte valid
+  for (const docItem of [hv.document, cc.document, ic.document, rf.document]) {
+    const pdfBytes = buildCaseDocumentPdfBytes(docItem, settings);
+    assert.ok(pdfBytes.length > 500);
+    const docxBytes = await buildCaseDocumentDocxBytes(docItem, settings);
+    assert.ok(docxBytes.length > 1000);
+  }
+
+  await deleteBkCaseDocument(db, rf.document.id);
+  const remaining = await listBkCaseDocuments(db, undefined, studentId);
+  assert.equal(remaining.length, 3);
 });

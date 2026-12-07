@@ -13,16 +13,22 @@ import type {
   AkpdQuestionRow,
   AkpdResponse,
   BehaviorLog,
+  BkCaseDocPayload,
+  BkCaseDocType,
   BkEvaluationCategory,
   BkJournalEntry,
+  CaseConferenceDocPayload,
   CounselingRecord,
   CustomInstrumentItemRow,
   DimensiProfilLulusan,
   EarlyWarningItem,
   GuestBookEntry,
   HomeVisit,
+  HomeVisitDocPayload,
+  InformedConsentDocPayload,
   LetterContentPayload,
   OfficialLetterType,
+  ReferralDocPayload,
   RplDocument,
   RplEvaluation,
   RplSteps,
@@ -1353,6 +1359,167 @@ export function formatOfficialLetterNumber(
   const monthIdx = Number.isNaN(parsed.getTime()) ? new Date().getMonth() : parsed.getMonth();
   const year = Number.isNaN(parsed.getTime()) ? new Date().getFullYear() : parsed.getFullYear();
   return `421.4/${num}/${code}/${ROMAN_MONTHS[monthIdx]}/${year}`;
+}
+
+export const CASE_DOC_TYPE_OPTIONS: Array<{
+  type: BkCaseDocType;
+  label: string;
+  shortLabel: string;
+  code: string;
+  description: string;
+}> = [
+  {
+    type: 'home_visit',
+    label: 'Berita Acara Kunjungan Rumah (Home Visit)',
+    shortLabel: 'Home Visit',
+    code: 'BK-HV',
+    description: 'Dokumentasi resmi kunjungan rumah bersama orang tua/wali beserta rencana tindak lanjut.',
+  },
+  {
+    type: 'case_conference',
+    label: 'Berita Acara Konferensi Kasus',
+    shortLabel: 'Konferensi Kasus',
+    code: 'BK-KK',
+    description: 'Notulensi forum terbatas pemecahan kasus siswa dengan klausul asas kerahasiaan BK.',
+  },
+  {
+    type: 'informed_consent',
+    label: 'Surat Persetujuan Konseling (Informed Consent)',
+    shortLabel: 'Informed Consent',
+    code: 'BK-IC',
+    description: 'Pernyataan persetujuan sadar konseli & orang tua/wali beserta batas pengecualian kerahasiaan.',
+  },
+  {
+    type: 'referral',
+    label: 'Surat Alih Tangan Kasus (Referral)',
+    shortLabel: 'Referral / Alih Tangan',
+    code: 'BK-ATK',
+    description: 'Pengantar rujukan profesional ke Psikolog, Psikiater, Dokter/Puskesmas, atau UPTD PPA.',
+  },
+];
+
+export function formatCaseDocNumber(
+  seq: number,
+  docType: BkCaseDocType,
+  eventDate: string,
+): string {
+  const num = String(Math.max(1, seq)).padStart(3, '0');
+  const code = CASE_DOC_TYPE_OPTIONS.find((t) => t.type === docType)?.code ?? 'BK-DOC';
+  const parsed = new Date(`${eventDate}T00:00:00`);
+  const monthIdx = Number.isNaN(parsed.getTime()) ? new Date().getMonth() : parsed.getMonth();
+  const year = Number.isNaN(parsed.getTime()) ? new Date().getFullYear() : parsed.getFullYear();
+  return `${num}/${code}/${ROMAN_MONTHS[monthIdx]}/${year}`;
+}
+
+export function createDefaultCaseDocPayload(
+  docType: BkCaseDocType,
+  student: Student | null,
+  settings: SchoolSettings,
+): BkCaseDocPayload {
+  const base = {
+    studentName: student?.full_name ?? '',
+    studentNisn: student?.nisn ?? '',
+    studentClass: student?.class_name ?? '',
+    studentAddress: student?.address ?? '',
+    parentName: student?.parent_name ?? '',
+  };
+  const counselor = settings.counselor_name || '';
+
+  switch (docType) {
+    case 'home_visit':
+      return {
+        ...base,
+        counselorName: counselor,
+        coCounselorName: '',
+        familyMet: student?.parent_name ?? '',
+        familyRelation: 'Orang Tua / Wali',
+        purpose: '',
+        familyEnvironmentFindings: '',
+        agreementPlan: '',
+      };
+    case 'case_conference':
+      return {
+        ...base,
+        chairperson: counselor || settings.coordinator_name || '',
+        notetaker: counselor,
+        participants: [
+          { name: counselor || 'Guru BK', role: 'Guru BK / Konselor' },
+          { name: '', role: `Wali Kelas ${base.studentClass || '-'}` },
+          { name: base.parentName || '', role: 'Orang Tua / Wali Siswa' },
+        ],
+        problemDescription: '',
+        participantInputs: '',
+        jointDecision: '',
+      };
+    case 'informed_consent':
+      return {
+        ...base,
+        parentRelation: 'Orang Tua / Wali',
+        parentPhone: student?.parent_phone ?? '',
+        counselorName: counselor,
+        serviceScope: 'Konseling Individual & Pendampingan Perkembangan Peserta Didik',
+        rightsStatement:
+          'Konseli dan orang tua/wali memahami hak untuk memperoleh layanan secara sukarela, bermartabat, mengetahui tujuan dan proses pendampingan, serta berhak mengajukan pertanyaan atau meninjau ulang keikutsertaan selama layanan berlangsung.',
+        confidentialityClause:
+          'Seluruh keterangan dan catatan konseling dijaga kerahasiaannya sesuai Kode Etik Profesi Bimbingan dan Konseling Indonesia, KECUALI apabila terdapat ancaman serius terhadap keselamatan jiwa diri konseli atau orang lain, tindak kekerasan/bahaya hukum yang wajib dilaporkan, atau atas persetujuan tertulis konseli/wali.',
+        consentStatus: 'Setuju',
+        notes: '',
+      };
+    case 'referral':
+      return {
+        ...base,
+        targetAgency: 'Psikolog Klinis',
+        targetRecipientName: '',
+        referralNeedDescription: '',
+        priorBkServices: 'Konseling individual awal, identifikasi kebutuhan, dan koordinasi bersama orang tua/wali.',
+        attachedDocuments: 'Ringkasan riwayat layanan BK non-rahasia & salinan persetujuan orang tua/wali',
+        parentConsentConfirmed: true,
+        parentConsentNote: 'Orang tua/wali telah menerima penjelasan dan menyetujui alih tangan kasus.',
+        counselorName: counselor,
+      };
+  }
+}
+
+export function parseCaseDocPayload<T extends BkCaseDocPayload>(
+  raw: string,
+  fallback: T,
+): T {
+  try {
+    const parsed = JSON.parse(raw) as Partial<T>;
+    if (parsed && typeof parsed === 'object') {
+      return { ...fallback, ...parsed };
+    }
+  } catch {
+    // Kembalikan fallback jika JSON rusak.
+  }
+  return fallback;
+}
+
+export function buildCaseDocSummary(
+  docType: BkCaseDocType,
+  payload: BkCaseDocPayload,
+  student?: Student | null,
+): string {
+  const label = CASE_DOC_TYPE_OPTIONS.find((o) => o.type === docType)?.shortLabel ?? docType;
+  const sName = student?.full_name || payload.studentName || 'Konseli';
+  const sCls = student?.class_name || payload.studentClass;
+  const studentTag = sCls ? `${sName} (${sCls})` : sName;
+  if (docType === 'home_visit') {
+    const p = payload as HomeVisitDocPayload;
+    return p.purpose.trim() ? `${label} • ${studentTag}: ${p.purpose.trim()}` : `${label} • ${studentTag}`;
+  }
+  if (docType === 'case_conference') {
+    const p = payload as CaseConferenceDocPayload;
+    return p.jointDecision.trim()
+      ? `${label} • ${studentTag}: ${p.jointDecision.trim()}`
+      : `${label} • ${studentTag}`;
+  }
+  if (docType === 'informed_consent') {
+    const p = payload as InformedConsentDocPayload;
+    return `${label} • ${studentTag} (${p.consentStatus})`;
+  }
+  const p = payload as ReferralDocPayload;
+  return `${label} • ${studentTag} → ${p.targetAgency || 'Ahli Rujukan'}`;
 }
 
 export function formatDateId(isoDate: string): string {

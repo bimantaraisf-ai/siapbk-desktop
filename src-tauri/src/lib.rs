@@ -23,11 +23,13 @@ mod commands {
         restore_backup_archive_checked,
     };
     use crate::bk_admin::{
-        BkEvaluationEntry, BkJournalEntry, BulkPromotionInput, BulkPromotionResult,
-        DapodikStudentUpsertRow, DapodikUpsertResult, MarkRplRealizedInput, SaveBkEvaluationInput,
-        ServiceActivityReport, get_service_activity_report, mark_rpl_realized_and_sync_journal,
-        promote_and_graduate_students, save_bk_evaluation, smart_upsert_students_dapodik,
-        sync_counseling_to_journal,
+        BkCaseDocument, BkEvaluationEntry, BkJournalEntry, BulkPromotionInput,
+        BulkPromotionResult, DapodikStudentUpsertRow, DapodikUpsertResult, MarkRplRealizedInput,
+        SaveBkCaseDocumentInput, SaveBkCaseDocumentResult, SaveBkEvaluationInput,
+        ServiceActivityReport, delete_bk_case_document, get_service_activity_report,
+        list_bk_case_documents, mark_rpl_realized_and_sync_journal, next_case_document_number,
+        promote_and_graduate_students, save_bk_case_document, save_bk_evaluation,
+        smart_upsert_students_dapodik, sync_counseling_to_journal,
     };
     use crate::calendar::{
         CalendarIntegrationStatus, CalendarScheduleItem, CalendarState, CalendarSyncResult,
@@ -699,6 +701,46 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn bk_list_case_documents(
+        state: State<'_, DbState>,
+        doc_type: Option<String>,
+        student_id: Option<i64>,
+    ) -> Result<Vec<BkCaseDocument>, String> {
+        list_bk_case_documents(&state, doc_type, student_id)
+    }
+
+    #[tauri::command]
+    pub fn bk_next_case_document_number(
+        state: State<'_, DbState>,
+        doc_type: String,
+        event_date: Option<String>,
+    ) -> Result<String, String> {
+        next_case_document_number(&state, doc_type, event_date)
+    }
+
+    #[tauri::command]
+    pub fn bk_save_case_document(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: SaveBkCaseDocumentInput,
+    ) -> Result<SaveBkCaseDocumentResult, String> {
+        let res = save_bk_case_document(&state, input)?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn bk_delete_case_document(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        id: i64,
+    ) -> Result<(), String> {
+        delete_bk_case_document(&state, id)?;
+        gdrive_state.mark_dirty();
+        Ok(())
+    }
+
+    #[tauri::command]
     pub fn students_promote_and_graduate(
         state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
@@ -998,6 +1040,10 @@ pub fn run() {
             commands::bk_sync_counseling_to_journal,
             commands::bk_get_service_activity_report,
             commands::bk_save_evaluation,
+            commands::bk_list_case_documents,
+            commands::bk_next_case_document_number,
+            commands::bk_save_case_document,
+            commands::bk_delete_case_document,
             commands::students_promote_and_graduate,
             commands::students_upsert_dapodik,
             commands::calendar_list_unified_events,

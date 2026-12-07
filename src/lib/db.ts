@@ -36,6 +36,7 @@ const ALL_TABLES = [
   'home_visits',
   'guest_book',
   'generated_letters',
+  'bk_case_documents',
   'calendar_events',
   'calendar_integrations',
 ] as const;
@@ -300,6 +301,19 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       hasil_catatan: '',
       analisis_hasil: '',
       rekomendasi_tindak_lanjut: '',
+      created_at: ts,
+      updated_at: ts,
+      ...row,
+    };
+  }
+  if (table === 'bk_case_documents') {
+    return {
+      student_id: null,
+      event_date: '',
+      event_time: '',
+      location: '',
+      payload_json: '{}',
+      summary: '',
       created_at: ts,
       updated_at: ts,
       ...row,

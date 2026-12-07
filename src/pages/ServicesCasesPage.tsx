@@ -19,6 +19,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { CounselingFormCard, type CounselingDraft } from '../components/CounselingFormCard';
+import type { PrefillCaseDocRequest } from '../components/CaseDocumentsPanel';
 import { InboxKioskView } from '../components/InboxKioskView';
 import {
   Card,
@@ -95,6 +96,7 @@ export function ServicesCasesPage({
   onSetSensitiveUnlocked,
   prefillCounseling,
   onClearPrefillCounseling,
+  onCreateCaseDoc,
   onNavigate,
   onReload,
   notify,
@@ -111,6 +113,7 @@ export function ServicesCasesPage({
   onSetSensitiveUnlocked: (unlocked: boolean) => void;
   prefillCounseling?: PrefillCounselingRequest | null;
   onClearPrefillCounseling?: () => void;
+  onCreateCaseDoc?: (req: PrefillCaseDocRequest) => void;
   onNavigate: (tab: NavKey) => void;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
@@ -601,7 +604,23 @@ export function ServicesCasesPage({
                             {rec.session_date} • Rujukan: {rec.referral_source || '-'}
                           </p>
                         </div>
-                        <div className="flex gap-1.5">
+                        <div className="flex flex-wrap gap-1.5">
+                          {onCreateCaseDoc && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onCreateCaseDoc({
+                                  docType: 'informed_consent',
+                                  studentId: rec.student_id,
+                                })
+                              }
+                              className={`${btnSecondary} px-2.5 py-1.5 text-xs`}
+                              title="Buat dokumen POP BK (Informed Consent / Konferensi Kasus / Referral)"
+                            >
+                              <ShieldCheck className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                              <span>Dokumen POP BK</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => setCounselingDraft({ kind: 'edit', record: rec, nonce: Date.now() })}
@@ -1016,7 +1035,24 @@ export function ServicesCasesPage({
       {tab === 'homevisit' && (
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-5">
           <Card className="p-5 xl:col-span-2">
-            <h2 className="text-base font-semibold text-[#0F172A]">Catat Kunjungan Rumah (Home Visit)</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-[#0F172A]">Catat Kunjungan Rumah (Home Visit)</h2>
+              {onCreateCaseDoc && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onCreateCaseDoc({
+                      docType: 'home_visit',
+                      studentId: hvStudentId || undefined,
+                    })
+                  }
+                  className={`${btnSecondary} px-2.5 py-1 text-xs`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                  <span>Berita Acara Resmi</span>
+                </button>
+              )}
+            </div>
             <form onSubmit={handleSaveHomeVisit} className="mt-4 space-y-3">
               <div className="grid grid-cols-2 gap-2">
                 <div>

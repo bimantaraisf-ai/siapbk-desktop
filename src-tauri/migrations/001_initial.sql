@@ -337,6 +337,30 @@ CREATE TABLE IF NOT EXISTS generated_letters (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS bk_case_documents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_type TEXT NOT NULL CHECK (doc_type IN ('home_visit', 'case_conference', 'informed_consent', 'referral')),
+  document_number TEXT NOT NULL,
+  student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+  event_date TEXT NOT NULL DEFAULT '',
+  event_time TEXT NOT NULL DEFAULT '',
+  location TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  summary TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_bk_case_docs_type_date
+  ON bk_case_documents(doc_type, event_date);
+
+CREATE INDEX IF NOT EXISTS idx_bk_case_docs_student
+  ON bk_case_documents(student_id, doc_type);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_case_docs_number
+  ON bk_case_documents(document_number)
+  WHERE trim(document_number) <> '';
+
 CREATE TABLE IF NOT EXISTS calendar_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   title TEXT NOT NULL,

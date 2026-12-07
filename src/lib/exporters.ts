@@ -14,7 +14,11 @@ import {
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
+  CASE_DOC_TYPE_OPTIONS,
+  createDefaultCaseDocPayload,
   formatAkpdSummaryLines,
+  formatDateId,
+  parseCaseDocPayload,
   parseDimensiProfilLulusan,
   summarizeStudentAkpdResponse,
   type LapelprogReport,
@@ -26,9 +30,14 @@ import {
   DIMENSI_PROFIL_LULUSAN,
   type AkpdQuestionRow,
   type AkpdResponse,
+  type BkCaseDocument,
   type BkEvaluationEntry,
   type BkJournalEntry,
+  type CaseConferenceDocPayload,
+  type HomeVisitDocPayload,
+  type InformedConsentDocPayload,
   type LetterContentPayload,
+  type ReferralDocPayload,
   type RplDocument,
   type RplEvaluation,
   type RplSteps,
@@ -1439,4 +1448,367 @@ export function buildEvaluationPdfBytes(
   const lastY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 150;
   drawSignaturePdf(doc, lastY, settings);
   return new Uint8Array(doc.output('arraybuffer'));
+}
+
+// ==================== EKSPOR 4 DOKUMEN KASUS & LEGALITAS POP BK ====================
+
+interface CaseDocRenderSection {
+  title: string;
+  confidentialityNote?: string;
+  intro: string;
+  rows: Array<[string, string]>;
+  extraParagraphs: string[];
+  participants?: Array<{ name: string; role: string }>;
+  signatures: Array<{ header: string; role: string; name: string; sub?: string }>;
+}
+
+function buildCaseDocRenderModel(doc: BkCaseDocument, settings: SchoolSettings): CaseDocRenderSection {
+  const dateLabel = formatDateId(doc.event_date || new Date().toISOString().slice(0, 10));
+  const timeLoc = [doc.event_time, doc.location].filter(Boolean).join(' • ') || '-';
+  const option = CASE_DOC_TYPE_OPTIONS.find((o) => o.type === doc.doc_type);
+
+  if (doc.doc_type === 'home_visit') {
+    const p = parseCaseDocPayload(
+      doc.payload_json,
+      createDefaultCaseDocPayload('home_visit', null, settings) as HomeVisitDocPayload,
+    );
+    return {
+      title: 'BERITA ACARA KUNJUNGAN RUMAH (HOME VISIT)',
+      intro: `Pada hari ini, tanggal ${dateLabel}${doc.event_time ? ` pukul ${doc.event_time}` : ''}, bertempat di ${doc.location || p.studentAddress || 'kediaman keluarga siswa'}, telah dilaksanakan kegiatan Kunjungan Rumah (Home Visit) oleh Unit Bimbingan dan Konseling ${settings.school_name} dengan rincian sebagai berikut:`,
+      rows: [
+        ['Nama Siswa / Kelas', `${p.studentName || '-'} (${p.studentClass || '-'})`],
+        ['NISN', p.studentNisn || '-'],
+        ['Alamat Kunjungan', doc.location || p.studentAddress || '-'],
+        ['Petugas BK Pelaksana', p.counselorName || settings.counselor_name || '-'],
+        ['Pendamping (Opsional)', p.coCounselorName || '-'],
+        ['Pihak Keluarga Ditemui', `${p.familyMet || p.parentName || '-'} (${p.familyRelation || 'Orang Tua/Wali'})`],
+        ['Tujuan Kunjungan Rumah', p.purpose || '-'],
+        ['Temuan / Observasi Keluarga', p.familyEnvironmentFindings || '-'],
+        ['Kesepakatan & Tindak Lanjut', p.agreementPlan || '-'],
+      ],
+      extraParagraphs: [
+        'Demikian Berita Acara Kunjungan Rumah ini dibuat dengan sebenarnya sebagai bahan dokumentasi profesional dan pendampingan berkelanjutan peserta didik sesuai asas kerahasiaan BK.',
+      ],
+      signatures: [
+        { header: 'Mengetahui,', role: 'Kepala Sekolah', name: settings.principal_name || '.........................', sub: `NIP. ${settings.principal_nip || '-'}` },
+        { header: 'Orang Tua / Wali Siswa,', role: p.familyRelation || 'Orang Tua / Wali', name: p.familyMet || p.parentName || '.........................' },
+        { header: dateLabel, role: 'Guru BK Pelaksana', name: p.counselorName || settings.counselor_name || '.........................', sub: `NIP. ${settings.counselor_nip || '-'}` },
+      ],
+    };
+  }
+
+  if (doc.doc_type === 'case_conference') {
+    const p = parseCaseDocPayload(
+      doc.payload_json,
+      createDefaultCaseDocPayload('case_conference', null, settings) as CaseConferenceDocPayload,
+    );
+    return {
+      title: 'BERITA ACARA KONFERENSI KASUS (RAHASIA)',
+      confidentialityNote:
+        'KLAUSUL KERAHASIAAN POP BK: Dokumen ini bersifat RAHASIA JABATAN. Seluruh peserta konferensi kasus terikat Kode Etik Bimbingan dan Konseling untuk tidak menyebarluaskan identitas maupun rincian permasalahan konseli di luar kepentingan pendampingan resmi.',
+      intro: `Pada tanggal ${dateLabel} (${timeLoc}), telah diselenggarakan forum terbatas Konferensi Kasus peserta didik di ${settings.school_name} untuk membahas langkah pendampingan terpadu:`,
+      rows: [
+        ['Identitas Konseli / Siswa', `${p.studentName || '-'} (${p.studentClass || '-'}) — NISN ${p.studentNisn || '-'}`],
+        ['Orang Tua / Wali', p.parentName || '-'],
+        ['Pimpinan Konferensi', p.chairperson || '-'],
+        ['Notulis', p.notetaker || '-'],
+        ['Deskripsi Umum Permasalahan', p.problemDescription || '-'],
+        ['Masukan & Pandangan Peserta', p.participantInputs || '-'],
+        ['Keputusan & Rekomendasi Bersama', p.jointDecision || '-'],
+      ],
+      participants: p.participants ?? [],
+      extraParagraphs: [
+        'Seluruh pihak yang hadir menyepakati keputusan bersama di atas dan bertanggung jawab menjaga kerahasiaan data konseli.',
+      ],
+      signatures: [
+        { header: 'Mengetahui,', role: 'Kepala Sekolah', name: settings.principal_name || '.........................', sub: `NIP. ${settings.principal_nip || '-'}` },
+        { header: 'Notulis,', role: 'Sekretaris Forum', name: p.notetaker || '.........................' },
+        { header: dateLabel, role: 'Pimpinan Konferensi / Guru BK', name: p.chairperson || settings.counselor_name || '.........................', sub: `NIP. ${settings.counselor_nip || '-'}` },
+      ],
+    };
+  }
+
+  if (doc.doc_type === 'informed_consent') {
+    const p = parseCaseDocPayload(
+      doc.payload_json,
+      createDefaultCaseDocPayload('informed_consent', null, settings) as InformedConsentDocPayload,
+    );
+    return {
+      title: 'SURAT PERSETUJUAN KONSELING (INFORMED CONSENT)',
+      intro: `Berdasarkan asas kesukarelaan, keterbukaan, dan Kode Etik Profesi Bimbingan dan Konseling di ${settings.school_name}, kami yang bertanda tangan di bawah ini menyatakan keterangan persetujuan layanan konseling:`,
+      rows: [
+        ['Nama Konseli / Siswa', `${p.studentName || '-'} (Kelas ${p.studentClass || '-'})`],
+        ['NISN / Alamat', `${p.studentNisn || '-'} / ${p.studentAddress || '-'}`],
+        ['Orang Tua / Wali Penanggung Jawab', `${p.parentName || '-'} (${p.parentRelation || 'Orang Tua/Wali'})${p.parentPhone ? ` • ${p.parentPhone}` : ''}`],
+        ['Guru BK / Konselor Pendamping', p.counselorName || settings.counselor_name || '-'],
+        ['Ruang Lingkup Layanan', p.serviceScope || '-'],
+        ['Tanggal & Tempat', `${dateLabel} (${timeLoc})`],
+        ['Status Persetujuan', p.consentStatus === 'Tidak Setuju' ? 'TIDAK SETUJU' : 'SETUJU MENGIKUTI LAYANAN'],
+      ],
+      extraParagraphs: [
+        `1. Pemahaman Hak Konseli: ${p.rightsStatement || '-'}`,
+        `2. Asas Kerahasiaan & Batas Pengecualian: ${p.confidentialityClause || '-'}`,
+        ...(p.notes ? [`3. Catatan Tambahan: ${p.notes}`] : []),
+        'Demikian pernyataan persetujuan ini dibuat secara sadar tanpa paksaan dari pihak mana pun.',
+      ],
+      signatures: [
+        { header: 'Menyetujui,', role: 'Konseli / Siswa', name: p.studentName || '.........................' },
+        { header: 'Mengetahui & Menyetujui,', role: p.parentRelation || 'Orang Tua / Wali', name: p.parentName || '.........................' },
+        { header: dateLabel, role: 'Guru BK / Konselor', name: p.counselorName || settings.counselor_name || '.........................', sub: `NIP. ${settings.counselor_nip || '-'}` },
+      ],
+    };
+  }
+
+  const p = parseCaseDocPayload(
+    doc.payload_json,
+    createDefaultCaseDocPayload('referral', null, settings) as ReferralDocPayload,
+  );
+  return {
+    title: option?.label.toUpperCase() || 'SURAT ALIH TANGAN KASUS (REFERRAL)',
+    intro: `Dengan hormat, Unit Bimbingan dan Konseling ${settings.school_name} menyampaikan permohonan alih tangan kasus (referral) untuk penanganan ahli lebih lanjut bagi peserta didik berikut:`,
+    rows: [
+      ['Kepada Yth. Instansi / Ahli Tujuan', `${p.targetAgency || '-'}${p.targetRecipientName ? ` — ${p.targetRecipientName}` : ''}`],
+      ['Nama Siswa / Kelas', `${p.studentName || '-'} (${p.studentClass || '-'})`],
+      ['NISN / Alamat', `${p.studentNisn || '-'} / ${p.studentAddress || '-'}`],
+      ['Orang Tua / Wali', p.parentName || '-'],
+      ['Deskripsi Kebutuhan Rujukan', p.referralNeedDescription || '-'],
+      ['Layanan BK yang Telah Dilakukan', p.priorBkServices || '-'],
+      ['Berkas / Catatan Dilampirkan', p.attachedDocuments || '-'],
+      ['Persetujuan Orang Tua / Wali', p.parentConsentConfirmed ? `Disetujui (${p.parentConsentNote || 'Ya'})` : `Belum/Catatan: ${p.parentConsentNote || '-'}`],
+    ],
+    extraParagraphs: [
+      'Alih tangan kasus ini dilaksanakan atas sepengetahuan dan persetujuan orang tua/wali demi kepentingan terbaik peserta didik. Mohon umpan balik profesional secukupnya guna kesinambungan pendampingan di sekolah.',
+    ],
+    signatures: [
+      { header: 'Mengetahui,', role: 'Kepala Sekolah', name: settings.principal_name || '.........................', sub: `NIP. ${settings.principal_nip || '-'}` },
+      { header: 'Menyetujui,', role: 'Orang Tua / Wali Siswa', name: p.parentName || '.........................' },
+      { header: dateLabel, role: 'Guru BK / Konselor', name: p.counselorName || settings.counselor_name || '.........................', sub: `NIP. ${settings.counselor_nip || '-'}` },
+    ],
+  };
+}
+
+export function buildCaseDocumentPdfBytes(docEntry: BkCaseDocument, settings: SchoolSettings): Uint8Array {
+  const model = buildCaseDocRenderModel(docEntry, settings);
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  let y = drawKopPdf(doc, settings);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.text(model.title, pageWidth / 2, y, { align: 'center' });
+  y += 5;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.text(`Nomor: ${docEntry.document_number}`, pageWidth / 2, y, { align: 'center' });
+  y += 7;
+
+  if (model.confidentialityNote) {
+    autoTable(doc, {
+      startY: y,
+      theme: 'grid',
+      styles: { fontSize: 8, cellPadding: 2.5, fillColor: [254, 242, 242], textColor: [153, 27, 27] },
+      body: [[model.confidentialityNote]],
+    });
+    y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 5;
+  }
+
+  const introLines = doc.splitTextToSize(model.intro, pageWidth - 32) as string[];
+  doc.setFontSize(9.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text(introLines, 16, y);
+  y += introLines.length * 4.5 + 3;
+
+  autoTable(doc, {
+    startY: y,
+    theme: 'grid',
+    styles: { fontSize: 8.8, cellPadding: 2.2, textColor: [15, 23, 42], overflow: 'linebreak' },
+    columnStyles: { 0: { cellWidth: 56, fontStyle: 'bold', fillColor: [248, 250, 252] } },
+    body: model.rows,
+  });
+  y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 5;
+
+  if (model.participants && model.participants.length > 0) {
+    autoTable(doc, {
+      startY: y,
+      theme: 'grid',
+      headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 8.5 },
+      styles: { fontSize: 8.5, cellPadding: 2, minCellHeight: 9 },
+      head: [['No', 'Nama Peserta Konferensi', 'Jabatan / Peran', 'Tanda Tangan']],
+      body: model.participants.map((pt, idx) => [
+        String(idx + 1),
+        pt.name || '-',
+        pt.role || '-',
+        `${idx + 1}. ....................`,
+      ]),
+    });
+    y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 5;
+  }
+
+  for (const para of model.extraParagraphs) {
+    const lines = doc.splitTextToSize(para, pageWidth - 32) as string[];
+    if (y + lines.length * 4.5 > 268) {
+      doc.addPage();
+      y = 20;
+    }
+    doc.setFontSize(9);
+    doc.text(lines, 16, y);
+    y += lines.length * 4.3 + 2.5;
+  }
+
+  let sigY = y + 6;
+  if (sigY > 246) {
+    doc.addPage();
+    sigY = 22;
+  }
+  const cols = model.signatures.length;
+  const colW = (pageWidth - 32) / Math.max(1, cols);
+  model.signatures.forEach((sig, idx) => {
+    const x = 16 + idx * colW;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.8);
+    doc.text(sig.header, x, sigY);
+    doc.setFont('helvetica', 'bold');
+    doc.text(sig.role, x, sigY + 4.5);
+    doc.text(sig.name, x, sigY + 23);
+    if (sig.sub) {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.text(sig.sub, x, sigY + 27.5);
+    }
+  });
+
+  return new Uint8Array(doc.output('arraybuffer'));
+}
+
+export async function buildCaseDocumentDocxBytes(
+  docEntry: BkCaseDocument,
+  settings: SchoolSettings,
+): Promise<Uint8Array> {
+  const model = buildCaseDocRenderModel(docEntry, settings);
+  const noBorder = {
+    top: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+    bottom: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+    left: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+    right: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+  };
+
+  const detailTable = new Table({
+    width: { size: 100, type: WidthType.PERCENTAGE },
+    rows: model.rows.map(
+      ([label, value]) =>
+        new TableRow({
+          children: [
+            new TableCell({
+              width: { size: 34, type: WidthType.PERCENTAGE },
+              children: [new Paragraph({ children: [new TextRun({ text: label, bold: true, size: 20 })] })],
+            }),
+            new TableCell({
+              width: { size: 66, type: WidthType.PERCENTAGE },
+              children: [new Paragraph({ children: [new TextRun({ text: value, size: 20 })] })],
+            }),
+          ],
+        }),
+    ),
+  });
+
+  const participantBlocks: (Paragraph | Table)[] = [];
+  if (model.participants && model.participants.length > 0) {
+    participantBlocks.push(
+      new Paragraph({
+        spacing: { before: 140, after: 80 },
+        children: [new TextRun({ text: 'Daftar Peserta & Tanda Tangan Konferensi Kasus:', bold: true, size: 20 })],
+      }),
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        rows: [
+          new TableRow({
+            children: ['No', 'Nama Peserta', 'Jabatan / Peran', 'Tanda Tangan'].map(
+              (h) =>
+                new TableCell({
+                  children: [new Paragraph({ children: [new TextRun({ text: h, bold: true, size: 19 })] })],
+                }),
+            ),
+          }),
+          ...model.participants.map(
+            (pt, idx) =>
+              new TableRow({
+                children: [String(idx + 1), pt.name || '-', pt.role || '-', `${idx + 1}. ...................`].map(
+                  (val) =>
+                    new TableCell({
+                      children: [new Paragraph({ children: [new TextRun({ text: val, size: 19 })] })],
+                    }),
+                ),
+              }),
+          ),
+        ],
+      }),
+    );
+  }
+
+  const sigTable = new Table({
+    width: { size: 100, type: WidthType.PERCENTAGE },
+    rows: [
+      new TableRow({
+        children: model.signatures.map(
+          (sig) =>
+            new TableCell({
+              width: { size: Math.floor(100 / Math.max(1, model.signatures.length)), type: WidthType.PERCENTAGE },
+              borders: noBorder,
+              children: [
+                new Paragraph({ children: [new TextRun({ text: sig.header, size: 19 })] }),
+                new Paragraph({ children: [new TextRun({ text: sig.role, bold: true, size: 19 })] }),
+                new Paragraph({ text: '', spacing: { after: 480 } }),
+                new Paragraph({ children: [new TextRun({ text: sig.name, bold: true, underline: {}, size: 19 })] }),
+                ...(sig.sub ? [new Paragraph({ children: [new TextRun({ text: sig.sub, size: 18 })] })] : []),
+              ],
+            }),
+        ),
+      }),
+    ],
+  });
+
+  const doc = new Document({
+    sections: [
+      {
+        children: [
+          ...makeKopHeaderDocx(settings),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            children: [new TextRun({ text: model.title, bold: true, underline: {}, size: 23 })],
+          }),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 140 },
+            children: [new TextRun({ text: `Nomor: ${docEntry.document_number}`, size: 20 })],
+          }),
+          ...(model.confidentialityNote
+            ? [
+                new Paragraph({
+                  spacing: { after: 120 },
+                  children: [new TextRun({ text: model.confidentialityNote, bold: true, size: 18, color: '991B1B' })],
+                }),
+              ]
+            : []),
+          new Paragraph({
+            spacing: { after: 120 },
+            children: [new TextRun({ text: model.intro, size: 20 })],
+          }),
+          detailTable,
+          ...participantBlocks,
+          new Paragraph({ text: '', spacing: { after: 100 } }),
+          ...model.extraParagraphs.map(
+            (text) =>
+              new Paragraph({
+                spacing: { after: 100 },
+                children: [new TextRun({ text, size: 20 })],
+              }),
+          ),
+          new Paragraph({ text: '', spacing: { after: 140 } }),
+          sigTable,
+        ],
+      },
+    ],
+  });
+
+  return new Uint8Array(await Packer.toArrayBuffer(doc));
 }

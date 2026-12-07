@@ -522,6 +522,100 @@ export interface GeneratedLetter {
   updated_at?: string;
 }
 
+export type BkCaseDocType = 'home_visit' | 'case_conference' | 'informed_consent' | 'referral';
+
+export interface CaseDocStudentSnapshot {
+  studentName: string;
+  studentNisn: string;
+  studentClass: string;
+  studentAddress: string;
+  parentName: string;
+}
+
+export interface HomeVisitDocPayload extends CaseDocStudentSnapshot {
+  counselorName: string;
+  coCounselorName: string;
+  familyMet: string;
+  familyRelation: string;
+  purpose: string;
+  familyEnvironmentFindings: string;
+  agreementPlan: string;
+}
+
+export interface CaseConferenceParticipant {
+  name: string;
+  role: string;
+}
+
+export interface CaseConferenceDocPayload extends CaseDocStudentSnapshot {
+  chairperson: string;
+  notetaker: string;
+  participants: CaseConferenceParticipant[];
+  problemDescription: string;
+  participantInputs: string;
+  jointDecision: string;
+}
+
+export interface InformedConsentDocPayload extends CaseDocStudentSnapshot {
+  parentRelation: string;
+  parentPhone: string;
+  counselorName: string;
+  serviceScope: string;
+  rightsStatement: string;
+  confidentialityClause: string;
+  consentStatus: 'Setuju' | 'Tidak Setuju';
+  notes: string;
+}
+
+export interface ReferralDocPayload extends CaseDocStudentSnapshot {
+  targetAgency: string;
+  targetRecipientName: string;
+  referralNeedDescription: string;
+  priorBkServices: string;
+  attachedDocuments: string;
+  parentConsentConfirmed: boolean;
+  parentConsentNote: string;
+  counselorName: string;
+}
+
+export type BkCaseDocPayload =
+  | HomeVisitDocPayload
+  | CaseConferenceDocPayload
+  | InformedConsentDocPayload
+  | ReferralDocPayload;
+
+export interface BkCaseDocument {
+  id: number;
+  doc_type: BkCaseDocType;
+  document_number: string;
+  student_id: number | null;
+  event_date: string;
+  event_time: string;
+  location: string;
+  payload_json: string;
+  summary: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SaveBkCaseDocumentInput {
+  id?: number | null;
+  doc_type: BkCaseDocType;
+  document_number?: string;
+  student_id: number | null;
+  event_date: string;
+  event_time: string;
+  location: string;
+  payload_json: string;
+  summary?: string;
+  sync_to_journal?: boolean;
+}
+
+export interface SaveBkCaseDocumentResult {
+  document: BkCaseDocument;
+  journalEntry: BkJournalEntry | null;
+}
+
 export interface EarlyWarningItem {
   student: Student;
   reasons: string[];

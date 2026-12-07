@@ -12,14 +12,18 @@ import type {
   AkpdQuestionRow,
   AkpdResponse,
   BehaviorLog,
+  BkCaseDocType,
+  BkCaseDocument,
   BkEvaluationEntry,
   BkJournalEntry,
+  CaseConferenceDocPayload,
   CounselingRecord,
   CustomInstrumentItemRow,
   CustomInstrumentRow,
   GeneratedLetter,
   GuestBookEntry,
   HomeVisit,
+  HomeVisitDocPayload,
   OfficialLetterType,
   OtherAssessment,
   PopBkComponent,
@@ -27,6 +31,8 @@ import type {
   RplEvaluation,
   RplSteps,
   RplTrackerStatus,
+  SaveBkCaseDocumentInput,
+  SaveBkCaseDocumentResult,
   SchoolSettings,
   ServiceActivityReport,
   SociometryChoice,
@@ -39,7 +45,9 @@ import type {
 } from '../types/models';
 import {
   aggregateServiceActivityReport,
+  buildCaseDocSummary,
   computeBkEvaluationMetrics,
+  formatCaseDocNumber,
   inferDomainFromText,
   normalizeComponent4,
   normalizeDomain,
@@ -594,6 +602,7 @@ export async function deleteStudent(db: SqlExecutor, studentId: number): Promise
   await db.execute('DELETE FROM home_visits WHERE student_id = $1;', [studentId]);
   await db.execute('UPDATE guest_book SET related_student_id = NULL WHERE related_student_id = $1;', [studentId]);
   await db.execute('UPDATE generated_letters SET student_id = NULL WHERE student_id = $1;', [studentId]);
+  await db.execute('UPDATE bk_case_documents SET student_id = NULL WHERE student_id = $1;', [studentId]);
   await db.execute('DELETE FROM students WHERE id = $1;', [studentId]);
 }
 
@@ -1965,6 +1974,193 @@ export async function deleteGeneratedLetter(db: SqlExecutor, id: number): Promis
   await db.execute('DELETE FROM generated_letters WHERE id = $1;', [id]);
 }
 
+// ==================== DOKUMEN KASUS & LEGALITAS POP BK ====================
+
+export async function listBkCaseDocuments(
+  db: SqlExecutor,
+  docType?: BkCaseDocType,
+  studentId?: number,
+): Promise<BkCaseDocument[]> {
+  if (isTauriRuntime()) {
+    return invoke<BkCaseDocument[]>('bk_list_case_documents', {
+      docType: docType ?? null,
+      studentId: studentId ?? null,
+    });
+  }
+  const rows = await db.select<BkCaseDocument[]>(
+    'SELECT * FROM bk_case_documents ORDER BY event_date DESC, id DESC;',
+  );
+  return rows.filter((r) => {
+    if (docType && r.doc_type !== docType) return false;
+    if (studentId && r.student_id !== studentId) return false;
+    return true;
+  });
+}
+
+export async function nextBkCaseDocumentNumber(
+  db: SqlExecutor,
+  docType: BkCaseDocType,
+  eventDate?: string,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('bk_next_case_document_number', {
+      docType,
+      eventDate: eventDate ?? null,
+    });
+  }
+  const effDate = (eventDate ?? '').trim() || new Date().toISOString().slice(0, 10);
+  const year = effDate.slice(0, 4);
+  const all = await listBkCaseDocuments(db);
+  const existingSet = new Set(all.map((d) => d.document_number.trim().toLowerCase()));
+  let maxSeq = 0;
+  let count = 0;
+  for (const d of all) {
+    if (d.doc_type !== docType) continue;
+    if (!d.event_date.startsWith(year) && !d.document_number.includes(`/${year}`)) continue;
+    count += 1;
+    const firstSeg = Number(d.document_number.split('/')[0]);
+    if (Number.isFinite(firstSeg) && firstSeg > maxSeq) maxSeq = firstSeg;
+  }
+  let seq = Math.max(maxSeq, count) + 1;
+  while (true) {
+    const candidate = formatCaseDocNumber(seq, docType, effDate);
+    if (!existingSet.has(candidate.toLowerCase())) return candidate;
+    seq += 1;
+  }
+}
+
+export async function saveBkCaseDocument(
+  db: SqlExecutor,
+  input: SaveBkCaseDocumentInput,
+): Promise<SaveBkCaseDocumentResult> {
+  if (isTauriRuntime()) {
+    return invoke<SaveBkCaseDocumentResult>('bk_save_case_document', {
+      input: {
+        id: input.id ?? null,
+        docType: input.doc_type,
+        documentNumber: input.document_number ?? null,
+        studentId: input.student_id,
+        eventDate: input.event_date,
+        eventTime: input.event_time,
+        location: input.location,
+        payloadJson: input.payload_json,
+        summary: input.summary ?? '',
+        syncToJournal: Boolean(input.sync_to_journal),
+      },
+    });
+  }
+
+  const all = await listBkCaseDocuments(db);
+  const rawNum = (input.document_number ?? '').trim();
+  const docNumber = rawNum || (await nextBkCaseDocumentNumber(db, input.doc_type, input.event_date));
+  const collision = all.find(
+    (d) =>
+      d.document_number.trim().toLowerCase() === docNumber.toLowerCase() &&
+      d.id !== (input.id ?? 0),
+  );
+  if (collision) {
+    throw new Error(
+      `Nomor dokumen '${docNumber}' sudah digunakan. Gunakan nomor lain atau klik tombol nomor otomatis.`,
+    );
+  }
+
+  const parsedPayload = JSON.parse(input.payload_json || '{}') as HomeVisitDocPayload & CaseConferenceDocPayload;
+  const studentRows = input.student_id
+    ? await db.select<Student[]>('SELECT * FROM students WHERE id = $1;', [input.student_id])
+    : [];
+  const student = studentRows[0] ?? null;
+  const summary = (input.summary ?? '').trim() || buildCaseDocSummary(input.doc_type, parsedPayload, student);
+  const eventDate = input.event_date.trim() || new Date().toISOString().slice(0, 10);
+
+  let docId = input.id ?? 0;
+  if (docId > 0) {
+    await db.execute(
+      `UPDATE bk_case_documents SET
+        doc_type = $1, document_number = $2, student_id = $3, event_date = $4,
+        event_time = $5, location = $6, payload_json = $7, summary = $8, updated_at = datetime('now')
+       WHERE id = $9;`,
+      [
+        input.doc_type,
+        docNumber,
+        input.student_id,
+        eventDate,
+        input.event_time.trim(),
+        input.location.trim(),
+        input.payload_json,
+        summary,
+        docId,
+      ],
+    );
+  } else {
+    const res = await db.execute(
+      `INSERT INTO bk_case_documents (
+        doc_type, document_number, student_id, event_date, event_time,
+        location, payload_json, summary, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,datetime('now'));`,
+      [
+        input.doc_type,
+        docNumber,
+        input.student_id,
+        eventDate,
+        input.event_time.trim(),
+        input.location.trim(),
+        input.payload_json,
+        summary,
+      ],
+    );
+    docId = res.lastInsertId ?? 0;
+  }
+
+  const savedRows = await db.select<BkCaseDocument[]>('SELECT * FROM bk_case_documents WHERE id = $1;', [docId]);
+  const document = savedRows[0];
+  let journalEntry: BkJournalEntry | null = null;
+
+  if (input.sync_to_journal && (input.doc_type === 'home_visit' || input.doc_type === 'case_conference')) {
+    const isFemale = (student?.gender ?? '').toUpperCase() === 'P';
+    const sasaran = student
+      ? `${student.full_name} (${student.class_name})`
+      : parsedPayload.studentName || 'Konseli';
+    const uraian =
+      input.doc_type === 'home_visit'
+        ? (parsedPayload.purpose || parsedPayload.familyEnvironmentFindings || `Kunjungan Rumah ${docNumber}`)
+        : (parsedPayload.problemDescription || `Konferensi Kasus ${docNumber}`);
+    const hasil =
+      input.doc_type === 'home_visit'
+        ? (parsedPayload.agreementPlan || 'Kunjungan rumah terlaksana.')
+        : (parsedPayload.jointDecision || 'Konferensi kasus terlaksana.');
+    const jId = await saveBkJournal(db, {
+      tanggal: eventDate,
+      waktu_jp: input.event_time.trim() || '1 JP (45 Menit)',
+      bidang_layanan: inferDomainFromText(`${uraian} ${hasil}`),
+      komponen_layanan: 'Layanan Responsif',
+      jenis_kegiatan:
+        input.doc_type === 'home_visit'
+          ? `Kunjungan Rumah (Home Visit) — ${docNumber}`
+          : `Konferensi Kasus — ${docNumber}`,
+      sasaran,
+      jumlah_peserta: 1,
+      jumlah_laki: isFemale ? 0 : 1,
+      jumlah_perempuan: isFemale ? 1 : 0,
+      uraian_kegiatan: uraian,
+      hasil_tindak_lanjut: hasil,
+      source_type: input.doc_type,
+      source_id: docId,
+    });
+    const jRows = await db.select<BkJournalEntry[]>('SELECT * FROM bk_journals WHERE id = $1;', [jId]);
+    journalEntry = jRows[0] ?? null;
+  }
+
+  return { document, journalEntry };
+}
+
+export async function deleteBkCaseDocument(db: SqlExecutor, id: number): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('bk_delete_case_document', { id });
+    return;
+  }
+  await db.execute('DELETE FROM bk_case_documents WHERE id = $1;', [id]);
+}
+
 const BACKUP_TABLES = [
   'school_settings',
   'students',
@@ -1983,6 +2179,7 @@ const BACKUP_TABLES = [
   'home_visits',
   'guest_book',
   'generated_letters',
+  'bk_case_documents',
   'calendar_events',
   'calendar_integrations',
 ] as const;
@@ -2097,6 +2294,10 @@ const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<s
   generated_letters: new Set([
     'id', 'letter_number', 'letter_type', 'student_id', 'issue_date',
     'content_json', 'synced_at', 'updated_at',
+  ]),
+  bk_case_documents: new Set([
+    'id', 'doc_type', 'document_number', 'student_id', 'event_date',
+    'event_time', 'location', 'payload_json', 'summary', 'created_at', 'updated_at',
   ]),
   calendar_events: new Set([
     'id', 'title', 'description', 'category', 'source_table', 'source_id',

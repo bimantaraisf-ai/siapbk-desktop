@@ -1684,6 +1684,68 @@ fn summarize_student_issue(conn: &Connection, row: &StudentContextRow) -> String
         ));
     }
 
+    // Ringkas status/jumlah dokumen tindak lanjut POP BK tanpa membocorkan isi sensitif payload_json.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT doc_type, payload_json
+         FROM bk_case_documents
+         WHERE student_id = $1
+         ORDER BY event_date DESC, id DESC;",
+    ) && let Ok(mut rows) = stmt.query([row.id])
+    {
+        let mut hv_cnt = 0i64;
+        let mut cc_cnt = 0i64;
+        let mut ic_cnt = 0i64;
+        let mut rf_cnt = 0i64;
+        let mut latest_ic_status: Option<String> = None;
+
+        while let Ok(Some(r)) = rows.next() {
+            let dtype: String = r.get(0).unwrap_or_default();
+            match dtype.as_str() {
+                "home_visit" => hv_cnt += 1,
+                "case_conference" => cc_cnt += 1,
+                "informed_consent" => {
+                    ic_cnt += 1;
+                    if latest_ic_status.is_none() {
+                        let p_raw: String = r.get(1).unwrap_or_default();
+                        if let Ok(val) = serde_json::from_str::<JsonValue>(&p_raw)
+                            && let Some(st) = val.get("consentStatus").and_then(JsonValue::as_str)
+                        {
+                            let clean = st.trim();
+                            if clean.eq_ignore_ascii_case("Setuju")
+                                || clean.eq_ignore_ascii_case("Tidak Setuju")
+                            {
+                                latest_ic_status = Some(clean.to_string());
+                            }
+                        }
+                    }
+                }
+                "referral" => rf_cnt += 1,
+                _ => {}
+            }
+        }
+
+        let mut doc_parts = Vec::new();
+        if hv_cnt > 0 {
+            doc_parts.push(format!("Home Visit {hv_cnt}x"));
+        }
+        if cc_cnt > 0 {
+            doc_parts.push(format!("Konferensi Kasus {cc_cnt}x"));
+        }
+        if ic_cnt > 0 {
+            if let Some(st) = latest_ic_status {
+                doc_parts.push(format!("Informed Consent {ic_cnt}x ({st})"));
+            } else {
+                doc_parts.push(format!("Informed Consent {ic_cnt}x"));
+            }
+        }
+        if rf_cnt > 0 {
+            doc_parts.push(format!("Referral {rf_cnt}x"));
+        }
+        if !doc_parts.is_empty() {
+            parts.push(format!("dokumen POP BK: {}", doc_parts.join(", ")));
+        }
+    }
+
     if parts.is_empty() {
         "Belum ada catatan masalah/konseling".to_string()
     } else {
@@ -1786,6 +1848,13 @@ pub(crate) fn build_grounded_context_block(
             "intervensi",
             "pelanggaran",
             "kotak masalah",
+            "home visit",
+            "konferensi kasus",
+            "informed consent",
+            "referral",
+            "alih tangan",
+            "dokumen kasus",
+            "tindak lanjut",
         ],
     );
 
@@ -3272,6 +3341,16 @@ mod tests {
             )
             .unwrap();
             conn.execute(
+                "INSERT INTO bk_case_documents (doc_type, document_number, student_id, event_date, payload_json, summary)
+                 VALUES
+                 ('home_visit', '001/BK-HV/XII/2026', $1, '2026-12-02', '{\"familyEnvironmentFindings\":\"RAHASIA_KONDISI_KELUARGA\"}', 'Home Visit'),
+                 ('case_conference', '001/BK-KK/XII/2026', $1, '2026-12-02', '{\"problemDescription\":\"RAHASIA_KONFERENSI_KASUS\"}', 'Konferensi Kasus'),
+                 ('informed_consent', '001/BK-IC/XII/2026', $1, '2026-12-02', '{\"consentStatus\":\"Setuju\"}', 'Informed Consent'),
+                 ('referral', '001/BK-ATK/XII/2026', $1, '2026-12-03', '{\"targetAgency\":\"Psikolog Klinis\"}', 'Referral');",
+                [sid],
+            )
+            .unwrap();
+            conn.execute(
                 "INSERT INTO calendar_events (title, category, start_at, end_at, all_day, location, status)
                  VALUES ('Rapat Koordinasi Wali Kelas', 'umum', '2026-12-04T09:00:00', '2026-12-04T10:00:00', 0, 'Ruang BK', 'terjadwal');",
                 [],
@@ -3308,6 +3387,12 @@ mod tests {
         assert!(prompt_student.contains("XI-A"));
         assert!(prompt_student.contains("0081112233"));
         assert!(prompt_student.contains("Prioritas Early Warning"));
+        assert!(prompt_student.contains("Home Visit 1x"));
+        assert!(prompt_student.contains("Konferensi Kasus 1x"));
+        assert!(prompt_student.contains("Informed Consent 1x (Setuju)"));
+        assert!(prompt_student.contains("Referral 1x"));
+        assert!(!prompt_student.contains("RAHASIA_KONDISI_KELUARGA"));
+        assert!(!prompt_student.contains("RAHASIA_KONFERENSI_KASUS"));
 
         let prompt_rpl = build_grounded_system_prompt(conn, "Ringkas progres RPL saat ini", today);
         assert!(prompt_rpl.contains("Total 1 dokumen"));

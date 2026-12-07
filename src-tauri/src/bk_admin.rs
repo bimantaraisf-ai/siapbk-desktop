@@ -1445,6 +1445,563 @@ pub fn smart_upsert_students_dapodik(
     smart_upsert_students_dapodik_on_conn(conn, rows)
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BkCaseDocument {
+    pub id: i64,
+    pub doc_type: String,
+    pub document_number: String,
+    pub student_id: Option<i64>,
+    pub event_date: String,
+    pub event_time: String,
+    pub location: String,
+    pub payload_json: String,
+    pub summary: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveBkCaseDocumentInput {
+    pub id: Option<i64>,
+    pub doc_type: String,
+    pub document_number: Option<String>,
+    pub student_id: Option<i64>,
+    pub event_date: String,
+    pub event_time: String,
+    pub location: String,
+    pub payload_json: String,
+    pub summary: String,
+    #[serde(default)]
+    pub sync_to_journal: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveBkCaseDocumentResult {
+    pub document: BkCaseDocument,
+    pub journal_entry: Option<BkJournalEntry>,
+}
+
+pub fn normalize_case_doc_type(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "home_visit" => Ok("home_visit"),
+        "case_conference" => Ok("case_conference"),
+        "informed_consent" => Ok("informed_consent"),
+        "referral" => Ok("referral"),
+        other => Err(format!("Jenis dokumen kasus POP BK tidak dikenal: '{other}'.")),
+    }
+}
+
+fn case_doc_code(doc_type: &str) -> &'static str {
+    match doc_type {
+        "home_visit" => "BK-HV",
+        "case_conference" => "BK-KK",
+        "informed_consent" => "BK-IC",
+        "referral" => "BK-ATK",
+        _ => "BK-DOC",
+    }
+}
+
+fn case_doc_label(doc_type: &str) -> &'static str {
+    match doc_type {
+        "home_visit" => "Berita Acara Kunjungan Rumah",
+        "case_conference" => "Berita Acara Konferensi Kasus",
+        "informed_consent" => "Surat Persetujuan Konseling",
+        "referral" => "Surat Alih Tangan Kasus",
+        _ => "Dokumen BK",
+    }
+}
+
+fn roman_month(month: u32) -> &'static str {
+    match month {
+        1 => "I",
+        2 => "II",
+        3 => "III",
+        4 => "IV",
+        5 => "V",
+        6 => "VI",
+        7 => "VII",
+        8 => "VIII",
+        9 => "IX",
+        10 => "X",
+        11 => "XI",
+        _ => "XII",
+    }
+}
+
+fn extract_year_month(date_str: Option<&str>) -> (String, u32) {
+    let fallback = today_ymd_utc();
+    let candidate = date_str
+        .map(str::trim)
+        .filter(|s| s.len() >= 7 && s.as_bytes()[4] == b'-')
+        .unwrap_or(&fallback);
+    let year = candidate[0..4]
+        .parse::<u32>()
+        .ok()
+        .filter(|y| (1900..=2100).contains(y))
+        .map(|y| format!("{y:04}"))
+        .unwrap_or_else(|| fallback[0..4].to_string());
+    let month = candidate[5..7]
+        .parse::<u32>()
+        .ok()
+        .filter(|m| (1..=12).contains(m))
+        .unwrap_or_else(|| fallback[5..7].parse::<u32>().unwrap_or(12));
+    (year, month)
+}
+
+fn read_active_school_profile(conn: &Connection) -> (String, String) {
+    conn.query_row(
+        "SELECT COALESCE(school_name, ''), COALESCE(education_level, '') FROM school_settings WHERE id = 1 LIMIT 1;",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )
+    .unwrap_or_else(|_| ("Sekolah".to_string(), "SMA".to_string()))
+}
+
+fn case_document_number_exists(
+    conn: &Connection,
+    doc_num: &str,
+    exclude_id: Option<i64>,
+) -> Result<bool, String> {
+    let trimmed = doc_num.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let count_case: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM bk_case_documents
+             WHERE lower(trim(document_number)) = lower(trim($1))
+               AND ($2 IS NULL OR id <> $2);",
+            params![trimmed, exclude_id],
+            |r| r.get(0),
+        )
+        .map_err(|err| format!("Gagal memeriksa keunikan nomor dokumen kasus: {err}"))?;
+    Ok(count_case > 0)
+}
+
+pub fn generate_case_document_number_on_conn(
+    conn: &Connection,
+    doc_type: &str,
+    event_date: Option<&str>,
+) -> Result<String, String> {
+    let norm_type = normalize_case_doc_type(doc_type)?;
+    let _school_profile = read_active_school_profile(conn);
+    let (year, month) = extract_year_month(event_date);
+    let code = case_doc_code(norm_type);
+    let roman = roman_month(month);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT document_number FROM bk_case_documents
+             WHERE doc_type = $1
+               AND (substr(event_date, 1, 4) = $2 OR instr(document_number, '/' || $2) > 0);",
+        )
+        .map_err(|err| format!("Gagal membaca urutan nomor dokumen POP BK: {err}"))?;
+    let mut rows = stmt
+        .query(params![norm_type, year])
+        .map_err(|err| format!("Gagal memindai nomor dokumen POP BK: {err}"))?;
+
+    let mut count: u32 = 0;
+    let mut max_seq: u32 = 0;
+    while let Some(row) = rows.next().map_err(|err| err.to_string())? {
+        count += 1;
+        let num_str: String = row.get(0).unwrap_or_default();
+        if let Some(first_seg) = num_str.trim().split('/').next()
+            && let Ok(parsed) = first_seg.trim().parse::<u32>()
+        {
+            max_seq = max_seq.max(parsed);
+        }
+    }
+
+    let mut seq = max_seq.max(count) + 1;
+    loop {
+        let candidate = format!("{seq:03}/{code}/{roman}/{year}");
+        if !case_document_number_exists(conn, &candidate, None)? {
+            return Ok(candidate);
+        }
+        seq += 1;
+    }
+}
+
+pub fn next_case_document_number(
+    db_state: &DbState,
+    doc_type: String,
+    event_date: Option<String>,
+) -> Result<String, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    generate_case_document_number_on_conn(conn, &doc_type, event_date.as_deref())
+}
+
+fn read_case_document_by_id(conn: &Connection, id: i64) -> Result<BkCaseDocument, String> {
+    conn.query_row(
+        "SELECT id, doc_type, document_number, student_id, event_date, event_time,
+                location, payload_json, summary, created_at, updated_at
+         FROM bk_case_documents
+         WHERE id = $1;",
+        [id],
+        |r| {
+            Ok(BkCaseDocument {
+                id: r.get(0)?,
+                doc_type: r.get(1)?,
+                document_number: r.get(2)?,
+                student_id: r.get(3)?,
+                event_date: r.get(4)?,
+                event_time: r.get(5)?,
+                location: r.get(6)?,
+                payload_json: r.get(7)?,
+                summary: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        },
+    )
+    .map_err(|err| format!("Dokumen kasus #{id} tidak ditemukan: {err}"))
+}
+
+pub fn list_bk_case_documents_on_conn(
+    conn: &Connection,
+    doc_type: Option<&str>,
+    student_id: Option<i64>,
+) -> Result<Vec<BkCaseDocument>, String> {
+    let norm_type = match doc_type.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(normalize_case_doc_type(t)?),
+        None => None,
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, doc_type, document_number, student_id, event_date, event_time,
+                    location, payload_json, summary, created_at, updated_at
+             FROM bk_case_documents
+             WHERE ($1 IS NULL OR doc_type = $1)
+               AND ($2 IS NULL OR student_id = $2)
+             ORDER BY event_date DESC, id DESC;",
+        )
+        .map_err(|err| format!("Gagal menyiapkan daftar dokumen kasus POP BK: {err}"))?;
+    let rows = stmt
+        .query_map(params![norm_type, student_id], |r| {
+            Ok(BkCaseDocument {
+                id: r.get(0)?,
+                doc_type: r.get(1)?,
+                document_number: r.get(2)?,
+                student_id: r.get(3)?,
+                event_date: r.get(4)?,
+                event_time: r.get(5)?,
+                location: r.get(6)?,
+                payload_json: r.get(7)?,
+                summary: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })
+        .map_err(|err| format!("Gagal membaca daftar dokumen kasus POP BK: {err}"))?;
+
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row.map_err(|err| format!("Gagal memuat baris dokumen kasus POP BK: {err}"))?);
+    }
+    Ok(items)
+}
+
+pub fn list_bk_case_documents(
+    db_state: &DbState,
+    doc_type: Option<String>,
+    student_id: Option<i64>,
+) -> Result<Vec<BkCaseDocument>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    list_bk_case_documents_on_conn(conn, doc_type.as_deref(), student_id)
+}
+
+fn json_str<'a>(val: &'a JsonValue, key: &str) -> &'a str {
+    val.get(key).and_then(JsonValue::as_str).map(str::trim).unwrap_or("")
+}
+
+fn derive_case_doc_summary(doc_type: &str, student_label: &str, payload: &JsonValue) -> String {
+    let label = case_doc_label(doc_type);
+    let detail = match doc_type {
+        "home_visit" => json_str(payload, "purpose"),
+        "case_conference" => json_str(payload, "jointDecision"),
+        "informed_consent" => json_str(payload, "consentStatus"),
+        "referral" => json_str(payload, "targetAgency"),
+        _ => "",
+    };
+    if !detail.is_empty() && !student_label.is_empty() {
+        format!("{label} • {student_label}: {detail}")
+    } else if !student_label.is_empty() {
+        format!("{label} • {student_label}")
+    } else if !detail.is_empty() {
+        format!("{label}: {detail}")
+    } else {
+        label.to_string()
+    }
+}
+
+fn sync_case_doc_to_journal_on_conn(
+    conn: &Connection,
+    doc: &BkCaseDocument,
+    payload: &JsonValue,
+) -> Result<BkJournalEntry, String> {
+    let (student_name, class_name, gender) = match doc.student_id {
+        Some(sid) if sid > 0 => conn
+            .query_row(
+                "SELECT COALESCE(full_name, ''), COALESCE(class_name, ''), COALESCE(gender, 'L')
+                 FROM students WHERE id = $1;",
+                [sid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap_or_else(|_| (json_str(payload, "studentName").to_string(), json_str(payload, "studentClass").to_string(), "L".to_string())),
+        _ => (
+            json_str(payload, "studentName").to_string(),
+            json_str(payload, "studentClass").to_string(),
+            "L".to_string(),
+        ),
+    };
+
+    let display_name = if student_name.trim().is_empty() {
+        "Konseli".to_string()
+    } else {
+        student_name
+    };
+    let sasaran = if class_name.trim().is_empty() {
+        display_name
+    } else {
+        format!("{display_name} ({class_name})")
+    };
+
+    let (l, p) = if gender.trim().eq_ignore_ascii_case("P") {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    let waktu_jp = if doc.event_time.trim().is_empty() {
+        "1 JP (45 Menit)".to_string()
+    } else {
+        doc.event_time.trim().to_string()
+    };
+
+    let (jenis_kegiatan, uraian, hasil) = if doc.doc_type == "home_visit" {
+        let purpose = json_str(payload, "purpose");
+        let findings = json_str(payload, "familyEnvironmentFindings");
+        let agreement = json_str(payload, "agreementPlan");
+        let uraian = if !purpose.is_empty() {
+            purpose.to_string()
+        } else if !findings.is_empty() {
+            findings.to_string()
+        } else {
+            format!("Pelaksanaan Kunjungan Rumah (Home Visit) nomor {}", doc.document_number)
+        };
+        let hasil = if !agreement.is_empty() {
+            agreement.to_string()
+        } else {
+            "Kunjungan rumah terlaksana dan berita acara didokumentasikan.".to_string()
+        };
+        (
+            format!("Kunjungan Rumah (Home Visit) — {}", doc.document_number),
+            uraian,
+            hasil,
+        )
+    } else {
+        let desc = json_str(payload, "problemDescription");
+        let decision = json_str(payload, "jointDecision");
+        let uraian = if !desc.is_empty() {
+            desc.to_string()
+        } else {
+            format!("Pelaksanaan Konferensi Kasus nomor {}", doc.document_number)
+        };
+        let hasil = if !decision.is_empty() {
+            decision.to_string()
+        } else {
+            "Konferensi kasus terlaksana sesuai kode etik kerahasiaan BK.".to_string()
+        };
+        (
+            format!("Konferensi Kasus — {}", doc.document_number),
+            uraian,
+            hasil,
+        )
+    };
+
+    let bidang = infer_domain_from_text(&format!("{uraian} {hasil}"));
+    upsert_journal_source_on_conn(
+        conn,
+        JournalUpsert {
+            tanggal: &doc.event_date,
+            waktu_jp: &waktu_jp,
+            bidang_layanan: bidang,
+            komponen_layanan: "Layanan Responsif",
+            jenis_kegiatan: &jenis_kegiatan,
+            sasaran: &sasaran,
+            jumlah_peserta: 1,
+            jumlah_laki: l,
+            jumlah_perempuan: p,
+            uraian_kegiatan: &uraian,
+            hasil_tindak_lanjut: &hasil,
+            source_type: &doc.doc_type,
+            source_id: doc.id,
+        },
+    )
+}
+
+pub fn save_bk_case_document_on_conn(
+    conn: &Connection,
+    input: SaveBkCaseDocumentInput,
+) -> Result<SaveBkCaseDocumentResult, String> {
+    let norm_type = normalize_case_doc_type(&input.doc_type)?;
+    let event_date = if input.event_date.trim().is_empty() {
+        today_ymd_utc()
+    } else {
+        input.event_date.trim().to_string()
+    };
+    let payload_val: JsonValue = serde_json::from_str(&input.payload_json)
+        .map_err(|err| format!("Format payload_json dokumen tidak valid: {err}"))?;
+    if !payload_val.is_object() {
+        return Err("payload_json dokumen kasus harus berupa objek JSON.".to_string());
+    }
+
+    if let Some(sid) = input.student_id
+        && sid > 0
+    {
+        let exists: bool = conn
+            .query_row("SELECT COUNT(*) > 0 FROM students WHERE id = $1;", [sid], |r| r.get(0))
+            .unwrap_or(false);
+        if !exists {
+            return Err(format!("Siswa dengan ID #{sid} tidak ditemukan."));
+        }
+    }
+
+    let doc_number = match opt_trimmed(input.document_number) {
+        Some(num) => {
+            if case_document_number_exists(conn, &num, input.id)? {
+                return Err(format!(
+                    "Nomor dokumen '{num}' sudah digunakan. Gunakan nomor lain atau klik tombol nomor otomatis."
+                ));
+            }
+            num
+        }
+        None => generate_case_document_number_on_conn(conn, norm_type, Some(&event_date))?,
+    };
+
+    let student_id = input.student_id.filter(|&id| id > 0);
+    let student_label = if let Some(sid) = student_id {
+        conn.query_row(
+            "SELECT full_name || ' (' || class_name || ')' FROM students WHERE id = $1;",
+            [sid],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| json_str(&payload_val, "studentName").to_string())
+    } else {
+        json_str(&payload_val, "studentName").to_string()
+    };
+
+    let summary = if input.summary.trim().is_empty() {
+        derive_case_doc_summary(norm_type, &student_label, &payload_val)
+    } else {
+        input.summary.trim().to_string()
+    };
+
+    let doc_id = if let Some(existing_id) = input.id.filter(|&id| id > 0) {
+        let updated = conn
+            .execute(
+                "UPDATE bk_case_documents
+                 SET doc_type = $1,
+                     document_number = $2,
+                     student_id = $3,
+                     event_date = $4,
+                     event_time = $5,
+                     location = $6,
+                     payload_json = $7,
+                     summary = $8,
+                     updated_at = datetime('now')
+                 WHERE id = $9;",
+                params![
+                    norm_type,
+                    doc_number,
+                    student_id,
+                    event_date,
+                    input.event_time.trim(),
+                    input.location.trim(),
+                    input.payload_json,
+                    summary,
+                    existing_id,
+                ],
+            )
+            .map_err(|err| format!("Gagal memperbarui dokumen kasus POP BK: {err}"))?;
+        if updated == 0 {
+            return Err(format!("Dokumen kasus #{existing_id} tidak ditemukan."));
+        }
+        existing_id
+    } else {
+        conn.execute(
+            "INSERT INTO bk_case_documents (
+                doc_type, document_number, student_id, event_date, event_time,
+                location, payload_json, summary, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,datetime('now'));",
+            params![
+                norm_type,
+                doc_number,
+                student_id,
+                event_date,
+                input.event_time.trim(),
+                input.location.trim(),
+                input.payload_json,
+                summary,
+            ],
+        )
+        .map_err(|err| format!("Gagal menyimpan dokumen kasus POP BK: {err}"))?;
+        conn.last_insert_rowid()
+    };
+
+    let document = read_case_document_by_id(conn, doc_id)?;
+    let journal_entry = if input.sync_to_journal
+        && (norm_type == "home_visit" || norm_type == "case_conference")
+    {
+        Some(sync_case_doc_to_journal_on_conn(conn, &document, &payload_val)?)
+    } else {
+        None
+    };
+
+    Ok(SaveBkCaseDocumentResult {
+        document,
+        journal_entry,
+    })
+}
+
+pub fn save_bk_case_document(
+    db_state: &DbState,
+    input: SaveBkCaseDocumentInput,
+) -> Result<SaveBkCaseDocumentResult, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    save_bk_case_document_on_conn(conn, input)
+}
+
+pub fn delete_bk_case_document_on_conn(conn: &Connection, id: i64) -> Result<(), String> {
+    if id <= 0 {
+        return Err("ID dokumen kasus tidak valid.".to_string());
+    }
+    conn.execute("DELETE FROM bk_case_documents WHERE id = $1;", [id])
+        .map_err(|err| format!("Gagal menghapus dokumen kasus POP BK: {err}"))?;
+    Ok(())
+}
+
+pub fn delete_bk_case_document(db_state: &DbState, id: i64) -> Result<(), String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    delete_bk_case_document_on_conn(conn, id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2023,5 +2580,231 @@ mod tests {
         assert_eq!(name, "Nadia Diperbarui");
         assert_eq!(cls, "XI-A");
         assert_eq!(phone, "08123456");
+    }
+
+    #[test]
+    fn case_documents_crud_auto_numbering_anti_collision_and_journal_sync() {
+        let (_dir, state) = setup_unlocked("case_docs_pop");
+        let student_id = {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO school_settings (id, school_name, counselor_name, principal_name)
+                 VALUES (1, 'SMA Negeri 1 Merdeka', 'Ibu Ratna, S.Pd', 'Drs. Hendra')
+                 ON CONFLICT(id) DO UPDATE SET school_name = excluded.school_name;",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, gender, class_name, address, parent_name, status)
+                 VALUES ('0091234567', 'Budi Santoso', 'L', 'XI-B', 'Jl. Melati No. 12', 'Bapak Agus', 'active');",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        // a) Pembuatan ke-4 jenis dokumen POP BK + penomoran otomatis berurutan anti-bentrok
+        let hv1 = save_bk_case_document(
+            &state,
+            SaveBkCaseDocumentInput {
+                id: None,
+                doc_type: "home_visit".to_string(),
+                document_number: None,
+                student_id: Some(student_id),
+                event_date: "2026-12-07".to_string(),
+                event_time: "09.00 WIB".to_string(),
+                location: "Jl. Melati No. 12".to_string(),
+                payload_json: r#"{"studentName":"Budi Santoso","studentClass":"XI-B","purpose":"Konfirmasi ketidakhadiran 4 hari","familyEnvironmentFindings":"Orang tua bekerja shift malam","agreementPlan":"Pendampingan jadwal tidur & belajar"}"#.to_string(),
+                summary: "".to_string(),
+                sync_to_journal: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(hv1.document.document_number, "001/BK-HV/XII/2026");
+        let j1 = hv1.journal_entry.expect("Home Visit harus tersinkron ke Jurnal BK");
+        assert_eq!(j1.source_type, "home_visit");
+        assert_eq!(j1.source_id, Some(hv1.document.id));
+        assert_eq!(j1.jumlah_laki, 1);
+        assert_eq!(j1.jumlah_perempuan, 0);
+
+        // Simpan Home Visit ke-2 dengan nomor manual bentrok -> ditolak; dengan None -> 002
+        let dup_err = save_bk_case_document(
+            &state,
+            SaveBkCaseDocumentInput {
+                id: None,
+                doc_type: "home_visit".to_string(),
+                document_number: Some("001/BK-HV/XII/2026".to_string()),
+                student_id: Some(student_id),
+                event_date: "2026-12-08".to_string(),
+                event_time: "10.00 WIB".to_string(),
+                location: "Jl. Melati No. 12".to_string(),
+                payload_json: r#"{"purpose":"Kunjungan lanjutan"}"#.to_string(),
+                summary: "".to_string(),
+                sync_to_journal: false,
+            },
+        )
+        .unwrap_err();
+        assert!(dup_err.contains("sudah digunakan"));
+
+        // Simulasikan nomor 002 sudah dipakai manual, maka next_case_document_number loncat ke 003
+        let hv2_manual = save_bk_case_document(
+            &state,
+            SaveBkCaseDocumentInput {
+                id: None,
+                doc_type: "home_visit".to_string(),
+                document_number: Some("002/BK-HV/XII/2026".to_string()),
+                student_id: Some(student_id),
+                event_date: "2026-12-08".to_string(),
+                event_time: "10.00 WIB".to_string(),
+                location: "Jl. Melati No. 12".to_string(),
+                payload_json: r#"{"purpose":"Kunjungan lanjutan"}"#.to_string(),
+                summary: "".to_string(),
+                sync_to_journal: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(hv2_manual.document.document_number, "002/BK-HV/XII/2026");
+
+        let next_hv = next_case_document_number(
+            &state,
+            "home_visit".to_string(),
+            Some("2026-12-09".to_string()),
+        )
+        .unwrap();
+        assert_eq!(next_hv, "003/BK-HV/XII/2026");
+
+        let cc = save_bk_case_document(
+            &state,
+            SaveBkCaseDocumentInput {
+                id: None,
+                doc_type: "case_conference".to_string(),
+                document_number: None,
+                student_id: Some(student_id),
+                event_date: "2026-12-07".to_string(),
+                event_time: "13.00 WIB".to_string(),
+                location: "Ruang BK".to_string(),
+                payload_json: r#"{"studentName":"Budi Santoso","studentClass":"XI-B","chairperson":"Ibu Ratna, S.Pd","notetaker":"Pak Dimas","participants":[{"name":"Wali Kelas XI-B","role":"Wali Kelas"}],"problemDescription":"Penurunan kehadiran semester ganjil","participantInputs":"Perlu jadwal remedial","jointDecision":"Pendampingan terpadu wali kelas & orang tua"}"#.to_string(),
+                summary: "".to_string(),
+                sync_to_journal: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(cc.document.document_number, "001/BK-KK/XII/2026");
+        assert_eq!(cc.journal_entry.as_ref().unwrap().source_type, "case_conference");
+
+        let ic = save_bk_case_document(
+            &state,
+            SaveBkCaseDocumentInput {
+                id: None,
+                doc_type: "informed_consent".to_string(),
+                document_number: None,
+                student_id: Some(student_id),
+                event_date: "2026-12-07".to_string(),
+                event_time: "08.00 WIB".to_string(),
+                location: "Ruang BK".to_string(),
+                payload_json: r#"{"studentName":"Budi Santoso","parentName":"Bapak Agus","consentStatus":"Setuju"}"#.to_string(),
+                summary: "".to_string(),
+                sync_to_journal: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(ic.document.document_number, "001/BK-IC/XII/2026");
+        assert!(ic.journal_entry.is_none());
+
+        let rf = save_bk_case_document(
+            &state,
+            SaveBkCaseDocumentInput {
+                id: None,
+                doc_type: "referral".to_string(),
+                document_number: None,
+                student_id: Some(student_id),
+                event_date: "2026-12-07".to_string(),
+                event_time: "11.00 WIB".to_string(),
+                location: "RSUD / Psikolog Klinis".to_string(),
+                payload_json: r#"{"studentName":"Budi Santoso","targetAgency":"Psikolog Klinis","referralNeedDescription":"Asesmen psikologis lanjutan","parentConsentConfirmed":true}"#.to_string(),
+                summary: "".to_string(),
+                sync_to_journal: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rf.document.document_number, "001/BK-ATK/XII/2026");
+
+        // b) Pembaruan Home Visit + sinkronisasi ulang ke bk_journals TIDAK menduplikasi entri
+        let hv1_updated = save_bk_case_document(
+            &state,
+            SaveBkCaseDocumentInput {
+                id: Some(hv1.document.id),
+                doc_type: "home_visit".to_string(),
+                document_number: Some(hv1.document.document_number.clone()),
+                student_id: Some(student_id),
+                event_date: "2026-12-09".to_string(),
+                event_time: "09.30 WIB".to_string(),
+                location: "Jl. Melati No. 12".to_string(),
+                payload_json: r#"{"studentName":"Budi Santoso","studentClass":"XI-B","purpose":"Tindak lanjut kehadiran","agreementPlan":"Kesepakatan diperbarui dengan orang tua"}"#.to_string(),
+                summary: "".to_string(),
+                sync_to_journal: true,
+            },
+        )
+        .unwrap();
+        let j1_updated = hv1_updated.journal_entry.unwrap();
+        assert_eq!(j1_updated.id, j1.id);
+        assert_eq!(j1_updated.tanggal, "2026-12-09");
+        assert_eq!(j1_updated.hasil_tindak_lanjut, "Kesepakatan diperbarui dengan orang tua");
+
+        {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            let hv_journal_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bk_journals WHERE source_type = 'home_visit' AND source_id = $1;",
+                    [hv1.document.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(hv_journal_cnt, 1);
+        }
+
+        let all_docs = list_bk_case_documents(&state, None, Some(student_id)).unwrap();
+        assert_eq!(all_docs.len(), 5);
+    }
+
+    #[test]
+    fn rejects_case_document_commands_when_db_locked() {
+        let locked = DbState::new();
+        assert!(
+            list_bk_case_documents(&locked, None, None)
+                .unwrap_err()
+                .contains("terkunci")
+        );
+        assert!(
+            next_case_document_number(&locked, "home_visit".to_string(), None)
+                .unwrap_err()
+                .contains("terkunci")
+        );
+        assert!(
+            save_bk_case_document(
+                &locked,
+                SaveBkCaseDocumentInput {
+                    id: None,
+                    doc_type: "home_visit".to_string(),
+                    document_number: None,
+                    student_id: None,
+                    event_date: "2026-12-07".to_string(),
+                    event_time: "".to_string(),
+                    location: "".to_string(),
+                    payload_json: "{}".to_string(),
+                    summary: "".to_string(),
+                    sync_to_journal: false,
+                },
+            )
+            .unwrap_err()
+            .contains("terkunci")
+        );
+        assert!(
+            delete_bk_case_document(&locked, 1)
+                .unwrap_err()
+                .contains("terkunci")
+        );
     }
 }

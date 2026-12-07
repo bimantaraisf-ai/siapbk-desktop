@@ -6,8 +6,13 @@ import {
   Printer,
   RefreshCw,
   Save,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
+import {
+  CaseDocumentsPanel,
+  type PrefillCaseDocRequest,
+} from '../components/CaseDocumentsPanel';
 import {
   Card,
   EmptyState,
@@ -31,6 +36,7 @@ import {
 } from '../lib/bkLogic';
 import { saveBinaryFile } from '../lib/files';
 import type {
+  BkCaseDocument,
   GeneratedLetter,
   LetterContentPayload,
   OfficialLetterType,
@@ -40,11 +46,16 @@ import type {
 
 const todayIso = () => new Date().toISOString().slice(0, 10);
 
+type LettersTab = 'pop_bk' | 'general_letters';
+
 export function LettersPage({
   db,
   settings,
   students,
   generatedLetters,
+  caseDocuments,
+  prefillCaseDoc,
+  onClearPrefillCaseDoc,
   onReload,
   notify,
 }: {
@@ -52,9 +63,13 @@ export function LettersPage({
   settings: SchoolSettings;
   students: Student[];
   generatedLetters: GeneratedLetter[];
+  caseDocuments: BkCaseDocument[];
+  prefillCaseDoc?: PrefillCaseDocRequest | null;
+  onClearPrefillCaseDoc?: () => void;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
+  const [tab, setTab] = useState<LettersTab>('pop_bk');
   const [letterType, setLetterType] = useState<OfficialLetterType>('PANGGILAN_ORTU');
   const [studentId, setStudentId] = useState<number>(0);
   const [issueDate, setIssueDate] = useState(todayIso());
@@ -78,6 +93,10 @@ export function LettersPage({
   );
 
   const nextCounter = (settings.letter_counter ?? 0) + 1;
+
+  useEffect(() => {
+    if (prefillCaseDoc) setTab('pop_bk');
+  }, [prefillCaseDoc]);
 
   useEffect(() => {
     setLetterNumber(formatOfficialLetterNumber(nextCounter, letterType, issueDate));
@@ -143,15 +162,57 @@ export function LettersPage({
   return (
     <div className="space-y-6">
       <SectionHeader
-        title="Tata Persuratan Resmi BK Otomatis"
-        subtitle="Modul 6 — 6 jenis surat dinas ber-kop sekolah dengan nomor surat berurutan otomatis & ekspor Word/PDF."
+        title="Tata Persuratan & Dokumen Legalitas BK"
+        subtitle="Paket 4 Dokumen Wajib Kasus POP BK (Home Visit, Konferensi Kasus, Informed Consent, Referral) & Surat Dinas Resmi."
         actions={
           <StatusBadge tone="teal" icon={<FileSignature className="h-3 w-3" />}>
-            Nomor Terakhir: <strong className="tabular-nums">{settings.letter_counter}</strong>
+            Arsip POP BK: <strong className="tabular-nums">{caseDocuments.length}</strong> • Surat Umum:{' '}
+            <strong className="tabular-nums">{generatedLetters.length}</strong>
           </StatusBadge>
         }
       />
 
+      <nav aria-label="Submenu Persuratan BK" className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => setTab('pop_bk')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+            tab === 'pop_bk'
+              ? 'bg-[#0F766E] text-white shadow-xs'
+              : 'border border-[#E2E8F0] bg-white text-[#334155] hover:bg-slate-50'
+          }`}
+        >
+          <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>4 Dokumen Kasus & Legalitas POP BK ({caseDocuments.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('general_letters')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+            tab === 'general_letters'
+              ? 'bg-[#0F766E] text-white shadow-xs'
+              : 'border border-[#E2E8F0] bg-white text-[#334155] hover:bg-slate-50'
+          }`}
+        >
+          <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Surat Dinas Umum ({generatedLetters.length})</span>
+        </button>
+      </nav>
+
+      {tab === 'pop_bk' && (
+        <CaseDocumentsPanel
+          db={db}
+          settings={settings}
+          students={students}
+          caseDocuments={caseDocuments}
+          prefillCaseDoc={prefillCaseDoc}
+          onClearPrefill={onClearPrefillCaseDoc}
+          onReload={onReload}
+          notify={notify}
+        />
+      )}
+
+      {tab === 'general_letters' && (
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         {/* Form Generator */}
         <form onSubmit={handleSaveLetter} className="space-y-4 xl:col-span-5">
@@ -540,6 +601,7 @@ export function LettersPage({
           </Card>
         </div>
       </div>
+      )}
     </div>
   );
 }

@@ -63,6 +63,7 @@ import {
   listAkpdQuestions,
   listAkpdResponses,
   listBehaviorLogs,
+  listBkCaseDocuments,
   listBkEvaluations,
   listBkJournals,
   listCounselingRecords,
@@ -83,6 +84,7 @@ import { computeEarlyWarnings, isStudentActive } from './lib/bkLogic';
 import { BerandaPage } from './pages/BerandaPage';
 import type { PrefillRplRequest } from './pages/ProgramRplPage';
 import type { PrefillCounselingRequest } from './pages/ServicesCasesPage';
+import type { PrefillCaseDocRequest } from './components/CaseDocumentsPanel';
 
 const AboutPage = lazy(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
 const AssessmentsPage = lazy(() =>
@@ -116,6 +118,7 @@ import type {
   AkpdQuestionRow,
   AkpdResponse,
   BehaviorLog,
+  BkCaseDocument,
   BkEvaluationEntry,
   BkJournalEntry,
   CounselingRecord,
@@ -193,10 +196,12 @@ export function App() {
   const [homeVisits, setHomeVisits] = useState<HomeVisit[]>([]);
   const [guestBook, setGuestBook] = useState<GuestBookEntry[]>([]);
   const [generatedLetters, setGeneratedLetters] = useState<GeneratedLetter[]>([]);
+  const [caseDocuments, setCaseDocuments] = useState<BkCaseDocument[]>([]);
 
   const [selectedStudentId, setSelectedStudentId] = useState<number | null>(null);
   const [prefillRpl, setPrefillRpl] = useState<PrefillRplRequest | null>(null);
   const [prefillCounseling, setPrefillCounseling] = useState<PrefillCounselingRequest | null>(null);
+  const [prefillCaseDoc, setPrefillCaseDoc] = useState<PrefillCaseDocRequest | null>(null);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [aiDrawerMounted, setAiDrawerMounted] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<AvailableAppUpdate | null>(null);
@@ -248,6 +253,7 @@ export function App() {
       hvList,
       gbList,
       letterList,
+      caseDocList,
     ] = await Promise.all([
       getSchoolSettings(executor),
       listStudents(executor),
@@ -266,6 +272,7 @@ export function App() {
       listHomeVisits(executor),
       listGuestBook(executor),
       listGeneratedLetters(executor),
+      listBkCaseDocuments(executor),
     ]);
     if (reqId !== loadDataReqIdRef.current) return cfg;
     setSettings(cfg);
@@ -286,6 +293,7 @@ export function App() {
     setHomeVisits(hvList);
     setGuestBook(gbList);
     setGeneratedLetters(letterList);
+    setCaseDocuments(caseDocList);
     return cfg;
   }, []);
 
@@ -625,7 +633,7 @@ export function App() {
   return (
     <div className="flex min-h-screen bg-[#F8FAFC] text-[#0F172A]">
       {/* Sidebar Kiri (8 Menu Utama sesuai PRD §6) */}
-      <aside className="sticky top-0 flex h-screen w-64 shrink-0 flex-col border-r border-[#E2E8F0] bg-white">
+      <aside className="sticky top-0 flex h-screen w-64 shrink-0 flex-col border-r border-[#E2E8F0] bg-white print:hidden">
         <div className="flex items-center gap-3 border-b border-[#E2E8F0] px-4 py-4">
           {settings.logo_base64 ? (
             <img
@@ -965,6 +973,10 @@ export function App() {
               onSetSensitiveUnlocked={setSensitiveUnlocked}
               prefillCounseling={prefillCounseling}
               onClearPrefillCounseling={() => setPrefillCounseling(null)}
+              onCreateCaseDoc={(req) => {
+                setPrefillCaseDoc(req);
+                setActiveTab('persuratan');
+              }}
               onNavigate={setActiveTab}
               onReload={reloadAll}
               notify={notify}
@@ -977,6 +989,9 @@ export function App() {
               settings={settings}
               students={students}
               generatedLetters={generatedLetters}
+              caseDocuments={caseDocuments}
+              prefillCaseDoc={prefillCaseDoc}
+              onClearPrefillCaseDoc={() => setPrefillCaseDoc(null)}
               onReload={reloadAll}
               notify={notify}
             />

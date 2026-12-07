@@ -363,14 +363,20 @@ export function BkJournalPanel({
                             ? 'success'
                             : item.source_type === 'counseling'
                               ? 'warning'
-                              : 'neutral'
+                              : item.source_type === 'home_visit' || item.source_type === 'case_conference'
+                                ? 'teal'
+                                : 'neutral'
                         }
                       >
                         {item.source_type === 'rpl'
                           ? 'RPL'
                           : item.source_type === 'counseling'
                             ? 'Konseling'
-                            : 'Manual'}
+                            : item.source_type === 'home_visit'
+                              ? 'Home Visit'
+                              : item.source_type === 'case_conference'
+                                ? 'Konferensi Kasus'
+                                : 'Manual'}
                       </StatusBadge>
                     </td>
                     <td className="px-3 py-2.5 text-right whitespace-nowrap">

@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
-const CURRENT_DB_SCHEMA_VERSION: u32 = 9;
+const CURRENT_DB_SCHEMA_VERSION: u32 = 10;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 
 #[derive(Clone)]
@@ -424,7 +424,10 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_bk_evaluations_rpl ON bk_evaluations(rpl_id, tanggal_evaluasi);
          CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start_at);
          CREATE INDEX IF NOT EXISTS idx_calendar_events_source ON calendar_events(source_table, source_id);
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external_uid ON calendar_events(external_uid) WHERE trim(external_uid) <> '';",
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external_uid ON calendar_events(external_uid) WHERE trim(external_uid) <> '';
+         CREATE INDEX IF NOT EXISTS idx_bk_case_docs_type_date ON bk_case_documents(doc_type, event_date);
+         CREATE INDEX IF NOT EXISTS idx_bk_case_docs_student ON bk_case_documents(student_id, doc_type);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_case_docs_number ON bk_case_documents(document_number) WHERE trim(document_number) <> '';",
     )
     .map_err(|err| format!("Gagal membuat indeks skema database: {err}"))?;
     let current_ver: u32 = conn
@@ -1349,7 +1352,7 @@ fn bind_json_params(
     Ok(())
 }
 
-const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 19] = [
+const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 20] = [
     (
         "school_settings",
         &[
@@ -1495,6 +1498,13 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 19] = [
         &[
             "id", "letter_number", "letter_type", "student_id", "issue_date",
             "content_json", "synced_at", "updated_at",
+        ],
+    ),
+    (
+        "bk_case_documents",
+        &[
+            "id", "doc_type", "document_number", "student_id", "event_date",
+            "event_time", "location", "payload_json", "summary", "created_at", "updated_at",
         ],
     ),
     (
