@@ -50,6 +50,7 @@ import {
 import {
   buildDuplicateNameClassSet,
   formatStudentOptionLabel,
+  isStudentActive,
   resolveStudentMatch,
 } from '../lib/bkLogic';
 import { imageFileToPngDataUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
@@ -162,7 +163,7 @@ export function ServicesCasesPage({
   const [gbPurpose, setGbPurpose] = useState('');
   const [gbFollowUp, setGbFollowUp] = useState('');
 
-  const activeStudents = useMemo(() => students.filter((s) => s.status === 'Aktif'), [students]);
+  const activeStudents = useMemo(() => students.filter((s) => isStudentActive(s)), [students]);
   const studentById = useMemo(() => new Map(students.map((s) => [s.id, s])), [students]);
   const duplicateNameClassSet = useMemo(() => buildDuplicateNameClassSet(students), [students]);
   const classes = useMemo(

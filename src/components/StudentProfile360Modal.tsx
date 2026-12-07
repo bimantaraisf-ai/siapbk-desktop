@@ -10,8 +10,10 @@ import {
 import {
   analyzeSociometry,
   formatStudentReportWhatsApp,
+  getStudentStatusLabel,
   inferCohortYear,
   INTERVENTION_STATUS_OPTIONS,
+  isStudentActive,
   normalizeClassToken,
   normalizeInterventionStatus,
   normalizeStudentNameToken,
@@ -142,8 +144,8 @@ export function StudentProfile360Modal({
                   <h3 className="text-base font-bold text-[#0F172A]">{detail360.student.full_name}</h3>
                   <StatusBadge tone="teal">Kelas {detail360.student.class_name}</StatusBadge>
                   <StatusBadge tone="neutral">Angkatan {resolveStudentCohort(detail360.student)}</StatusBadge>
-                  <StatusBadge tone={detail360.student.status === 'Aktif' ? 'success' : 'neutral'}>
-                    {detail360.student.status}
+                  <StatusBadge tone={isStudentActive(detail360.student) ? 'success' : 'neutral'}>
+                    {getStudentStatusLabel(detail360.student)}
                   </StatusBadge>
                   {warningByStudent.get(detail360.student.id) && (
                     <StatusBadge

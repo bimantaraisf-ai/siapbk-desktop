@@ -3,6 +3,7 @@ import { isTauriRuntime, type SqlExecutor } from '../db/client';
 import {
   computeAkpdScores,
   inferCohortYear,
+  isStudentActive,
   normalizeClassToken,
   normalizeStudentNameToken,
   resolveStudentMatch,
@@ -81,6 +82,7 @@ export async function updateSchoolSettings(
       auto_lock_minutes = $14,
       confirm_student_delete = $15,
       hide_sidebar_donation = $16,
+      active_academic_year = $17,
       updated_at = datetime('now')
     WHERE id = 1;`,
     [
@@ -100,7 +102,20 @@ export async function updateSchoolSettings(
       data.auto_lock_minutes,
       data.confirm_student_delete ?? 1,
       data.hide_sidebar_donation ?? 0,
+      (data.active_academic_year ?? '').trim() || '2025/2026',
     ],
+  );
+}
+
+export async function updateActiveAcademicYear(
+  db: SqlExecutor,
+  academicYear: string,
+): Promise<void> {
+  const clean = academicYear.trim();
+  if (!clean) return;
+  await db.execute(
+    `UPDATE school_settings SET active_academic_year = $1, updated_at = datetime('now') WHERE id = 1;`,
+    [clean],
   );
 }
 
@@ -140,13 +155,17 @@ export async function saveStudent(
   const cleanClass = input.class_name.trim();
   const cleanGrade = input.grade_level.trim();
   const cohortYear = (input.cohort_year ?? '').trim() || inferCohortYear(cleanGrade, cleanClass);
+  const normStatus = isStudentActive(input) ? 'active' : 'alumni';
+  const gradYear =
+    normStatus === 'alumni' ? (input.graduation_year ?? '').trim() || cohortYear || null : null;
   if (input.id) {
     await db.execute(
       `UPDATE students SET
         nisn = $1, nis = $2, full_name = $3, gender = $4, class_name = $5, grade_level = $6,
         cohort_year = $7, birth_place_date = $8, address = $9, parent_name = $10, parent_phone = $11,
-        family_condition = $12, is_kip = $13, risk_flag = $14, status = $15, updated_at = datetime('now')
-      WHERE id = $16;`,
+        family_condition = $12, is_kip = $13, risk_flag = $14, status = $15, graduation_year = $16,
+        updated_at = datetime('now')
+      WHERE id = $17;`,
       [
         cleanNisn,
         cleanNis,
@@ -162,7 +181,8 @@ export async function saveStudent(
         input.family_condition.trim(),
         input.is_kip ? 1 : 0,
         input.risk_flag ? 1 : 0,
-        input.status,
+        normStatus,
+        gradYear,
         input.id,
       ],
     );
@@ -173,8 +193,8 @@ export async function saveStudent(
     `INSERT INTO students (
       nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
       birth_place_date, address, parent_name, parent_phone,
-      family_condition, is_kip, risk_flag, status, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,datetime('now'));`,
+      family_condition, is_kip, risk_flag, status, graduation_year, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,datetime('now'));`,
     [
       cleanNisn,
       cleanNis,
@@ -190,7 +210,8 @@ export async function saveStudent(
       input.family_condition.trim(),
       input.is_kip ? 1 : 0,
       input.risk_flag ? 1 : 0,
-      input.status,
+      normStatus,
+      gradYear,
     ],
   );
   return res.lastInsertId ?? 0;
@@ -314,21 +335,254 @@ export async function importStudentsBatch(
 export async function archiveCohortStudents(
   db: SqlExecutor,
   cohortYear: string,
-  targetStatus: 'Lulus' | 'Aktif' = 'Lulus',
+  targetStatus: 'alumni' | 'active' | 'Lulus' | 'Aktif' = 'alumni',
 ): Promise<number> {
+  const nextStatus =
+    targetStatus === 'Aktif' || targetStatus === 'active' ? 'active' : 'alumni';
   const all = await listStudents(db);
   const targets = all.filter((st) => {
     const cohort = (st.cohort_year ?? '').trim() || inferCohortYear(st.grade_level, st.class_name);
     if (cohort !== cohortYear) return false;
-    return targetStatus === 'Lulus' ? st.status === 'Aktif' : st.status === 'Lulus';
+    return nextStatus === 'alumni' ? isStudentActive(st) : !isStudentActive(st);
   });
   for (const st of targets) {
     await db.execute(
-      `UPDATE students SET status = $1, updated_at = datetime('now') WHERE id = $2;`,
-      [targetStatus, st.id],
+      `UPDATE students SET status = $1, graduation_year = $2, updated_at = datetime('now') WHERE id = $3;`,
+      [nextStatus, nextStatus === 'alumni' ? cohortYear : null, st.id],
     );
   }
   return targets.length;
+}
+
+export interface ClassPromotionPlanInput {
+  sourceClass: string;
+  action: 'promote' | 'graduate' | 'keep';
+  targetClass?: string;
+  targetGradeLevel?: string;
+  graduationYear?: string;
+  excludedStudentIds?: number[];
+}
+
+export interface BulkPromotionResult {
+  promotedCount: number;
+  graduatedCount: number;
+  retainedCount: number;
+  activeAcademicYear?: string | null;
+}
+
+export async function promoteAndGraduateStudents(
+  db: SqlExecutor,
+  input: {
+    newAcademicYear?: string;
+    plans: ClassPromotionPlanInput[];
+  },
+): Promise<BulkPromotionResult> {
+  if (isTauriRuntime()) {
+    return invoke<BulkPromotionResult>('students_promote_and_graduate', { input });
+  }
+
+  const allStudents = await listStudents(db);
+  const resolved: Array<{
+    plan: ClassPromotionPlanInput;
+    targetIds: Student[];
+    retainedCount: number;
+  }> = [];
+
+  for (const plan of input.plans) {
+    const src = plan.sourceClass.trim().toLowerCase();
+    if (!src) continue;
+    const activeInClass = allStudents.filter(
+      (s) => isStudentActive(s) && s.class_name.trim().toLowerCase() === src,
+    );
+    const excluded = new Set(plan.excludedStudentIds ?? []);
+    if (plan.action === 'keep') {
+      resolved.push({ plan, targetIds: [], retainedCount: activeInClass.length });
+    } else {
+      const targets = activeInClass.filter((s) => !excluded.has(s.id));
+      resolved.push({
+        plan,
+        targetIds: targets,
+        retainedCount: activeInClass.length - targets.length,
+      });
+    }
+  }
+
+  let promotedCount = 0;
+  let graduatedCount = 0;
+  let retainedCount = 0;
+
+  for (const item of resolved) {
+    retainedCount += item.retainedCount;
+    if (item.plan.action === 'promote') {
+      const targetClass = (item.plan.targetClass ?? '').trim();
+      const targetGrade = (item.plan.targetGradeLevel ?? '').trim();
+      if (!targetClass) {
+        throw new Error(`Rombel tujuan wajib diisi untuk ${item.plan.sourceClass}.`);
+      }
+      for (const st of item.targetIds) {
+        await db.execute(
+          `UPDATE students SET class_name = $1, grade_level = $2, status = $3, graduation_year = $4, updated_at = datetime('now') WHERE id = $5;`,
+          [targetClass, targetGrade || st.grade_level, 'active', null, st.id],
+        );
+      }
+      promotedCount += item.targetIds.length;
+    } else if (item.plan.action === 'graduate') {
+      const gradYear = (item.plan.graduationYear ?? '').trim();
+      if (!gradYear) {
+        throw new Error(`Tahun lulus wajib diisi untuk ${item.plan.sourceClass}.`);
+      }
+      for (const st of item.targetIds) {
+        await db.execute(
+          `UPDATE students SET status = $1, graduation_year = $2, updated_at = datetime('now') WHERE id = $3;`,
+          ['alumni', gradYear, st.id],
+        );
+      }
+      graduatedCount += item.targetIds.length;
+    }
+  }
+
+  const nextYear = (input.newAcademicYear ?? '').trim();
+  if (nextYear) {
+    await updateActiveAcademicYear(db, nextYear);
+  }
+
+  return {
+    promotedCount,
+    graduatedCount,
+    retainedCount,
+    activeAcademicYear: nextYear || null,
+  };
+}
+
+export interface DapodikUpsertPreview {
+  newRows: Array<Omit<Student, 'id' | 'created_at' | 'updated_at'>>;
+  updateMatches: Array<{
+    incoming: Omit<Student, 'id' | 'created_at' | 'updated_at'>;
+    existing: Student;
+  }>;
+}
+
+export interface DapodikUpsertResult {
+  insertedCount: number;
+  updatedCount: number;
+  totalProcessed: number;
+}
+
+export function buildDapodikImportPreview(
+  existingStudents: Student[],
+  parsedRows: Array<Omit<Student, 'id' | 'created_at' | 'updated_at'>>,
+): DapodikUpsertPreview {
+  const byNisn = new Map<string, Student>();
+  for (const st of existingStudents) {
+    const key = st.nisn.trim();
+    if (!key) continue;
+    const prev = byNisn.get(key);
+    if (!prev || (isStudentActive(st) && !isStudentActive(prev))) {
+      byNisn.set(key, st);
+    }
+  }
+
+  const newRows: Array<Omit<Student, 'id' | 'created_at' | 'updated_at'>> = [];
+  const updateMatches: DapodikUpsertPreview['updateMatches'] = [];
+  const seenNisn = new Set<string>();
+
+  for (const row of parsedRows) {
+    const key = row.nisn.trim();
+    if (key && byNisn.has(key)) {
+      updateMatches.push({ incoming: row, existing: byNisn.get(key)! });
+      seenNisn.add(key);
+    } else if (key && seenNisn.has(key)) {
+      // Duplicate NISN inside the same file updates the newly created row cleanly.
+      continue;
+    } else {
+      newRows.push(row);
+      if (key) seenNisn.add(key);
+    }
+  }
+  return { newRows, updateMatches };
+}
+
+export async function upsertStudentsDapodik(
+  db: SqlExecutor,
+  rows: Array<Omit<Student, 'id' | 'created_at' | 'updated_at'>>,
+): Promise<DapodikUpsertResult> {
+  if (isTauriRuntime()) {
+    return invoke<DapodikUpsertResult>('students_upsert_dapodik', {
+      rows: rows.map((r) => ({
+        nisn: r.nisn ?? '',
+        nis: r.nis ?? '',
+        fullName: r.full_name,
+        gender: r.gender ?? 'L',
+        className: r.class_name,
+        gradeLevel: r.grade_level ?? '',
+        cohortYear: r.cohort_year ?? '',
+        birthPlaceDate: r.birth_place_date ?? '',
+        address: r.address ?? '',
+        parentName: r.parent_name ?? '',
+        parentPhone: r.parent_phone ?? '',
+        familyCondition: r.family_condition ?? '',
+        isKip: r.is_kip ?? 0,
+        riskFlag: r.risk_flag ?? 0,
+      })),
+    });
+  }
+
+  const working = await listStudents(db);
+  let insertedCount = 0;
+  let updatedCount = 0;
+
+  for (const row of rows) {
+    const fullName = row.full_name.trim();
+    const className = row.class_name.trim();
+    if (!fullName || !className) continue;
+    const nisn = row.nisn.trim();
+    const existing = nisn
+      ? working.find((s) => s.nisn.trim() === nisn)
+      : undefined;
+
+    if (existing) {
+      const merged: Omit<Student, 'id' | 'created_at' | 'updated_at'> & { id: number } = {
+        id: existing.id,
+        nisn,
+        nis: (row.nis ?? '').trim() || existing.nis || '',
+        full_name: fullName,
+        gender: row.gender === 'P' ? 'P' : 'L',
+        class_name: className,
+        grade_level: row.grade_level.trim() || existing.grade_level,
+        cohort_year: (row.cohort_year ?? '').trim() || existing.cohort_year || '',
+        birth_place_date: row.birth_place_date.trim() || existing.birth_place_date,
+        address: row.address.trim() || existing.address,
+        parent_name: row.parent_name.trim() || existing.parent_name,
+        parent_phone: row.parent_phone.trim() || existing.parent_phone,
+        family_condition: row.family_condition.trim() || existing.family_condition,
+        is_kip: row.is_kip || existing.is_kip,
+        risk_flag: row.risk_flag || existing.risk_flag,
+        status: 'active',
+        graduation_year: null,
+      };
+      await saveStudent(db, merged);
+      const idx = working.findIndex((s) => s.id === existing.id);
+      if (idx >= 0) working[idx] = { ...existing, ...merged };
+      updatedCount += 1;
+    } else {
+      const newId = await saveStudent(db, {
+        ...row,
+        nisn,
+        full_name: fullName,
+        class_name: className,
+        status: 'active',
+        graduation_year: null,
+      });
+      working.push({ ...row, id: newId, nisn, full_name: fullName, class_name: className, status: 'active', graduation_year: null });
+      insertedCount += 1;
+    }
+  }
+
+  return {
+    insertedCount,
+    updatedCount,
+    totalProcessed: insertedCount + updatedCount,
+  };
 }
 
 export async function deleteStudent(db: SqlExecutor, studentId: number): Promise<void> {
@@ -1071,7 +1325,7 @@ export async function markRplRealizedAndSyncJournal(
   );
 
   const students = await listStudents(db);
-  const active = students.filter((s) => s.status === 'Aktif');
+  const active = students.filter((s) => isStudentActive(s));
   const cls = rpl.target_class.trim();
   const matched =
     !cls || cls.toLowerCase() === 'semua kelas'
@@ -1757,13 +2011,13 @@ const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<s
     'phone_email', 'logo_base64', 'principal_name', 'principal_nip', 'coordinator_name',
     'counselor_name', 'counselor_nip', 'counselors_json', 'pin_hash',
     'auto_lock_minutes', 'letter_counter', 'confirm_student_delete',
-    'hide_sidebar_donation', 'updated_at',
+    'hide_sidebar_donation', 'active_academic_year', 'updated_at',
   ]),
   students: new Set([
     'id', 'nisn', 'nis', 'full_name', 'gender', 'class_name', 'grade_level',
     'cohort_year', 'birth_place_date', 'address', 'parent_name', 'parent_phone',
-    'family_condition', 'is_kip', 'risk_flag', 'status', 'intervention_status',
-    'intervention_updated_at', 'synced_at', 'created_at', 'updated_at',
+    'family_condition', 'is_kip', 'risk_flag', 'status', 'graduation_year',
+    'intervention_status', 'intervention_updated_at', 'synced_at', 'created_at', 'updated_at',
   ]),
   akpd_questions: new Set([
     'id', 'package_key', 'level', 'grade_level', 'domain', 'item_number',

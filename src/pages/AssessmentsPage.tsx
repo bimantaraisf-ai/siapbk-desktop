@@ -59,6 +59,7 @@ import {
   formatAkpdAffectedLabel,
   formatAkpdPopWeightLabel,
   formatStudentOptionLabel,
+  isStudentActive,
   normalizeClassToken,
   normalizeInterventionStatus,
   normalizeStudentNameToken,
@@ -160,7 +161,7 @@ export function AssessmentsPage({
     duplicateNameClassNames: string[];
   } | null>(null);
 
-  const activeStudents = useMemo(() => students.filter((s) => s.status === 'Aktif'), [students]);
+  const activeStudents = useMemo(() => students.filter((s) => isStudentActive(s)), [students]);
   const duplicateNameClassSet = useMemo(
     () => buildDuplicateNameClassSet(activeStudents),
     [activeStudents],

@@ -49,6 +49,7 @@ import {
   generateProtaPromes,
   generateRplDraft,
   inferCohortYear,
+  isStudentActive,
   parseDimensiProfilLulusan,
   type ProtaPromesEntry,
 } from '../lib/bkLogic';
@@ -212,7 +213,7 @@ export function ProgramRplPage({
   const [syncingJournal, setSyncingJournal] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<RplDocument | null>(null);
 
-  const activeStudents = useMemo(() => students.filter((s) => s.status === 'Aktif'), [students]);
+  const activeStudents = useMemo(() => students.filter((s) => isStudentActive(s)), [students]);
 
   const cohorts = useMemo(() => {
     return Array.from(new Set(activeStudents.map((s) => getStudentCohort(s)))).sort((a, b) =>

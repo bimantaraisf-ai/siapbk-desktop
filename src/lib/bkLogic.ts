@@ -63,8 +63,76 @@ export function normalizeInterventionStatus(raw?: string | null): StudentInterve
   return 'none';
 }
 
+export function isStudentActive(
+  student: Pick<Student, 'status'> | { status?: string | null },
+): boolean {
+  const s = String(student.status ?? '').trim().toLowerCase();
+  return s === 'active' || s === 'aktif' || s === '';
+}
+
+export function getStudentStatusLabel(
+  student: Pick<Student, 'status' | 'graduation_year'>,
+): string {
+  if (isStudentActive(student)) return 'Aktif';
+  const gy = (student.graduation_year ?? '').trim();
+  return gy ? `Alumni ${gy}` : 'Alumni';
+}
+
+export function suggestNextGradeAndClass(
+  className: string,
+  gradeLevel?: string,
+): { nextClass: string; nextGrade: string; isTerminalGrade: boolean } {
+  const rawClass = className.trim();
+  const rawGrade = (gradeLevel ?? '').trim().toUpperCase();
+
+  // Roman numerals (SMA: XII/XI/X, SMP: IX/VIII/VII, SD: VI/V/IV/III/II/I)
+  const romanMatch = rawClass.match(/^(XII|XI|X|VIII|VII|IX|VI|IV|V|III|II|I)(.*)$/i);
+  if (romanMatch) {
+    const cur = romanMatch[1].toUpperCase();
+    const rest = romanMatch[2] ?? '';
+    const romanNext: Record<string, string | null> = {
+      I: 'II',
+      II: 'III',
+      III: 'IV',
+      IV: 'V',
+      V: 'VI',
+      VI: null,
+      VII: 'VIII',
+      VIII: 'IX',
+      IX: null,
+      X: 'XI',
+      XI: 'XII',
+      XII: null,
+    };
+    const next = romanNext[cur];
+    if (!next) {
+      return { nextClass: rawClass, nextGrade: cur, isTerminalGrade: true };
+    }
+    return { nextClass: `${next}${rest}`, nextGrade: next, isTerminalGrade: false };
+  }
+
+  // Numeric grades (12..1)
+  const numMatch = rawClass.match(/^(12|11|10|[1-9])(.*)$/);
+  if (numMatch) {
+    const curNum = Number(numMatch[1]);
+    const rest = numMatch[2] ?? '';
+    if (curNum === 6 || curNum === 9 || curNum === 12) {
+      return { nextClass: rawClass, nextGrade: String(curNum), isTerminalGrade: true };
+    }
+    const next = String(curNum + 1);
+    return { nextClass: `${next}${rest}`, nextGrade: next, isTerminalGrade: false };
+  }
+
+  const terminalGrades = new Set(['6', '9', '12', 'VI', 'IX', 'XII']);
+  return {
+    nextClass: rawClass,
+    nextGrade: rawGrade,
+    isTerminalGrade: terminalGrades.has(rawGrade),
+  };
+}
+
 export function getVisibleStudentBadges(
-  student: Pick<Student, 'status' | 'is_kip' | 'intervention_status'>,
+  student: Pick<Student, 'status' | 'graduation_year' | 'is_kip' | 'intervention_status'>,
   warning?: Pick<EarlyWarningItem, 'severity'>,
 ): Array<{
   kind: 'status' | 'ews' | 'intervention' | 'kip';
@@ -78,8 +146,8 @@ export function getVisibleStudentBadges(
   }> = [
     {
       kind: 'status',
-      label: student.status,
-      tone: student.status === 'Aktif' ? 'success' : 'neutral',
+      label: getStudentStatusLabel(student),
+      tone: isStudentActive(student) ? 'success' : 'neutral',
     },
   ];
   if (warning) {
@@ -946,7 +1014,9 @@ export function computeEarlyWarnings(input: {
 
   const socStatusByStudent = new Map<number, SociometryCategory>();
   for (const [className, session] of latestSocByClass.entries()) {
-    const classStudents = input.students.filter((st) => st.class_name === className && st.status === 'Aktif');
+    const classStudents = input.students.filter(
+      (st) => st.class_name === className && isStudentActive(st),
+    );
     if (classStudents.length === 0) continue;
     let parsed: SociometryChoice[] = [];
     try {
@@ -976,7 +1046,7 @@ export function computeEarlyWarnings(input: {
 
   const warnings: EarlyWarningItem[] = [];
   for (const student of input.students) {
-    if (student.status !== 'Aktif') continue;
+    if (!isStudentActive(student)) continue;
     const reasons: string[] = [];
     let severity: 'high' | 'medium' = 'medium';
 
@@ -1632,7 +1702,7 @@ export function aggregateServiceActivityReport(input: {
 
   const seenRpl = new Set<number>();
   const seenCounseling = new Set<number>();
-  const activeStudents = input.students.filter((s) => s.status === 'Aktif');
+  const activeStudents = input.students.filter((s) => isStudentActive(s));
   const studentById = new Map(input.students.map((s) => [s.id, s]));
 
   const countClassGender = (targetClass: string): [number, number] => {

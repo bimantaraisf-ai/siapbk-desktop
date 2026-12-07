@@ -566,9 +566,9 @@ fn tool_get_app_summary(conn: &Connection) -> Result<JsonValue, String> {
         conn.query_row(
             "SELECT
                 COUNT(*),
-                COALESCE(SUM(CASE WHEN status = 'Aktif' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN risk_flag <> 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN intervention_status = 'in_progress' THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN lower(trim(status)) IN ('active', 'aktif') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN lower(trim(status)) IN ('active', 'aktif') AND risk_flag <> 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN lower(trim(status)) IN ('active', 'aktif') AND intervention_status = 'in_progress' THEN 1 ELSE 0 END), 0)
              FROM students;",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -663,7 +663,7 @@ fn tool_search_students(conn: &Connection, args: &JsonValue) -> Result<JsonValue
             .prepare(
                 "SELECT id, nisn, full_name, class_name, status, risk_flag, intervention_status
                  FROM students
-                 ORDER BY CASE WHEN status = 'Aktif' THEN 0 ELSE 1 END, class_name ASC, full_name ASC
+                 ORDER BY CASE WHEN lower(trim(status)) IN ('active', 'aktif') THEN 0 ELSE 1 END, class_name ASC, full_name ASC
                  LIMIT $1;",
             )
             .map_err(|err| format!("Gagal mencari siswa: {err}"))?;
@@ -1555,7 +1555,7 @@ fn find_matching_students(conn: &Connection, prompt_lower: &str) -> Vec<StudentC
     let Ok(mut stmt) = conn.prepare(
         "SELECT id, nisn, full_name, class_name, status, risk_flag, intervention_status
          FROM students
-         ORDER BY CASE WHEN status = 'Aktif' THEN 0 ELSE 1 END, class_name ASC, full_name ASC;",
+         ORDER BY CASE WHEN lower(trim(status)) IN ('active', 'aktif') THEN 0 ELSE 1 END, class_name ASC, full_name ASC;",
     ) else {
         return Vec::new();
     };
@@ -1853,6 +1853,11 @@ pub(crate) fn build_grounded_context_block(
             if selected.len() >= 10 {
                 break;
             }
+            let is_active = row.status.trim().eq_ignore_ascii_case("active")
+                || row.status.trim().eq_ignore_ascii_case("aktif");
+            if !is_active && row.match_score < 15 {
+                continue;
+            }
             if has_student_name_match && !wants_students_kw && row.match_score < 15 {
                 continue;
             }
@@ -1864,9 +1869,9 @@ pub(crate) fn build_grounded_context_block(
         let (total_active, total_risk, total_in_progress): (i64, i64, i64) = conn
             .query_row(
                 "SELECT
-                    COALESCE(SUM(CASE WHEN status = 'Aktif' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN risk_flag <> 0 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN intervention_status = 'in_progress' THEN 1 ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN lower(trim(status)) IN ('active', 'aktif') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN lower(trim(status)) IN ('active', 'aktif') AND risk_flag <> 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN lower(trim(status)) IN ('active', 'aktif') AND intervention_status = 'in_progress' THEN 1 ELSE 0 END), 0)
                  FROM students;",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

@@ -48,6 +48,7 @@ import {
 import { createBrowserLocalDb, formatInvokeError, type SqlExecutor } from '../src/lib/db.ts';
 import {
   archiveCohortStudents,
+  buildDapodikImportPreview,
   createGeneratedLetter,
   createSociometrySession,
   createStudentInboxItem,
@@ -74,6 +75,7 @@ import {
   listStudentInbox,
   listStudents,
   markRplRealizedAndSyncJournal,
+  promoteAndGraduateStudents,
   restoreAllTables,
   saveAkpdResponse,
   saveBehaviorLog,
@@ -86,11 +88,13 @@ import {
   saveRplDocument,
   saveStudent,
   syncCounselingToJournal,
+  updateActiveAcademicYear,
   updateConfirmStudentDeletePref,
   updateHideDonationPref,
   updateSchoolSettings,
   updateStudentInboxStatus,
   updateStudentInterventionStatus,
+  upsertStudentsDapodik,
   type BackupSnapshot,
 } from '../src/db/queries.ts';
 import { seedDatabase } from '../src/db/seed.ts';
@@ -113,11 +117,13 @@ import {
   generateRplDraft,
   getVisibleStudentBadges,
   inferCohortYear,
+  isStudentActive,
   resolveStudentMatch,
   scoreAumPtsdlAssessment,
   scoreDcmAssessment,
   scoreRiasecAssessment,
   scoreVakAssessment,
+  suggestNextGradeAndClass,
   summarizeStudentAkpdResponse,
   validateSociometryChoice,
   analyzeAkpdDashboard,
@@ -146,6 +152,7 @@ import {
   formatExcelDateOrText,
   parseAkpdSpreadsheet,
   parseCustomInstrumentSpreadsheet,
+  parseDapodikStudentsWithPreview,
   parseInboxSpreadsheet,
   parseOtherAssessmentResultsSpreadsheet,
   parseStudentsSpreadsheet,
@@ -1115,18 +1122,18 @@ test('Angkatan, Riwayat Angkatan, Profil 360° lengkap, Laporan PDF/WA & prefere
       status: 'Aktif',
     });
 
-    // Arsipkan Angkatan 2024 -> Lulus, tidak mengganggu siswa Angkatan 2026
+    // Arsipkan Angkatan 2024 -> alumni, tidak mengganggu siswa Angkatan 2026
     const moved = await archiveCohortStudents(db, '2024', 'Lulus');
     assert.equal(moved, 1);
     let all = await listStudents(db);
-    assert.equal(all.find((s) => s.id === id24)?.status, 'Lulus');
-    assert.equal(all.find((s) => s.id === id26)?.status, 'Aktif');
+    assert.equal(all.find((s) => s.id === id24)?.status, 'alumni');
+    assert.equal(isStudentActive(all.find((s) => s.id === id26)!), true);
 
-    // Pulihkan kembali ke Aktif
+    // Pulihkan kembali ke active
     const restored = await archiveCohortStudents(db, '2024', 'Aktif');
     assert.equal(restored, 1);
     all = await listStudents(db);
-    assert.equal(all.find((s) => s.id === id24)?.status, 'Aktif');
+    assert.equal(all.find((s) => s.id === id24)?.status, 'active');
 
     // Isi rekam lengkap 360° (surat panggilan, tamu, konseling, AKPD)
     await createGeneratedLetter(db, {
@@ -2543,4 +2550,139 @@ test('RPL Deep Learning, auto-sync Jurnal BK anti-duplikat, Laporan Kegiatan Pel
   for (const bytes of [rplPdf, rplDocx, journalPdf, journalDocx, svcPdf, svcDocx, evalPdf, evalDocx]) {
     assert.ok(bytes.length > 100);
   }
+});
+
+test('smart dapodik import, academic year, promotion wizard, and alumni isolation work end-to-end', async () => {
+  const { db } = createSqliteTestExecutor();
+  await seedDatabase(db);
+  await updateActiveAcademicYear(db, '2025/2026');
+  const settings = await getSchoolSettings(db);
+  assert.equal(settings.active_academic_year, '2025/2026');
+
+  // Test suggestNextGradeAndClass
+  assert.deepEqual(suggestNextGradeAndClass('X-A', 'X'), {
+    nextClass: 'XI-A',
+    nextGrade: 'XI',
+    isTerminalGrade: false,
+  });
+  assert.deepEqual(suggestNextGradeAndClass('7A', '7'), {
+    nextClass: '8A',
+    nextGrade: '8',
+    isTerminalGrade: false,
+  });
+  assert.equal(suggestNextGradeAndClass('XII-A', 'XII').isTerminalGrade, true);
+
+  // Seed one existing student matched later by NISN
+  const nadiaId = await saveStudent(db, {
+    nisn: '0089001122',
+    nis: '2401',
+    full_name: 'Nadia Lama',
+    gender: 'P',
+    class_name: 'X-A',
+    grade_level: 'X',
+    cohort_year: '2026',
+    birth_place_date: '',
+    address: '',
+    parent_name: '',
+    parent_phone: '0811111111',
+    family_condition: '',
+    is_kip: 0,
+    risk_flag: 1,
+    status: 'active',
+    graduation_year: null,
+  });
+
+  // Excel with 4 kop rows before real Dapodik headers on row 5
+  const dapodikBytes = await buildTestXlsx([
+    ['DAFTAR PESERTA DIDIK'],
+    ['SMA NEGERI 1 NUSANTARA'],
+    ['TAHUN PELAJARAN 2025/2026'],
+    [''],
+    ['No', 'Nama Lengkap', 'NISN', 'NIPD', 'JK', 'Tempat Lahir', 'Tanggal Lahir', 'Rombel Saat Ini', 'Nama Ayah', 'Telepon'],
+    [1, 'Nadia Dapodik', '0089001122', '2401', 'P', 'Sleman', '2009-04-12', 'XI-A', 'Pak Budi', ''],
+    [2, 'Raka Siswa Baru', '0089009999', '2402', 'L', 'Yogyakarta', '2009-08-19', 'XII-A', 'Ibu Siti', '0812999888'],
+    [3, 'Siswa Tanpa Kelas', '0089007777', '2403', 'L', 'Bantul', '2009-01-01', '', 'Pak Agus', ''],
+  ]);
+
+  const parsed = await parseDapodikStudentsWithPreview(dapodikBytes);
+  assert.equal(parsed.headerRowNumber, 5);
+  assert.equal(parsed.rows.length, 2);
+  assert.equal(parsed.skippedRows.length, 1);
+  assert.equal(parsed.skippedRows[0].rowNumber, 8);
+
+  const preview = buildDapodikImportPreview(await listStudents(db), parsed.rows);
+  assert.equal(preview.newRows.length, 1);
+  assert.equal(preview.updateMatches.length, 1);
+
+  const upsertRes = await upsertStudentsDapodik(db, parsed.rows);
+  assert.equal(upsertRes.insertedCount, 1);
+  assert.equal(upsertRes.updatedCount, 1);
+
+  const afterImport = await listStudents(db);
+  assert.equal(afterImport.length, 2);
+  const nadiaUpdated = afterImport.find((s) => s.id === nadiaId)!;
+  assert.equal(nadiaUpdated.class_name, 'XI-A');
+  assert.equal(nadiaUpdated.parent_phone, '0811111111');
+  const raka = afterImport.find((s) => s.nisn === '0089009999')!;
+
+  // Add counseling record to Raka before graduation
+  await saveCounselingRecord(db, {
+    student_id: raka.id,
+    session_date: '2026-04-02',
+    session_number: 1,
+    service_type: 'Individu',
+    referral_source: 'Mandiri',
+    symptoms: '',
+    diagnosis: '',
+    counseling_approach: 'SFBC',
+    summary: 'Perencanaan studi lanjut',
+    follow_up_plan: 'Pantau pendaftaran kuliah',
+    next_session_date: '',
+  });
+
+  // Promote Nadia XI-A -> XII-A, graduate Raka XII-A -> Alumni 2026
+  const promo = await promoteAndGraduateStudents(db, {
+    newAcademicYear: '2026/2027',
+    plans: [
+      {
+        sourceClass: 'XI-A',
+        action: 'promote',
+        targetClass: 'XII-A',
+        targetGradeLevel: 'XII',
+        excludedStudentIds: [],
+      },
+      {
+        sourceClass: 'XII-A',
+        action: 'graduate',
+        graduationYear: '2026',
+        excludedStudentIds: [],
+      },
+    ],
+  });
+  assert.equal(promo.promotedCount, 1);
+  assert.equal(promo.graduatedCount, 1);
+  assert.equal((await getSchoolSettings(db)).active_academic_year, '2026/2027');
+
+  const finalStudents = await listStudents(db);
+  const activeOnly = finalStudents.filter((s) => isStudentActive(s));
+  assert.equal(activeOnly.length, 1);
+  assert.equal(activeOnly[0].id, nadiaId);
+
+  const rakaAlumni = finalStudents.find((s) => s.id === raka.id)!;
+  assert.equal(rakaAlumni.status, 'alumni');
+  assert.equal(rakaAlumni.graduation_year, '2026');
+
+  // Alumni excluded from Early Warning even if risk_flag or counseling exists
+  const ews = computeEarlyWarnings({
+    students: finalStudents,
+    akpdResponses: [],
+    akpdQuestions: [],
+    sociometrySessions: [],
+  });
+  assert.equal(ews.every((w) => w.student.id !== raka.id), true);
+
+  // Alumni counseling history remains completely accessible on 360 profile
+  const raka360 = await getStudent360Detail(db, raka.id);
+  assert.equal(raka360.counselingRecords.length, 1);
+  assert.equal(raka360.counselingRecords[0].summary, 'Perencanaan studi lanjut');
 });

@@ -1817,7 +1817,7 @@ fn apply_sync_delta_to_conn(
                         inc.family_condition.trim(),
                         inc.is_kip,
                         inc.risk_flag,
-                        if inc.status.trim().is_empty() { "Aktif" } else { inc.status.trim() },
+                        if inc.status.trim().is_empty() { "active" } else { inc.status.trim() },
                         norm_intv(&inc.intervention_status),
                         norm_sync_ts(&inc.intervention_updated_at),
                         inc_ts,
@@ -2721,7 +2721,7 @@ fn query_active_students(
 ) -> Result<(Vec<String>, Vec<PortalStudentDto>), String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, nisn, nis, full_name, class_name FROM students WHERE status = 'Aktif' ORDER BY class_name ASC, full_name ASC;",
+            "SELECT id, nisn, nis, full_name, class_name FROM students WHERE lower(trim(status)) IN ('active', 'aktif') ORDER BY class_name ASC, full_name ASC;",
         )
         .map_err(|_| "Gagal membaca daftar siswa aktif.".to_string())?;
 
@@ -2833,7 +2833,7 @@ fn save_decrypted_submission(
 
     let (student_name, student_class): (String, String) = conn
         .query_row(
-            "SELECT full_name, class_name FROM students WHERE id = ?1 AND status = 'Aktif' LIMIT 1;",
+            "SELECT full_name, class_name FROM students WHERE id = ?1 AND lower(trim(status)) IN ('active', 'aktif') LIMIT 1;",
             params![sub.student_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -2906,7 +2906,7 @@ fn save_decrypted_submission(
             }
 
             let mut stmt = conn
-                .prepare("SELECT id FROM students WHERE status = 'Aktif' AND class_name = ?1;")
+                .prepare("SELECT id FROM students WHERE lower(trim(status)) IN ('active', 'aktif') AND class_name = ?1;")
                 .map_err(|_| "Gagal memuat daftar teman sekelas.".to_string())?;
             let class_ids: HashSet<i64> = stmt
                 .query_map([&session.target_class], |r| r.get::<_, i64>(0))

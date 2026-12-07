@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { CheckCircle2, Lock, Monitor, ShieldCheck } from 'lucide-react';
 import { Modal, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
-import { buildDuplicateNameClassSet, formatStudentOptionLabel } from '../lib/bkLogic';
+import { buildDuplicateNameClassSet, formatStudentOptionLabel, isStudentActive } from '../lib/bkLogic';
 import { verifyPin } from '../lib/security';
 import type { AkpdQuestionRow, Student } from '../types/models';
 
@@ -25,7 +25,7 @@ export function AkpdKioskView({
   onExit: () => void;
 }) {
   const activeStudents = useMemo(
-    () => students.filter((s) => s.status === 'Aktif'),
+    () => students.filter((s) => isStudentActive(s)),
     [students],
   );
   const classes = useMemo(

@@ -22,6 +22,7 @@ import type {
   Student,
   StudentInboxItem,
   StudentInterventionStatus,
+  StudentStatus,
 } from '../types/models';
 
 export const SYNC_LOG_MAX_ENTRIES = 50;
@@ -43,7 +44,7 @@ export interface SyncStudentDto {
   family_condition: string;
   is_kip: number;
   risk_flag: number;
-  status: 'Aktif' | 'Lulus' | 'Pindah';
+  status: StudentStatus;
   intervention_status?: StudentInterventionStatus;
   intervention_updated_at?: string;
   created_at: string;

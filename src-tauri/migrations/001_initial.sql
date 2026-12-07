@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS school_settings (
   letter_counter INTEGER NOT NULL DEFAULT 0,
   confirm_student_delete INTEGER NOT NULL DEFAULT 1,
   hide_sidebar_donation INTEGER NOT NULL DEFAULT 0,
+  active_academic_year TEXT NOT NULL DEFAULT '2025/2026',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -39,7 +40,8 @@ CREATE TABLE IF NOT EXISTS students (
   family_condition TEXT NOT NULL DEFAULT '',
   is_kip INTEGER NOT NULL DEFAULT 0,
   risk_flag INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'Aktif',
+  status TEXT NOT NULL DEFAULT 'active',
+  graduation_year TEXT,
   intervention_status TEXT NOT NULL DEFAULT 'none',
   intervention_updated_at TEXT NOT NULL DEFAULT '',
   synced_at TEXT NOT NULL DEFAULT '',

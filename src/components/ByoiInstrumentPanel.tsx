@@ -30,6 +30,7 @@ import {
   buildDuplicateNameClassSet,
   buildManualRecapDetail,
   formatStudentOptionLabel,
+  isStudentActive,
   scoreAumPtsdlAssessment,
   scoreDcmAssessment,
   scoreRiasecAssessment,
@@ -227,11 +228,22 @@ export function ByoiInstrumentPanel({
       .sort((a, b) => a.item_number - b.item_number);
   }, [activeConfig, customItems]);
 
+  const activeStudentsList = useMemo(
+    () => students.filter((s) => isStudentActive(s)),
+    [students],
+  );
+  const activeStudentIds = useMemo(
+    () => new Set(activeStudentsList.map((s) => s.id)),
+    [activeStudentsList],
+  );
   const studentNameMap = useMemo(() => new Map(students.map((s) => [s.id, s])), [students]);
   const duplicateNameClassSet = useMemo(() => buildDuplicateNameClassSet(students), [students]);
   const historyRows = useMemo(
-    () => otherAssessments.filter((a) => a.assessment_type === instrumentType),
-    [otherAssessments, instrumentType],
+    () =>
+      otherAssessments.filter(
+        (a) => a.assessment_type === instrumentType && activeStudentIds.has(a.student_id),
+      ),
+    [otherAssessments, instrumentType, activeStudentIds],
   );
 
   async function handleGenerateLjd(e: React.FormEvent) {
@@ -435,7 +447,7 @@ export function ByoiInstrumentPanel({
   }
 
   async function handleDownloadResultTemplate() {
-    const activeStudents = students.filter((s) => s.status === 'Aktif');
+    const activeStudents = students.filter((s) => isStudentActive(s));
     const { buildOtherAssessmentResultTemplateXlsxBytes } = await import('../lib/excel');
     const bytes = await buildOtherAssessmentResultTemplateXlsxBytes(
       instrumentType,
@@ -1086,7 +1098,7 @@ export function ByoiInstrumentPanel({
                     onChange={(e) => setStudentId(Number(e.target.value))}
                   >
                     <option value={0}>-- Pilih siswa --</option>
-                    {students.map((s) => (
+                    {activeStudentsList.map((s) => (
                       <option key={s.id} value={s.id}>
                         {formatStudentOptionLabel(s, duplicateNameClassSet)}
                       </option>
@@ -1137,7 +1149,7 @@ export function ByoiInstrumentPanel({
                     onChange={(e) => setStudentId(Number(e.target.value))}
                   >
                     <option value={0}>-- Pilih siswa --</option>
-                    {students.map((s) => (
+                    {activeStudentsList.map((s) => (
                       <option key={s.id} value={s.id}>
                         {formatStudentOptionLabel(s, duplicateNameClassSet)}
                       </option>

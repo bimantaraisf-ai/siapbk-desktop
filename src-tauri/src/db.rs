@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
-const CURRENT_DB_SCHEMA_VERSION: u32 = 8;
+const CURRENT_DB_SCHEMA_VERSION: u32 = 9;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 
 #[derive(Clone)]
@@ -337,8 +337,10 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("sociometry_sessions", "max_negative", "ALTER TABLE sociometry_sessions ADD COLUMN max_negative INTEGER NOT NULL DEFAULT 1;"),
         ("school_settings", "confirm_student_delete", "ALTER TABLE school_settings ADD COLUMN confirm_student_delete INTEGER NOT NULL DEFAULT 1;"),
         ("school_settings", "hide_sidebar_donation", "ALTER TABLE school_settings ADD COLUMN hide_sidebar_donation INTEGER NOT NULL DEFAULT 0;"),
+        ("school_settings", "active_academic_year", "ALTER TABLE school_settings ADD COLUMN active_academic_year TEXT NOT NULL DEFAULT '2025/2026';"),
         ("students", "nis", "ALTER TABLE students ADD COLUMN nis TEXT NOT NULL DEFAULT '';"),
         ("students", "cohort_year", "ALTER TABLE students ADD COLUMN cohort_year TEXT NOT NULL DEFAULT '';"),
+        ("students", "graduation_year", "ALTER TABLE students ADD COLUMN graduation_year TEXT;"),
         ("students", "intervention_status", "ALTER TABLE students ADD COLUMN intervention_status TEXT NOT NULL DEFAULT 'none';"),
         ("students", "intervention_updated_at", "ALTER TABLE students ADD COLUMN intervention_updated_at TEXT NOT NULL DEFAULT '';"),
         ("students", "updated_at", "ALTER TABLE students ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"),
@@ -415,7 +417,8 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
     conn.execute("INSERT OR IGNORE INTO calendar_integrations (id) VALUES (1);", [])
         .map_err(|err| format!("Gagal menyiapkan integrasi kalender bawaan: {err}"))?;
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_rpl_status ON rpl_documents(status, tanggal_rencana);
+        "CREATE INDEX IF NOT EXISTS idx_students_status ON students(status, class_name);
+         CREATE INDEX IF NOT EXISTS idx_rpl_status ON rpl_documents(status, tanggal_rencana);
          CREATE INDEX IF NOT EXISTS idx_bk_journals_tanggal ON bk_journals(tanggal);
          CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_journals_source ON bk_journals(source_type, source_id) WHERE trim(source_type) <> '' AND source_type <> 'manual' AND source_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_bk_evaluations_rpl ON bk_evaluations(rpl_id, tanggal_evaluasi);
@@ -432,6 +435,9 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
     }
     if current_ver < 8 {
         backfill_rpl_v8(conn)?;
+    }
+    if current_ver < 9 {
+        backfill_students_v9(conn)?;
     }
     if current_ver < CURRENT_DB_SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"))
@@ -743,6 +749,35 @@ fn backfill_rpl_v8(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|err| format!("Gagal memetakan data RPL ke skema Deep Learning v8: {err}"))?;
     }
+    Ok(())
+}
+
+fn backfill_students_v9(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "UPDATE school_settings
+         SET active_academic_year = '2025/2026'
+         WHERE trim(COALESCE(active_academic_year, '')) = '';",
+        [],
+    )
+    .map_err(|err| format!("Gagal menyetel tahun pelajaran aktif bawaan: {err}"))?;
+
+    conn.execute(
+        "UPDATE students
+         SET status = 'active'
+         WHERE lower(trim(COALESCE(status, ''))) = 'aktif' OR trim(COALESCE(status, '')) = '';",
+        [],
+    )
+    .map_err(|err| format!("Gagal memigrasikan status siswa aktif v9: {err}"))?;
+
+    conn.execute(
+        "UPDATE students
+         SET status = 'alumni',
+             graduation_year = COALESCE(NULLIF(trim(graduation_year), ''), NULLIF(trim(cohort_year), ''))
+         WHERE lower(trim(COALESCE(status, ''))) IN ('lulus', 'pindah', 'alumni');",
+        [],
+    )
+    .map_err(|err| format!("Gagal memigrasikan arsip alumni v9: {err}"))?;
+
     Ok(())
 }
 
@@ -1322,7 +1357,7 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 19] = [
             "phone_email", "logo_base64", "principal_name", "principal_nip", "coordinator_name",
             "counselor_name", "counselor_nip", "counselors_json", "pin_hash",
             "auto_lock_minutes", "letter_counter", "confirm_student_delete",
-            "hide_sidebar_donation", "updated_at",
+            "hide_sidebar_donation", "active_academic_year", "updated_at",
         ],
     ),
     (
@@ -1330,8 +1365,8 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 19] = [
         &[
             "id", "nisn", "nis", "full_name", "gender", "class_name", "grade_level",
             "cohort_year", "birth_place_date", "address", "parent_name", "parent_phone",
-            "family_condition", "is_kip", "risk_flag", "status", "intervention_status",
-            "intervention_updated_at", "synced_at", "created_at", "updated_at",
+            "family_condition", "is_kip", "risk_flag", "status", "graduation_year",
+            "intervention_status", "intervention_updated_at", "synced_at", "created_at", "updated_at",
         ],
     ),
     (

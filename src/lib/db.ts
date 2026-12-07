@@ -188,6 +188,7 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       letter_counter: 0,
       confirm_student_delete: 1,
       hide_sidebar_donation: 0,
+      active_academic_year: '2025/2026',
       updated_at: ts,
       ...row,
     };
@@ -196,6 +197,8 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
     return {
       nis: '',
       cohort_year: '',
+      status: 'active',
+      graduation_year: null,
       intervention_status: 'none',
       intervention_updated_at: '',
       synced_at: '',

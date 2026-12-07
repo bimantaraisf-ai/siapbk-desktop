@@ -7,6 +7,7 @@ import {
 import {
   buildManualRecapDetail,
   inferCohortYear,
+  isStudentActive,
   normalizeClassToken,
   normalizeStudentNameToken,
   resolveStudentMatch,
@@ -104,42 +105,99 @@ async function readWorkbookFromBytes(bytes: Uint8Array): Promise<ExcelJS.Workboo
   return wb;
 }
 
-function worksheetToJsonRows(
+const DAPODIK_HEADER_TERMS = [
+  'nama lengkap',
+  'nama peserta didik',
+  'nama siswa',
+  'nama',
+  'nisn',
+  'nipd',
+  'nis',
+  'jenis kelamin',
+  'jk',
+  'l p',
+  'rombel saat ini',
+  'rombel',
+  'kelas',
+  'tempat lahir',
+  'tanggal lahir',
+  'nama ayah',
+  'nama ibu',
+  'nama wali',
+  'no hp',
+  'telepon',
+];
+
+function scoreHeaderRow(cols: Array<[number, string]>): number {
+  let score = 0;
+  for (const [, text] of cols) {
+    const norm = normHeader(text);
+    if (!norm) continue;
+    if (DAPODIK_HEADER_TERMS.some((term) => norm === term || norm.includes(term))) {
+      score += 1;
+    }
+  }
+  return score;
+}
+
+function worksheetToJsonRowsWithMeta(
   sheet: ExcelJS.Worksheet,
   includeEmptyRows = false,
-): Record<string, unknown>[] {
-  let headerRowIdx = 0;
-  const headerEntries: Array<[number, string]> = [];
-  for (let r = 1; r <= sheet.rowCount; r += 1) {
+  maxHeaderScanRows = 15,
+): {
+  headerRowNumber: number;
+  rows: Array<{ rowNumber: number; hasAnyValue: boolean; data: Record<string, unknown> }>;
+} {
+  let firstNonEmpty: { rowIdx: number; cols: Array<[number, string]> } | null = null;
+  let bestMatched: { rowIdx: number; cols: Array<[number, string]>; score: number } | null = null;
+  const scanLimit = Math.min(sheet.rowCount, Math.max(1, maxHeaderScanRows));
+
+  for (let r = 1; r <= scanLimit; r += 1) {
     const row = sheet.getRow(r);
     const cols: Array<[number, string]> = [];
     row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
       const text = String(unwrapCellValue(cell.value) ?? '').trim();
       if (text) cols.push([colNumber, text]);
     });
-    if (cols.length > 0) {
-      headerRowIdx = r;
-      headerEntries.push(...cols);
-      break;
+    if (cols.length === 0) continue;
+    if (!firstNonEmpty) {
+      firstNonEmpty = { rowIdx: r, cols };
+    }
+    const score = scoreHeaderRow(cols);
+    if (score >= 2 && (!bestMatched || score > bestMatched.score)) {
+      bestMatched = { rowIdx: r, cols, score };
     }
   }
-  if (headerRowIdx === 0 || headerEntries.length === 0) return [];
 
-  const result: Record<string, unknown>[] = [];
-  for (let r = headerRowIdx + 1; r <= sheet.rowCount; r += 1) {
+  const chosen = bestMatched ?? firstNonEmpty;
+  if (!chosen || chosen.cols.length === 0) {
+    return { headerRowNumber: 0, rows: [] };
+  }
+
+  const result: Array<{ rowNumber: number; hasAnyValue: boolean; data: Record<string, unknown> }> = [];
+  for (let r = chosen.rowIdx + 1; r <= sheet.rowCount; r += 1) {
     const row = sheet.getRow(r);
     const obj: Record<string, unknown> = {};
     let hasAnyValue = false;
-    for (const [colIdx, key] of headerEntries) {
+    for (const [colIdx, key] of chosen.cols) {
       const val = unwrapCellValue(row.getCell(colIdx).value);
-      if (val !== '' && val !== null && val !== undefined) {
+      if (val !== '' && val !== null && val !== undefined && String(val).trim() !== '') {
         hasAnyValue = true;
       }
       obj[key] = val ?? '';
     }
-    if (hasAnyValue || includeEmptyRows) result.push(obj);
+    if (hasAnyValue || includeEmptyRows) {
+      result.push({ rowNumber: r, hasAnyValue, data: obj });
+    }
   }
-  return result;
+  return { headerRowNumber: chosen.rowIdx, rows: result };
+}
+
+function worksheetToJsonRows(
+  sheet: ExcelJS.Worksheet,
+  includeEmptyRows = false,
+): Record<string, unknown>[] {
+  return worksheetToJsonRowsWithMeta(sheet, includeEmptyRows).rows.map((r) => r.data);
 }
 
 function appendAoaSheet(
@@ -389,20 +447,58 @@ export async function buildStudentTemplateXlsxBytes(): Promise<Uint8Array> {
   return writeWorkbookBytes(wb);
 }
 
-export async function parseStudentsSpreadsheet(bytes: Uint8Array): Promise<StudentImportRow[]> {
+export interface DapodikSkippedRow {
+  rowNumber: number;
+  name: string;
+  nisn: string;
+  className: string;
+  reason: string;
+}
+
+export interface DapodikParsePreviewResult {
+  rows: StudentImportRow[];
+  skippedRows: DapodikSkippedRow[];
+  headerRowNumber: number;
+  totalDataRows: number;
+}
+
+export async function parseDapodikStudentsWithPreview(
+  bytes: Uint8Array,
+): Promise<DapodikParsePreviewResult> {
   const wb = await readWorkbookFromBytes(bytes);
   const sheet = wb.worksheets[0];
-  if (!sheet) return [];
-  const rawRows = worksheetToJsonRows(sheet, true);
+  if (!sheet) {
+    return { rows: [], skippedRows: [], headerRowNumber: 0, totalDataRows: 0 };
+  }
+  const { headerRowNumber, rows: rawRows } = worksheetToJsonRowsWithMeta(sheet, false, 15);
 
   const parsed: StudentImportRow[] = [];
-  for (const row of rawRows) {
-    const fullName = pickCol(row, ['nama lengkap', 'nama peserta didik', 'nama siswa', 'nama']);
-    const className = pickCol(row, ['kelas', 'rombel saat ini', 'rombel', 'rombongan belajar']);
-    if (!fullName || !className) continue;
+  const skippedRows: DapodikSkippedRow[] = [];
 
+  for (const item of rawRows) {
+    const row = item.data;
+    const fullName = pickCol(row, ['nama lengkap', 'nama peserta didik', 'nama siswa', 'nama']);
+    const className = pickCol(row, ['rombel saat ini', 'rombel', 'rombongan belajar', 'kelas']);
     const { nisn, nis } = extractNisnAndNis(row);
-    const genderRaw = pickCol(row, ['l p', 'jenis kelamin', 'jk', 'gender']);
+
+    if (!fullName || !className) {
+      const reason =
+        !fullName && !className
+          ? 'Nama siswa dan Rombel/Kelas kosong'
+          : !fullName
+            ? 'Nama siswa wajib diisi'
+            : 'Rombel / Kelas wajib diisi';
+      skippedRows.push({
+        rowNumber: item.rowNumber,
+        name: fullName,
+        nisn,
+        className,
+        reason,
+      });
+      continue;
+    }
+
+    const genderRaw = pickCol(row, ['jenis kelamin', 'jk', 'l p', 'gender']);
     const gradeRaw = pickCol(row, ['tingkat', 'tingkat pendidikan', 'fase']);
     const gradeLevel = inferGradeLevel(className, gradeRaw);
     const cohortRaw = pickCol(row, ['angkatan', 'tahun masuk', 'cohort year', 'cohort']);
@@ -423,14 +519,14 @@ export async function parseStudentsSpreadsheet(bytes: Uint8Array): Promise<Stude
         'nama ortu wali',
         'nama ortu',
         'nama wali',
+        'nama ayah',
+        'nama ibu',
         'parent name',
         'orang tua wali',
         'orang tua',
         'ortu',
         'wali murid',
         'wali',
-        'nama ayah',
-        'nama ibu',
         'ayah ibu',
         'ayah',
         'ibu',
@@ -444,8 +540,11 @@ export async function parseStudentsSpreadsheet(bytes: Uint8Array): Promise<Stude
       'hp ortu',
       'no telepon ortu',
       'no hp',
-      'whatsapp',
       'telepon',
+      'no telp',
+      'telp',
+      'whatsapp',
+      'hp',
     ]);
     const familyCond = pickCol(row, ['kondisi keluarga', 'keterangan keluarga']);
     const kipRaw = pickCol(row, ['status kip', 'penerima kip', 'kip']);
@@ -465,10 +564,22 @@ export async function parseStudentsSpreadsheet(bytes: Uint8Array): Promise<Stude
       family_condition: familyCond,
       is_kip: parseYesFlag(kipRaw),
       risk_flag: 0,
-      status: 'Aktif',
+      status: 'active',
+      graduation_year: null,
     });
   }
-  return parsed;
+
+  return {
+    rows: parsed,
+    skippedRows,
+    headerRowNumber,
+    totalDataRows: rawRows.length,
+  };
+}
+
+export async function parseStudentsSpreadsheet(bytes: Uint8Array): Promise<StudentImportRow[]> {
+  const res = await parseDapodikStudentsWithPreview(bytes);
+  return res.rows;
 }
 
 const AKPD_ASPECT_DETAILS: Array<{
@@ -768,7 +879,7 @@ export async function buildOtherAssessmentResultTemplateXlsxBytes(
           : dcmDomains;
 
   const headers = ['NISN', 'NIS', 'Nama Siswa', 'Kelas', 'Tanggal Asesmen', ...scoreHeaders];
-  const sampleSt = students.find((s) => s.status === 'Aktif') ?? students[0];
+  const sampleSt = students.find((s) => isStudentActive(s)) ?? students[0];
   const sampleNisn = sampleSt?.nisn || '0081234567';
   const sampleNis = sampleSt?.nis || '26001';
   const sampleName = sampleSt?.full_name || 'Aulia Rahma Putri';

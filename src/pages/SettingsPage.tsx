@@ -71,6 +71,7 @@ export function SettingsPage({
     auto_lock_minutes: settings.auto_lock_minutes,
     confirm_student_delete: settings.confirm_student_delete ?? 1,
     hide_sidebar_donation: settings.hide_sidebar_donation ?? 0,
+    active_academic_year: settings.active_academic_year ?? '2025/2026',
   });
 
   const [counselors, setCounselors] = useState<CounselorEntry[]>(() => {
@@ -105,6 +106,7 @@ export function SettingsPage({
       auto_lock_minutes: settings.auto_lock_minutes,
       confirm_student_delete: settings.confirm_student_delete ?? 1,
       hide_sidebar_donation: settings.hide_sidebar_donation ?? 0,
+      active_academic_year: settings.active_academic_year ?? '2025/2026',
     });
     try {
       setCounselors(JSON.parse(settings.counselors_json || '[]') as CounselorEntry[]);
@@ -329,6 +331,17 @@ export function SettingsPage({
                     <option value="SMK">SMK / MAK</option>
                   </select>
                 </div>
+              </div>
+
+              <div>
+                <label htmlFor="active-academic-year" className={labelCls}>Tahun Pelajaran Aktif</label>
+                <input
+                  id="active-academic-year"
+                  className={`${inputCls} tabular-nums`}
+                  value={form.active_academic_year}
+                  onChange={(e) => setForm({ ...form, active_academic_year: e.target.value })}
+                  placeholder="2025/2026"
+                />
               </div>
 
               <div>

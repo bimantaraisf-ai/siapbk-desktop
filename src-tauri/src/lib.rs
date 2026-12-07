@@ -23,9 +23,11 @@ mod commands {
         restore_backup_archive_checked,
     };
     use crate::bk_admin::{
-        BkEvaluationEntry, BkJournalEntry, MarkRplRealizedInput, SaveBkEvaluationInput,
+        BkEvaluationEntry, BkJournalEntry, BulkPromotionInput, BulkPromotionResult,
+        DapodikStudentUpsertRow, DapodikUpsertResult, MarkRplRealizedInput, SaveBkEvaluationInput,
         ServiceActivityReport, get_service_activity_report, mark_rpl_realized_and_sync_journal,
-        save_bk_evaluation, sync_counseling_to_journal,
+        promote_and_graduate_students, save_bk_evaluation, smart_upsert_students_dapodik,
+        sync_counseling_to_journal,
     };
     use crate::calendar::{
         CalendarIntegrationStatus, CalendarScheduleItem, CalendarState, CalendarSyncResult,
@@ -697,6 +699,28 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn students_promote_and_graduate(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: BulkPromotionInput,
+    ) -> Result<BulkPromotionResult, String> {
+        let res = promote_and_graduate_students(&state, input)?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn students_upsert_dapodik(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        rows: Vec<DapodikStudentUpsertRow>,
+    ) -> Result<DapodikUpsertResult, String> {
+        let res = smart_upsert_students_dapodik(&state, rows)?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
+
+    #[tauri::command]
     pub async fn ai_detect_local_servers(
         state: State<'_, DbState>,
         proc_state: State<'_, AiManagedProcessState>,
@@ -974,6 +998,8 @@ pub fn run() {
             commands::bk_sync_counseling_to_journal,
             commands::bk_get_service_activity_report,
             commands::bk_save_evaluation,
+            commands::students_promote_and_graduate,
+            commands::students_upsert_dapodik,
             commands::calendar_list_unified_events,
             commands::calendar_upsert_event,
             commands::calendar_delete_event,

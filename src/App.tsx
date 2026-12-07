@@ -76,9 +76,10 @@ import {
   listSociometrySessions,
   listStudentInbox,
   listStudents,
+  updateActiveAcademicYear,
 } from './db/queries';
 import { seedDatabase } from './db/seed';
-import { computeEarlyWarnings } from './lib/bkLogic';
+import { computeEarlyWarnings, isStudentActive } from './lib/bkLogic';
 import { BerandaPage } from './pages/BerandaPage';
 import type { PrefillRplRequest } from './pages/ProgramRplPage';
 import type { PrefillCounselingRequest } from './pages/ServicesCasesPage';
@@ -160,7 +161,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavKey>('beranda');
   const [focusDonation, setFocusDonation] = useState(false);
   const [theme, setTheme] = useState<AppTheme>(() => getStoredTheme());
-  const [academicYear, setAcademicYear] = useState('2026/2027');
+  const [academicYear, setAcademicYear] = useState('2025/2026');
   const [locked, setLocked] = useState(false);
   const [sensitiveUnlocked, setSensitiveUnlocked] = useState(true);
 
@@ -268,6 +269,7 @@ export function App() {
     ]);
     if (reqId !== loadDataReqIdRef.current) return cfg;
     setSettings(cfg);
+    setAcademicYear((cfg.active_academic_year ?? '').trim() || '2025/2026');
     setStudents(stList);
     setQuestions(qList);
     setAkpdResponses(respList);
@@ -513,13 +515,17 @@ export function App() {
   );
 
   const activeStudentsCount = useMemo(
-    () => students.filter((s) => s.status === 'Aktif').length,
+    () => students.filter((s) => isStudentActive(s)).length,
     [students],
   );
   const classCount = useMemo(
-    () => new Set(students.filter((s) => s.status === 'Aktif').map((s) => s.class_name)).size,
+    () => new Set(students.filter((s) => isStudentActive(s)).map((s) => s.class_name)).size,
     [students],
   );
+  const activeAkpdCount = useMemo(() => {
+    const activeIds = new Set(students.filter((s) => isStudentActive(s)).map((s) => s.id));
+    return akpdResponses.filter((r) => activeIds.has(r.student_id)).length;
+  }, [students, akpdResponses]);
   const newInboxCount = useMemo(
     () => studentInbox.filter((i) => i.status === 'Baru').length,
     [studentInbox],
@@ -605,6 +611,14 @@ export function App() {
   }
 
   const reloadAll = async () => {
+    await loadAllData(db);
+  };
+
+  const handleChangeAcademicYear = async (nextYear: string) => {
+    const clean = nextYear.trim();
+    if (!clean) return;
+    setAcademicYear(clean);
+    await updateActiveAcademicYear(db, clean);
     await loadAllData(db);
   };
 
@@ -823,7 +837,7 @@ export function App() {
               students={students}
               totalStudents={activeStudentsCount}
               classCount={classCount}
-              akpdCount={akpdResponses.length}
+              akpdCount={activeAkpdCount}
               rplCount={rplDocuments.length}
               warnings={warnings}
               counselingRecords={counselingRecords}
@@ -850,6 +864,7 @@ export function App() {
               students={students}
               questions={questions}
               academicYear={academicYear}
+              onChangeAcademicYear={handleChangeAcademicYear}
               warnings={warnings}
               lanStatus={lanStatus}
               onLanStatusChange={setLanStatus}
@@ -873,7 +888,7 @@ export function App() {
               customInstruments={customInstruments}
               customInstrumentItems={customInstrumentItems}
               academicYear={academicYear}
-              onChangeAcademicYear={setAcademicYear}
+              onChangeAcademicYear={handleChangeAcademicYear}
               lanStatus={lanStatus}
               onLanStatusChange={setLanStatus}
               onReload={reloadAll}
@@ -980,7 +995,7 @@ export function App() {
               behaviorLogs={behaviorLogs}
               guestBook={guestBook}
               academicYear={academicYear}
-              onChangeAcademicYear={setAcademicYear}
+              onChangeAcademicYear={handleChangeAcademicYear}
               initialSubTab={reportsSubTab}
               prefillEvalRplId={prefillEvalRplId}
               onClearPrefillEvalRplId={() => setPrefillEvalRplId(null)}

@@ -32,7 +32,7 @@ import {
   labelCls,
 } from '../components/ui';
 import type { SqlExecutor } from '../db/client';
-import { aggregateLapelprog, calculateWorkload24Jp } from '../lib/bkLogic';
+import { aggregateLapelprog, calculateWorkload24Jp, isStudentActive } from '../lib/bkLogic';
 import { formatPercentId, getEffectiveRplStatus } from '../lib/calendar';
 import { saveBinaryFile } from '../lib/files';
 import type {
@@ -96,7 +96,7 @@ export function ReportsPage({
     if (prefillEvalRplId) setSubTab('evaluasi');
   }, [prefillEvalRplId]);
   const activeStudentsCount = useMemo(
-    () => students.filter((s) => s.status === 'Aktif').length,
+    () => students.filter((s) => isStudentActive(s)).length,
     [students],
   );
   const [customStudentCount, setCustomStudentCount] = useState<string>('');

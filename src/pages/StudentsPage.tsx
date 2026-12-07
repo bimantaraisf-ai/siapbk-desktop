@@ -17,6 +17,10 @@ import {
   Wifi,
 } from 'lucide-react';
 import type { LanSessionStatus } from '../components/LanQrModal';
+import {
+  DapodikImportPreviewModal,
+  PromotionWizardModal,
+} from '../components/StudentPromotionAndImportModals';
 import { StudentProfile360Modal, type Profile360Tab } from '../components/StudentProfile360Modal';
 import { WifiSyncModal } from '../components/WifiSyncModal';
 import { WHATSAPP_TEMPLATES } from '../data/bkInstruments';
@@ -37,12 +41,14 @@ import type { SqlExecutor } from '../db/client';
 import { formatInvokeError } from '../lib/db';
 import {
   archiveCohortStudents,
+  buildDapodikImportPreview,
   deleteStudent,
   getStudent360Detail,
-  importStudentsBatch,
+  promoteAndGraduateStudents,
   saveStudent,
   updateConfirmStudentDeletePref,
   updateStudentInterventionStatus,
+  upsertStudentsDapodik,
 } from '../db/queries';
 import {
   INTERVENTION_STATUS_OPTIONS,
@@ -52,9 +58,11 @@ import {
   formatStudentReportWhatsApp,
   getVisibleStudentBadges,
   inferCohortYear,
+  isStudentActive,
   normalizeClassToken,
   normalizeStudentNameToken,
 } from '../lib/bkLogic';
+import type { DapodikParsePreviewResult } from '../lib/excel';
 import { openExternalUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import type {
   AkpdQuestionRow,
@@ -81,12 +89,18 @@ const EMPTY_FORM: Omit<Student, 'id' | 'created_at' | 'updated_at'> = {
   family_condition: '',
   is_kip: 0,
   risk_flag: 0,
-  status: 'Aktif',
+  status: 'active',
+  graduation_year: null,
 };
 
 function resolveStudentCohort(student: Pick<Student, 'cohort_year' | 'grade_level' | 'class_name'>): string {
   const raw = (student.cohort_year ?? '').trim();
   return raw || inferCohortYear(student.grade_level, student.class_name);
+}
+
+function resolveStudentGradYear(student: Pick<Student, 'graduation_year' | 'cohort_year' | 'grade_level' | 'class_name'>): string {
+  const gy = (student.graduation_year ?? '').trim();
+  return gy || resolveStudentCohort(student);
 }
 
 export function StudentsPage({
@@ -95,6 +109,7 @@ export function StudentsPage({
   students,
   questions,
   academicYear,
+  onChangeAcademicYear,
   warnings,
   lanStatus,
   onLanStatusChange,
@@ -109,6 +124,7 @@ export function StudentsPage({
   students: Student[];
   questions: AkpdQuestionRow[];
   academicYear: string;
+  onChangeAcademicYear?: (year: string) => Promise<void>;
   warnings: EarlyWarningItem[];
   lanStatus: LanSessionStatus;
   onLanStatusChange: (status: LanSessionStatus) => void;
@@ -145,11 +161,22 @@ export function StudentsPage({
   const [deleting, setDeleting] = useState(false);
 
   const [wifiSyncOpen, setWifiSyncOpen] = useState(false);
+  const [promotionWizardOpen, setPromotionWizardOpen] = useState(false);
+  const [academicYearDraft, setAcademicYearDraft] = useState(academicYear);
+  const [savingYear, setSavingYear] = useState(false);
+  const [dapodikPreview, setDapodikPreview] = useState<{
+    fileName: string;
+    parseResult: DapodikParsePreviewResult;
+  } | null>(null);
   const [importNotice, setImportNotice] = useState<{
     ambiguousCount: number;
     ambiguousRows: string[];
     duplicateNamesInFile: string[];
   } | null>(null);
+
+  useEffect(() => {
+    setAcademicYearDraft(academicYear);
+  }, [academicYear]);
 
   const duplicateNameClassSet = useMemo(
     () => buildDuplicateNameClassSet(students),
@@ -163,12 +190,12 @@ export function StudentsPage({
 
   const viewStudents = useMemo(() => {
     return students.filter((s) =>
-      cohortView === 'active' ? s.status === 'Aktif' : s.status !== 'Aktif',
+      cohortView === 'active' ? isStudentActive(s) : !isStudentActive(s),
     );
   }, [students, cohortView]);
 
   const activeCount = useMemo(
-    () => students.filter((s) => s.status === 'Aktif').length,
+    () => students.filter((s) => isStudentActive(s)).length,
     [students],
   );
   const historyCount = students.length - activeCount;
@@ -176,11 +203,11 @@ export function StudentsPage({
   const cohortStats = useMemo(() => {
     const map = new Map<string, number>();
     for (const s of viewStudents) {
-      const yr = resolveStudentCohort(s);
+      const yr = cohortView === 'history' ? resolveStudentGradYear(s) : resolveStudentCohort(s);
       map.set(yr, (map.get(yr) ?? 0) + 1);
     }
     return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
-  }, [viewStudents]);
+  }, [viewStudents, cohortView]);
 
   const classes = useMemo(
     () =>
@@ -193,7 +220,8 @@ export function StudentsPage({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return viewStudents.filter((s) => {
-      if (cohortFilter !== 'ALL' && resolveStudentCohort(s) !== cohortFilter) return false;
+      const groupYr = cohortView === 'history' ? resolveStudentGradYear(s) : resolveStudentCohort(s);
+      if (cohortFilter !== 'ALL' && groupYr !== cohortFilter) return false;
       if (classFilter !== 'ALL' && s.class_name !== classFilter) return false;
       if (onlyEws && !warningByStudent.has(s.id)) return false;
       if (!q) return true;
@@ -203,10 +231,16 @@ export function StudentsPage({
         (s.nis ?? '').toLowerCase().includes(q) ||
         s.class_name.toLowerCase().includes(q) ||
         resolveStudentCohort(s).includes(q) ||
+        (s.graduation_year ?? '').toLowerCase().includes(q) ||
         s.parent_name.toLowerCase().includes(q)
       );
     });
-  }, [viewStudents, cohortFilter, classFilter, onlyEws, search, warningByStudent]);
+  }, [viewStudents, cohortView, cohortFilter, classFilter, onlyEws, search, warningByStudent]);
+
+  const dapodikUpsertPreview = useMemo(() => {
+    if (!dapodikPreview) return null;
+    return buildDapodikImportPreview(students, dapodikPreview.parseResult.rows);
+  }, [dapodikPreview, students]);
 
   useEffect(() => {
     setCohortFilter('ALL');
@@ -267,33 +301,49 @@ export function StudentsPage({
         extensions: ['xlsx', 'xls', 'csv'],
       });
       if (!picked) return;
-      const { parseStudentsSpreadsheet } = await import('../lib/excel');
-      const rows = await parseStudentsSpreadsheet(picked.data);
-      if (rows.length === 0) {
-        notify('error', 'Tidak ditemukan kolom Nama & Kelas yang valid di berkas tersebut.');
+      const { parseDapodikStudentsWithPreview } = await import('../lib/excel');
+      const parseResult = await parseDapodikStudentsWithPreview(picked.data);
+      if (parseResult.rows.length === 0 && parseResult.skippedRows.length === 0) {
+        notify('error', 'Tidak ditemukan kolom Nama & Rombel/Kelas yang valid di berkas tersebut.');
         return;
       }
-      const res = await importStudentsBatch(db, rows);
-      await onReload();
-      if (res.ambiguousCount > 0 || res.duplicateNamesInFile.length > 0) {
-        setImportNotice({
-          ambiguousCount: res.ambiguousCount,
-          ambiguousRows: res.ambiguousRows,
-          duplicateNamesInFile: res.duplicateNamesInFile,
-        });
-        notify(
-          'info',
-          `Impor selesai (${res.inserted} baru, ${res.updated} diperbarui, ${res.skipped} dilewati). Periksa peringatan nama sama/ambigu.`,
-        );
-      } else {
-        setImportNotice(null);
-        notify(
-          'success',
-          `Impor selesai: ${res.inserted} siswa ditambahkan, ${res.updated} diperbarui, ${res.skipped} dilewati.`,
-        );
-      }
+      setDapodikPreview({
+        fileName: picked.name || 'Data_Dapodik.xlsx',
+        parseResult,
+      });
     } catch (err) {
-      notify('error', formatInvokeError(err, 'Gagal mengimpor berkas Excel/CSV.'));
+      notify('error', formatInvokeError(err, 'Gagal membaca berkas Excel/CSV Dapodik.'));
+    }
+  }
+
+  async function handleConfirmDapodikImport() {
+    if (!dapodikPreview) return;
+    try {
+      const res = await upsertStudentsDapodik(db, dapodikPreview.parseResult.rows);
+      setDapodikPreview(null);
+      setImportNotice(null);
+      await onReload();
+      notify(
+        'success',
+        `Smart Impor Dapodik selesai: ${res.insertedCount} siswa baru ditambahkan, ${res.updatedCount} diperbarui via NISN.`,
+      );
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal menyimpan hasil impor Dapodik ke database.'));
+    }
+  }
+
+  async function handleSaveAcademicYearInline(e: React.FormEvent) {
+    e.preventDefault();
+    const clean = academicYearDraft.trim();
+    if (!clean || !onChangeAcademicYear) return;
+    setSavingYear(true);
+    try {
+      await onChangeAcademicYear(clean);
+      notify('success', `Tahun Pelajaran Aktif diperbarui ke ${clean}.`);
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal memperbarui Tahun Pelajaran Aktif.'));
+    } finally {
+      setSavingYear(false);
     }
   }
 
@@ -424,6 +474,14 @@ export function StudentsPage({
                 <span className="h-2 w-2 rounded-full bg-emerald-500" />
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => setPromotionWizardOpen(true)}
+              className={btnSecondary}
+            >
+              <GraduationCap className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+              <span>Naik Kelas & Kelulusan</span>
+            </button>
             <button type="button" onClick={handleDownloadTemplate} className={btnSecondary}>
               <Download className="h-4 w-4" aria-hidden="true" />
               <span>Template Excel</span>
@@ -448,33 +506,62 @@ export function StudentsPage({
         }
       />
 
-      {/* Navigasi Siswa Aktif vs Riwayat Angkatan */}
+      {/* Navigasi Siswa Aktif vs Alumni + Pengaturan Tahun Pelajaran Aktif */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-xl border border-[#E2E8F0] bg-white p-1">
-          <button
-            type="button"
-            onClick={() => setCohortView('active')}
-            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-              cohortView === 'active'
-                ? 'bg-[#0F766E] text-white'
-                : 'text-[#475569] hover:bg-slate-100'
-            }`}
-          >
-            <Users className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Siswa Aktif ({activeCount})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setCohortView('history')}
-            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-              cohortView === 'history'
-                ? 'bg-[#0F766E] text-white'
-                : 'text-[#475569] hover:bg-slate-100'
-            }`}
-          >
-            <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Riwayat Angkatan ({historyCount})</span>
-          </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex rounded-xl border border-[#E2E8F0] bg-white p-1">
+            <button
+              type="button"
+              onClick={() => setCohortView('active')}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                cohortView === 'active'
+                  ? 'bg-[#0F766E] text-white'
+                  : 'text-[#475569] hover:bg-slate-100'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Siswa Aktif ({activeCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCohortView('history')}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                cohortView === 'history'
+                  ? 'bg-[#0F766E] text-white'
+                  : 'text-[#475569] hover:bg-slate-100'
+              }`}
+            >
+              <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Alumni ({historyCount})</span>
+            </button>
+          </div>
+
+          {onChangeAcademicYear && (
+            <form
+              onSubmit={(e) => void handleSaveAcademicYearInline(e)}
+              className="flex items-center gap-1.5 rounded-xl border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs"
+            >
+              <label htmlFor="students-academic-year" className="font-medium text-[#64748B]">
+                Tahun Pelajaran:
+              </label>
+              <input
+                id="students-academic-year"
+                value={academicYearDraft}
+                onChange={(e) => setAcademicYearDraft(e.target.value)}
+                className="w-24 rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 font-semibold text-[#0F172A] tabular-nums focus:border-[#0F766E] focus:outline-none"
+                placeholder="2025/2026"
+              />
+              {academicYearDraft.trim() && academicYearDraft.trim() !== academicYear && (
+                <button
+                  type="submit"
+                  disabled={savingYear}
+                  className="rounded-md bg-[#0F766E] px-2 py-0.5 font-semibold text-white hover:bg-[#0D655E]"
+                >
+                  {savingYear ? '...' : 'Simpan'}
+                </button>
+              )}
+            </form>
+          )}
         </div>
 
         {cohortFilter !== 'ALL' && cohortView === 'active' && (
@@ -484,7 +571,7 @@ export function StudentsPage({
             className={btnSecondary}
           >
             <Archive className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
-            <span>Luluskan / Arsipkan Angkatan {cohortFilter}</span>
+            <span>Luluskan Angkatan {cohortFilter}</span>
           </button>
         )}
 
@@ -495,20 +582,20 @@ export function StudentsPage({
             className={btnSecondary}
           >
             <RotateCcw className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
-            <span>Aktifkan Kembali Angkatan {cohortFilter}</span>
+            <span>Aktifkan Kembali ({cohortFilter})</span>
           </button>
         )}
       </div>
 
-      {/* Ringkasan Angkatan di Tab Riwayat Angkatan */}
+      {/* Ringkasan Tahun Lulus di Tab Alumni */}
       {cohortView === 'history' && cohortStats.length > 0 && (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           {cohortStats.map(([yr, cnt]) => (
             <Card key={yr} className="flex items-center justify-between gap-3 p-3.5">
               <div>
-                <p className="text-xs font-medium text-[#64748B]">Arsip Angkatan</p>
-                <p className="text-base font-bold text-[#0F172A]">Angkatan {yr}</p>
-                <p className="text-xs text-[#475569]">{cnt} siswa (Lulus / Pindah)</p>
+                <p className="text-xs font-medium text-[#64748B]">Arsip Alumni</p>
+                <p className="text-base font-bold text-[#0F172A]">Tahun Lulus {yr}</p>
+                <p className="text-xs text-[#475569]">{cnt} alumni (riwayat layanan utuh)</p>
               </div>
               <button
                 type="button"
@@ -539,15 +626,19 @@ export function StudentsPage({
           </div>
 
           <select
-            aria-label="Filter angkatan"
-            className={`${inputCls} w-auto min-w-[155px]`}
+            aria-label={cohortView === 'history' ? 'Filter tahun lulus' : 'Filter angkatan'}
+            className={`${inputCls} w-auto min-w-[165px]`}
             value={cohortFilter}
             onChange={(e) => setCohortFilter(e.target.value)}
           >
-            <option value="ALL">Semua Angkatan ({viewStudents.length})</option>
+            <option value="ALL">
+              {cohortView === 'history'
+                ? `Semua Tahun Lulus (${viewStudents.length})`
+                : `Semua Angkatan (${viewStudents.length})`}
+            </option>
             {cohortStats.map(([yr, cnt]) => (
               <option key={yr} value={yr}>
-                Angkatan {yr} ({cnt})
+                {cohortView === 'history' ? `Lulus ${yr} (${cnt})` : `Angkatan ${yr} (${cnt})`}
               </option>
             ))}
           </select>
@@ -742,7 +833,8 @@ export function StudentsPage({
                                 family_condition: s.family_condition,
                                 is_kip: s.is_kip,
                                 risk_flag: s.risk_flag,
-                                status: s.status,
+                                status: isStudentActive(s) ? 'active' : 'alumni',
+                                graduation_year: s.graduation_year ?? null,
                               });
                               setFormOpen(true);
                             }}
@@ -896,16 +988,35 @@ export function StudentsPage({
                 <select
                   id="st-status"
                   className={inputCls}
-                  value={form.status}
-                  onChange={(e) =>
-                    setForm({ ...form, status: e.target.value as 'Aktif' | 'Lulus' | 'Pindah' })
-                  }
+                  value={isStudentActive(form) ? 'active' : 'alumni'}
+                  onChange={(e) => {
+                    const nextStatus = e.target.value as 'active' | 'alumni';
+                    setForm({
+                      ...form,
+                      status: nextStatus,
+                      graduation_year:
+                        nextStatus === 'alumni'
+                          ? form.graduation_year || String(new Date().getFullYear())
+                          : null,
+                    });
+                  }}
                 >
-                  <option value="Aktif">Aktif</option>
-                  <option value="Lulus">Lulus</option>
-                  <option value="Pindah">Pindah</option>
+                  <option value="active">Siswa Aktif</option>
+                  <option value="alumni">Alumni</option>
                 </select>
               </div>
+              {!isStudentActive(form) && (
+                <div>
+                  <label htmlFor="st-grad-year" className={labelCls}>Tahun Lulus</label>
+                  <input
+                    id="st-grad-year"
+                    className={`${inputCls} tabular-nums`}
+                    placeholder="2026"
+                    value={form.graduation_year ?? ''}
+                    onChange={(e) => setForm({ ...form, graduation_year: e.target.value })}
+                  />
+                </div>
+              )}
             </div>
             <div>
               <label htmlFor="st-ttl" className={labelCls}>Tempat, Tanggal Lahir</label>
@@ -1110,6 +1221,33 @@ export function StudentsPage({
           </div>
         )}
       </Modal>
+
+      {/* Modal Wizard Kenaikan Kelas & Kelulusan Massal */}
+      <PromotionWizardModal
+        open={promotionWizardOpen}
+        onClose={() => setPromotionWizardOpen(false)}
+        students={students}
+        academicYear={academicYear}
+        onConfirm={async (payload) => {
+          const res = await promoteAndGraduateStudents(db, payload);
+          setPromotionWizardOpen(false);
+          await onReload();
+          notify(
+            'success',
+            `Kenaikan & kelulusan selesai: ${res.promotedCount} naik kelas, ${res.graduatedCount} lulus (Alumni), ${res.retainedCount} bertahan.`,
+          );
+        }}
+      />
+
+      {/* Modal Pratinjau Smart Impor Dapodik */}
+      <DapodikImportPreviewModal
+        open={Boolean(dapodikPreview)}
+        onClose={() => setDapodikPreview(null)}
+        fileName={dapodikPreview?.fileName ?? ''}
+        parseResult={dapodikPreview?.parseResult ?? null}
+        upsertPreview={dapodikUpsertPreview}
+        onConfirmImport={handleConfirmDapodikImport}
+      />
 
       {/* Modal Sinkronisasi Wi-Fi Antar-Perangkat */}
       <WifiSyncModal

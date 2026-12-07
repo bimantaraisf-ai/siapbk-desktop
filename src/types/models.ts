@@ -45,10 +45,12 @@ export interface SchoolSettings {
   letter_counter: number;
   confirm_student_delete?: number;
   hide_sidebar_donation?: number;
+  active_academic_year?: string;
   updated_at?: string;
 }
 
 export type StudentInterventionStatus = 'none' | 'in_progress' | 'completed';
+export type StudentStatus = 'active' | 'alumni' | 'Aktif' | 'Lulus' | 'Pindah';
 
 export interface Student {
   id: number;
@@ -66,7 +68,8 @@ export interface Student {
   family_condition: string;
   is_kip: number;
   risk_flag: number;
-  status: 'Aktif' | 'Lulus' | 'Pindah';
+  status: StudentStatus;
+  graduation_year?: string | null;
   intervention_status?: StudentInterventionStatus;
   intervention_updated_at?: string;
   synced_at?: string;

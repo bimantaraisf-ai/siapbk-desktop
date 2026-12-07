@@ -27,6 +27,7 @@ import {
   formatOfficialLetterNumber,
   formatStudentOptionLabel,
   generateLetterDefaults,
+  isStudentActive,
 } from '../lib/bkLogic';
 import { saveBinaryFile } from '../lib/files';
 import type {
@@ -68,7 +69,7 @@ export function LettersPage({
   );
   const [saving, setSaving] = useState(false);
 
-  const activeStudents = useMemo(() => students.filter((s) => s.status === 'Aktif'), [students]);
+  const activeStudents = useMemo(() => students.filter((s) => isStudentActive(s)), [students]);
   const duplicateNameClassSet = useMemo(() => buildDuplicateNameClassSet(students), [students]);
   const studentById = useMemo(() => new Map(students.map((s) => [s.id, s])), [students]);
   const selectedStudent = useMemo(
