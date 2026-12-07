@@ -78,6 +78,7 @@ export function CaseDocumentsPanel({
   caseDocuments,
   prefillCaseDoc,
   onClearPrefill,
+  activeCounselorId,
   onReload,
   notify,
 }: {
@@ -87,6 +88,7 @@ export function CaseDocumentsPanel({
   caseDocuments: BkCaseDocument[];
   prefillCaseDoc?: PrefillCaseDocRequest | null;
   onClearPrefill?: () => void;
+  activeCounselorId?: string | null;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
@@ -144,6 +146,14 @@ export function CaseDocumentsPanel({
     if (editingId !== null) return;
     void fetchNextNumber(docType, eventDate);
   }, [docType, eventDate, caseDocuments.length, editingId]);
+
+  useEffect(() => {
+    if (editingId !== null || !settings.counselor_name) return;
+    setHvPayload((prev) => ({ ...prev, counselorName: settings.counselor_name }));
+    setIcPayload((prev) => ({ ...prev, counselorName: settings.counselor_name }));
+    setRfPayload((prev) => ({ ...prev, counselorName: settings.counselor_name }));
+    setCcPayload((prev) => ({ ...prev, chairperson: settings.counselor_name }));
+  }, [settings.counselor_name, editingId]);
 
   useEffect(() => {
     if (!prefillCaseDoc) return;
@@ -307,6 +317,7 @@ export function CaseDocumentsPanel({
         location: location.trim(),
         payload_json: JSON.stringify(payload),
         summary: buildCaseDocSummary(docType, payload, selectedStudent),
+        counselor_id: editingId ? undefined : (activeCounselorId ?? null),
         sync_to_journal:
           (docType === 'home_visit' || docType === 'case_conference') && syncToJournal,
       });

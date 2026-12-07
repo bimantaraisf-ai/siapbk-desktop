@@ -7,14 +7,14 @@ import {
   KeyRound,
   Lock,
   Moon,
-  Plus,
   Save,
   ShieldCheck,
   Sun,
-  Trash2,
   Upload,
+  Users,
 } from 'lucide-react';
 import { BackupRestoreCard } from '../components/BackupRestoreCard';
+import { BkTeamManagementPanel } from '../components/BkTeamManagementPanel';
 import {
   Card,
   SectionHeader,
@@ -32,12 +32,20 @@ import { imageFileToPngDataUrl } from '../lib/files';
 import { hashPin, isValidPinFormat, verifyPin } from '../lib/security';
 import type { SchoolEducationLevel } from '../data/bkInstruments';
 import type { AppTheme } from '../lib/theme';
-import type { CounselorEntry, NavKey, SchoolSettings } from '../types/models';
+import type {
+  BkCounselor,
+  ClassAssignmentMatrixRow,
+  NavKey,
+  SchoolSettings,
+} from '../types/models';
 
 export function SettingsPage({
   db,
   dbStatus,
   settings,
+  academicYear = '2025/2026',
+  bkCounselors = [],
+  assignmentMatrix = [],
   theme = 'light',
   onChangeTheme,
   onNavigate,
@@ -48,6 +56,9 @@ export function SettingsPage({
   db: SqlExecutor;
   dbStatus?: DbStatus | null;
   settings: SchoolSettings;
+  academicYear?: string;
+  bkCounselors?: BkCounselor[];
+  assignmentMatrix?: ClassAssignmentMatrixRow[];
   theme?: AppTheme;
   onChangeTheme?: (next: AppTheme) => void;
   onNavigate?: (tab: NavKey) => void;
@@ -55,6 +66,7 @@ export function SettingsPage({
   onLockNow: () => void;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
+  const [settingsTab, setSettingsTab] = useState<'umum' | 'tim'>('umum');
   const [form, setForm] = useState({
     department_name: settings.department_name,
     school_name: settings.school_name,
@@ -74,13 +86,6 @@ export function SettingsPage({
     active_academic_year: settings.active_academic_year ?? '2025/2026',
   });
 
-  const [counselors, setCounselors] = useState<CounselorEntry[]>(() => {
-    try {
-      return JSON.parse(settings.counselors_json || '[]') as CounselorEntry[];
-    } catch {
-      return [];
-    }
-  });
   const [saving, setSaving] = useState(false);
 
   // State brankas PIN
@@ -108,11 +113,6 @@ export function SettingsPage({
       hide_sidebar_donation: settings.hide_sidebar_donation ?? 0,
       active_academic_year: settings.active_academic_year ?? '2025/2026',
     });
-    try {
-      setCounselors(JSON.parse(settings.counselors_json || '[]') as CounselorEntry[]);
-    } catch {
-      setCounselors([]);
-    }
   }, [settings]);
 
   async function handleLogoChange(e: React.ChangeEvent<HTMLInputElement>) {
@@ -137,7 +137,7 @@ export function SettingsPage({
     try {
       await updateSchoolSettings(db, {
         ...form,
-        counselors_json: JSON.stringify(counselors.filter((c) => c.name.trim())),
+        counselors_json: settings.counselors_json || '[]',
       });
       await onSettingsChanged();
       notify('success', 'Identitas sekolah & pengaturan kop berhasil disimpan.');
@@ -228,6 +228,55 @@ export function SettingsPage({
         }
       />
 
+      <div className="flex flex-wrap items-center gap-2 border-b border-[#E2E8F0] pb-3">
+        <button
+          type="button"
+          onClick={() => setSettingsTab('umum')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+            settingsTab === 'umum'
+              ? 'bg-[#0F766E] text-white shadow-xs'
+              : 'border border-[#CBD5E1] bg-white text-[#334155] hover:bg-[#F8FAFC]'
+          }`}
+        >
+          <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Identitas Sekolah & Keamanan</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setSettingsTab('tim')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+            settingsTab === 'tim'
+              ? 'bg-[#0F766E] text-white shadow-xs'
+              : 'border border-[#CBD5E1] bg-white text-[#334155] hover:bg-[#F8FAFC]'
+          }`}
+        >
+          <Users className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Manajemen Tim Guru BK & Rombel Asuh</span>
+          {assignmentMatrix.filter((r) => !r.counselorId).length > 0 && (
+            <span
+              className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                settingsTab === 'tim'
+                  ? 'bg-white/25 text-white'
+                  : 'bg-[#FFFBEB] text-[#B45309]'
+              }`}
+            >
+              {assignmentMatrix.filter((r) => !r.counselorId).length}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {settingsTab === 'tim' ? (
+        <BkTeamManagementPanel
+          db={db}
+          academicYear={academicYear}
+          counselors={bkCounselors}
+          assignmentMatrix={assignmentMatrix}
+          onReload={onSettingsChanged}
+          notify={notify}
+        />
+      ) : (
+      <>
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
         <form onSubmit={handleSaveSettings} className="space-y-6 xl:col-span-2">
           <Card className="p-5">
@@ -448,76 +497,16 @@ export function SettingsPage({
               </div>
             </div>
 
-            <div className="mt-6 border-t border-[#E2E8F0] pt-4">
-              <div className="mb-3 flex items-center justify-between">
-                <div>
-                  <h3 className="text-sm font-semibold text-[#0F172A]">Daftar Guru BK & Kelas Binaan</h3>
-                  <p className="text-xs text-[#475569]">Opsional untuk pembagian rombel binaan tim BK sekolah.</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCounselors((prev) => [
-                      ...prev,
-                      { id: String(Date.now()), name: '', nip: '', classes: '' },
-                    ])
-                  }
-                  className={btnSecondary}
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Tambah Guru BK</span>
-                </button>
-              </div>
-
-              {counselors.length > 0 && (
-                <div className="space-y-2">
-                  {counselors.map((item, idx) => (
-                    <div key={item.id} className="grid grid-cols-1 gap-2 rounded-lg border border-[#E2E8F0] p-2.5 sm:grid-cols-12">
-                      <input
-                        aria-label={`Nama Guru BK ${idx + 1}`}
-                        className={`${inputCls} sm:col-span-4`}
-                        placeholder="Nama Lengkap & Gelar"
-                        value={item.name}
-                        onChange={(e) =>
-                          setCounselors((prev) =>
-                            prev.map((c) => (c.id === item.id ? { ...c, name: e.target.value } : c)),
-                          )
-                        }
-                      />
-                      <input
-                        aria-label={`NIP Guru BK ${idx + 1}`}
-                        className={`${inputCls} tabular-nums sm:col-span-3`}
-                        placeholder="NIP / NUPTK"
-                        value={item.nip}
-                        onChange={(e) =>
-                          setCounselors((prev) =>
-                            prev.map((c) => (c.id === item.id ? { ...c, nip: e.target.value } : c)),
-                          )
-                        }
-                      />
-                      <input
-                        aria-label={`Kelas Binaan ${idx + 1}`}
-                        className={`${inputCls} sm:col-span-4`}
-                        placeholder="Kelas Binaan (mis. X-A, X-B, X-C)"
-                        value={item.classes}
-                        onChange={(e) =>
-                          setCounselors((prev) =>
-                            prev.map((c) => (c.id === item.id ? { ...c, classes: e.target.value } : c)),
-                          )
-                        }
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setCounselors((prev) => prev.filter((c) => c.id !== item.id))}
-                        aria-label={`Hapus Guru BK ${idx + 1}`}
-                        className="flex items-center justify-center rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-2 text-[#B91C1C] hover:bg-[#FEE2E2] sm:col-span-1"
-                      >
-                        <Trash2 className="h-4 w-4" aria-hidden="true" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
+            <div className="mt-6 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3 text-xs text-[#475569]">
+              Pembagian tim Guru BK dan rombel asuh dikelola pada tab{' '}
+              <button
+                type="button"
+                onClick={() => setSettingsTab('tim')}
+                className="font-semibold text-[#0F766E] hover:underline"
+              >
+                Manajemen Tim Guru BK & Rombel Asuh
+              </button>
+              .
             </div>
 
             <div className="mt-5 flex justify-end">
@@ -696,6 +685,8 @@ export function SettingsPage({
       </div>
 
       <BackupRestoreCard db={db} onRestored={onSettingsChanged} notify={notify} />
+      </>
+      )}
     </div>
   );
 }

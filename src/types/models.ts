@@ -15,8 +15,136 @@ export type NavKey =
   | 'layanan'
   | 'persuratan'
   | 'laporan'
+  | 'kepala_sekolah'
   | 'pengaturan'
   | 'tentang';
+
+export type BkCounselorRole = 'koordinator' | 'guru_bk';
+
+export interface BkCounselor {
+  id: string;
+  name: string;
+  nip: string;
+  role: BkCounselorRole | string;
+  phone: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SaveBkCounselorInput {
+  id?: string | null;
+  name: string;
+  nip?: string;
+  role?: BkCounselorRole | string;
+  phone?: string;
+  isActive?: boolean;
+}
+
+export interface BkClassAssignment {
+  id: string;
+  counselorId: string;
+  counselorName: string;
+  academicYear: string;
+  className: string;
+  createdAt: string;
+}
+
+export interface ClassAssignmentMatrixRow {
+  className: string;
+  gradeLevel: string;
+  studentCount: number;
+  assignmentId: string | null;
+  counselorId: string | null;
+  counselorName: string | null;
+}
+
+export interface PrincipalKeyMetrics {
+  totalActiveStudents: number;
+  totalClasses: number;
+  activeCounselorsCount: number;
+  unassignedClassesCount: number;
+  totalServicesRealized: number;
+  rplTotal: number;
+  rplTerlaksana: number;
+  rplTerjadwal: number;
+  rplDraft: number;
+  rplTertunda: number;
+  rplCompletionPercent: number;
+  earlyWarningStudentsCount: number;
+}
+
+export interface CounselorWorkloadStat {
+  counselorId: string;
+  counselorName: string;
+  role: string;
+  assignedClassesCount: number;
+  assignedStudentsCount: number;
+  idealRatioMaxStudents: number;
+  rplTotal: number;
+  rplTerlaksana: number;
+  journalServicesCount: number;
+  counselingSessionsCount: number;
+  followUpDocsCount: number;
+}
+
+export interface GradeLevelServiceStat {
+  gradeLevel: string;
+  classesCount: number;
+  studentsCount: number;
+  earlyWarningCount: number;
+  rplTotal: number;
+  rplTerlaksana: number;
+  servicesRealizedCount: number;
+}
+
+export interface DomainDistributionStat {
+  domain: string;
+  rplCount: number;
+  journalCount: number;
+  akpdAffectedStudents: number;
+}
+
+export interface ComponentDistributionStat {
+  component: string;
+  rplCount: number;
+  journalCount: number;
+}
+
+export interface TopAssessmentTrendItem {
+  questionId: string;
+  itemNumber: number;
+  domain: string;
+  topic: string;
+  isCritical: boolean;
+  respondentCount: number;
+  percentage: number;
+}
+
+export interface FollowUpSummaryStat {
+  homeVisitCount: number;
+  caseConferenceCount: number;
+  referralCount: number;
+  informedConsentCount: number;
+  totalFollowUps: number;
+}
+
+export interface PrincipalDashboardSummary {
+  academicYear: string;
+  semester: string;
+  schoolName: string;
+  educationLevel: string;
+  principalName: string;
+  principalNip: string;
+  coordinatorName: string;
+  keyMetrics: PrincipalKeyMetrics;
+  counselorWorkloads: CounselorWorkloadStat[];
+  gradeLevelStats: GradeLevelServiceStat[];
+  domainDistribution: DomainDistributionStat[];
+  componentDistribution: ComponentDistributionStat[];
+  topAssessmentTrends: TopAssessmentTrendItem[];
+  followUpSummary: FollowUpSummaryStat;
+}
 
 export interface CounselorEntry {
   id: string;
@@ -248,6 +376,7 @@ export interface RplDocument {
   asesmen_proses?: string;
   asesmen_hasil?: string;
   catatan_tindak_lanjut?: string;
+  counselor_id?: string | null;
   created_at: string;
 }
 
@@ -266,6 +395,7 @@ export interface BkJournalEntry {
   hasil_tindak_lanjut: string;
   source_type: string;
   source_id: number | null;
+  counselor_id?: string | null;
   created_at: string;
 }
 
@@ -424,6 +554,7 @@ export interface CounselingRecord {
   summary: string;
   follow_up_plan: string;
   next_session_date: string;
+  counselor_id?: string | null;
   synced_at?: string;
   updated_at?: string;
 }
@@ -594,6 +725,7 @@ export interface BkCaseDocument {
   location: string;
   payload_json: string;
   summary: string;
+  counselor_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -608,6 +740,7 @@ export interface SaveBkCaseDocumentInput {
   location: string;
   payload_json: string;
   summary?: string;
+  counselor_id?: string | null;
   sync_to_journal?: boolean;
 }
 

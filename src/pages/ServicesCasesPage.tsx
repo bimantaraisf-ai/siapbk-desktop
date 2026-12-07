@@ -98,6 +98,7 @@ export function ServicesCasesPage({
   onClearPrefillCounseling,
   onCreateCaseDoc,
   onNavigate,
+  activeCounselorId,
   onReload,
   notify,
 }: {
@@ -115,6 +116,7 @@ export function ServicesCasesPage({
   onClearPrefillCounseling?: () => void;
   onCreateCaseDoc?: (req: PrefillCaseDocRequest) => void;
   onNavigate: (tab: NavKey) => void;
+  activeCounselorId?: string | null;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
@@ -569,6 +571,7 @@ export function ServicesCasesPage({
             counselingRecords={counselingRecords}
             draft={counselingDraft}
             onClearDraft={clearCounselingDraft}
+            activeCounselorId={activeCounselorId}
             onReload={onReload}
             notify={notify}
           />

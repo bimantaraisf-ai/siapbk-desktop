@@ -124,6 +124,7 @@ export function ProgramRplPage({
   onOpenCalendar,
   onOpenJournals,
   onOpenEvaluation,
+  activeCounselorId,
   onReload,
   notify,
 }: {
@@ -139,6 +140,7 @@ export function ProgramRplPage({
   onOpenCalendar?: () => void;
   onOpenJournals?: () => void;
   onOpenEvaluation?: (rplId: number) => void;
+  activeCounselorId?: string | null;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
@@ -639,6 +641,7 @@ export function ProgramRplPage({
       asesmen_proses: evaluation.proses,
       asesmen_hasil: evaluation.hasil,
       catatan_tindak_lanjut: evaluationNote,
+      counselor_id: editingId ? undefined : (activeCounselorId ?? null),
     });
     setEditingId(savedId);
     setTrackerStatus(effectiveStatus);

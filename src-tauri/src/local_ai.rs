@@ -9,6 +9,10 @@ use serde_json::{Value as JsonValue, json};
 use url::{Host, Url};
 
 use crate::backup::{format_utc_iso, now_unix_secs};
+use crate::bk_admin::{
+    PrincipalDashboardFilter, get_class_assignment_matrix_on_conn,
+    get_principal_dashboard_summary_on_conn, list_bk_counselors_on_conn,
+};
 use crate::calendar::{
     CalendarScheduleItem, RplTrackerFilter, RplTrackerRow, UpdateRplTrackerInput,
     UpsertCalendarEventInput, get_rpl_tracker_stats_on_conn, list_unified_calendar_events_on_conn,
@@ -1835,6 +1839,26 @@ pub(crate) fn build_grounded_context_block(
             "deep learning",
         ],
     );
+    let wants_team_or_school = contains_any_keyword(
+        &msg_lower,
+        &[
+            "guru bk",
+            "konselor",
+            "tim bk",
+            "rombel",
+            "pengampu",
+            "binaan",
+            "pembagian",
+            "kepala sekolah",
+            "tingkat sekolah",
+            "statistik sekolah",
+            "rekap sekolah",
+            "eksekutif",
+            "beban kerja",
+            "rasio",
+            "koordinator",
+        ],
+    );
     let wants_students_kw = contains_any_keyword(
         &msg_lower,
         &[
@@ -2124,7 +2148,128 @@ pub(crate) fn build_grounded_context_block(
         }
     }
 
-    if !wants_agenda && !wants_students && !wants_rpl && !wants_journal && !wants_evaluation
+    if wants_team_or_school {
+        let active_year: String = conn
+            .query_row(
+                "SELECT COALESCE(NULLIF(trim(active_academic_year), ''), '2025/2026')
+                 FROM school_settings WHERE id = 1 LIMIT 1;",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "2025/2026".to_string());
+        let counselors = list_bk_counselors_on_conn(conn, false).unwrap_or_default();
+        let matrix = get_class_assignment_matrix_on_conn(conn, &active_year).unwrap_or_default();
+        let summary = get_principal_dashboard_summary_on_conn(
+            conn,
+            PrincipalDashboardFilter {
+                academic_year: active_year.clone(),
+                semester: None,
+            },
+        )
+        .ok();
+
+        let _ = writeln!(out, "\nTim Guru BK & Pembagian Rombel Asuh (TA {active_year}):");
+        if counselors.is_empty() {
+            let _ = writeln!(out, "- Belum ada data Guru BK aktif.");
+        } else {
+            for c in &counselors {
+                let classes: Vec<String> = matrix
+                    .iter()
+                    .filter(|m| m.counselor_id.as_deref() == Some(c.id.as_str()))
+                    .map(|m| format!("{} ({} siswa)", m.class_name, m.student_count))
+                    .collect();
+                let total_siswa: i64 = matrix
+                    .iter()
+                    .filter(|m| m.counselor_id.as_deref() == Some(c.id.as_str()))
+                    .map(|m| m.student_count)
+                    .sum();
+                let role_lbl = if c.role == "koordinator" {
+                    "Koordinator BK"
+                } else {
+                    "Guru BK"
+                };
+                let cls_lbl = if classes.is_empty() {
+                    "Belum ada rombel asuh".to_string()
+                } else {
+                    classes.join(", ")
+                };
+                let _ = writeln!(
+                    out,
+                    "- {} ({role_lbl}) | Total: {total_siswa} siswa | Rombel: {cls_lbl}",
+                    c.name
+                );
+            }
+            let unassigned: Vec<String> = matrix
+                .iter()
+                .filter(|m| m.counselor_id.is_none())
+                .map(|m| format!("{} ({} siswa)", m.class_name, m.student_count))
+                .collect();
+            if !unassigned.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "- Rombel belum memiliki pengampu ({}): {}",
+                    unassigned.len(),
+                    unassigned.join(", ")
+                );
+            }
+        }
+
+        if let Some(sum) = summary {
+            let km = &sum.key_metrics;
+            let fu = &sum.follow_up_summary;
+            let _ = writeln!(
+                out,
+                "\nRingkasan Eksekutif Tingkat Sekolah (Agregat Non-Rahasia, TA {}):",
+                sum.academic_year
+            );
+            let _ = writeln!(
+                out,
+                "- Siswa Aktif: {} ({} rombel) | Guru BK Aktif: {} | Layanan Terlaksana: {} | Progres RPL: {}/{} ({:.1}%) | Pantauan Early Warning: {} siswa",
+                km.total_active_students,
+                km.total_classes,
+                km.active_counselors_count,
+                km.total_services_realized,
+                km.rpl_terlaksana,
+                km.rpl_total,
+                km.rpl_completion_percent,
+                km.early_warning_students_count
+            );
+            let dom_line: Vec<String> = sum
+                .domain_distribution
+                .iter()
+                .map(|d| format!("{}: {} realisasi / {} RPL", d.domain, d.journal_count, d.rpl_count))
+                .collect();
+            let _ = writeln!(out, "- Distribusi 4 Bidang: {}", dom_line.join(" | "));
+            let _ = writeln!(
+                out,
+                "- Rekap Tindak Lanjut: Home Visit {}, Konferensi Kasus {}, Referral {}, Informed Consent {}",
+                fu.home_visit_count,
+                fu.case_conference_count,
+                fu.referral_count,
+                fu.informed_consent_count
+            );
+            if !sum.grade_level_stats.is_empty() {
+                let gr_line: Vec<String> = sum
+                    .grade_level_stats
+                    .iter()
+                    .map(|g| {
+                        format!(
+                            "Tingkat {}: {} siswa, {} layanan, {} EW",
+                            g.grade_level, g.students_count, g.services_realized_count, g.early_warning_count
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(out, "- Per Tingkat Kelas: {}", gr_line.join(" | "));
+            }
+        }
+    }
+
+    if !wants_agenda
+        && !wants_students
+        && !wants_rpl
+        && !wants_journal
+        && !wants_evaluation
+        && !wants_team_or_school
         && let Ok(summary) = tool_get_app_summary(conn)
     {
         let st_active = summary["students"]["active"].as_i64().unwrap_or(0);
@@ -2155,7 +2300,8 @@ ATURAN WAJIB:\n\
 1. Jawab HANYA berdasarkan blok [DATA AKTUAL SI GURU BK] di bawah. Jangan pernah mengarang nama siswa, tanggal, angka, atau agenda di luar data tersebut.\n\
 2. DILARANG KERAS meminta ID internal database kepada pengguna (seperti \"ID RPL\", \"ID siswa\", atau \"ID agenda\").\n\
 3. Jawab singkat dalam Bahasa Indonesia, langsung ke inti, gunakan poin (`- `) bila merinci daftar, dan nyatakan dengan jujur jika data yang dicari kosong.\n\
-4. Jika pengguna meminta membuat atau mengusulkan jadwal/agenda baru, gunakan tool `create_calendar_event` sebagai draf usulan (jangan katakan sudah tersimpan karena tetap menunggu konfirmasi pengguna).\n\n\
+4. Patuhi asas kerahasiaan BK: untuk ringkasan tingkat sekolah atau pembagian tim, sampaikan hanya data agregat dan administratif—jangan pernah membocorkan isi catatan sesi konseling atau keluhan pribadi konseli.\n\
+5. Jika pengguna meminta membuat atau mengusulkan jadwal/agenda baru, gunakan tool `create_calendar_event` sebagai draf usulan (jangan katakan sudah tersimpan karena tetap menunggu konfirmasi pengguna).\n\n\
 {context_block}"
     )
 }

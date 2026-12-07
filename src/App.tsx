@@ -5,6 +5,7 @@ import {
   AlertCircle,
   BarChart3,
   BookOpenCheck,
+  Building2,
   CalendarDays,
   ClipboardCheck,
   Download,
@@ -20,6 +21,7 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -33,6 +35,7 @@ import { PinLockScreen, type PinScreenMode } from './components/PinLockScreen';
 import {
   Card,
   Modal,
+  StatusBadge,
   ToastRegion,
   btnPrimary,
   btnSecondary,
@@ -59,11 +62,14 @@ import {
   type AvailableAppUpdate,
 } from './lib/updater';
 import {
+  getClassAssignmentMatrix,
   getSchoolSettings,
   listAkpdQuestions,
   listAkpdResponses,
   listBehaviorLogs,
   listBkCaseDocuments,
+  listBkClassAssignments,
+  listBkCounselors,
   listBkEvaluations,
   listBkJournals,
   listCounselingRecords,
@@ -80,7 +86,7 @@ import {
   updateActiveAcademicYear,
 } from './db/queries';
 import { seedDatabase } from './db/seed';
-import { computeEarlyWarnings, isStudentActive } from './lib/bkLogic';
+import { computeEarlyWarnings, isStudentActive, normalizeClassToken } from './lib/bkLogic';
 import { BerandaPage } from './pages/BerandaPage';
 import type { PrefillRplRequest } from './pages/ProgramRplPage';
 import type { PrefillCounselingRequest } from './pages/ServicesCasesPage';
@@ -108,6 +114,9 @@ const ServicesCasesPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
 );
+const PrincipalDashboardPage = lazy(() =>
+  import('./pages/PrincipalDashboardPage').then((m) => ({ default: m.PrincipalDashboardPage })),
+);
 const StudentsPage = lazy(() =>
   import('./pages/StudentsPage').then((m) => ({ default: m.StudentsPage })),
 );
@@ -119,8 +128,11 @@ import type {
   AkpdResponse,
   BehaviorLog,
   BkCaseDocument,
+  BkClassAssignment,
+  BkCounselor,
   BkEvaluationEntry,
   BkJournalEntry,
+  ClassAssignmentMatrixRow,
   CounselingRecord,
   CustomInstrumentItemRow,
   CustomInstrumentRow,
@@ -137,6 +149,8 @@ import type {
 } from './types/models';
 import type { ReportsSubTab } from './pages/ReportsPage';
 
+const ACTIVE_COUNSELOR_STORAGE_KEY = 'sigurubk_active_counselor_id_v1';
+
 const SIDEBAR_ITEMS: Array<{
   key: NavKey;
   label: string;
@@ -150,6 +164,7 @@ const SIDEBAR_ITEMS: Array<{
   { key: 'layanan', label: 'Layanan & Kasus', icon: MessageSquareHeart },
   { key: 'persuratan', label: 'Persuratan', icon: Mail },
   { key: 'laporan', label: 'Jurnal, Laporan & Evaluasi', icon: BarChart3 },
+  { key: 'kepala_sekolah', label: 'Dasbor Kepala Sekolah', icon: Building2 },
   { key: 'pengaturan', label: 'Pengaturan & Keamanan', icon: Settings },
   { key: 'tentang', label: 'Tentang Aplikasi', icon: Info },
 ];
@@ -197,6 +212,16 @@ export function App() {
   const [guestBook, setGuestBook] = useState<GuestBookEntry[]>([]);
   const [generatedLetters, setGeneratedLetters] = useState<GeneratedLetter[]>([]);
   const [caseDocuments, setCaseDocuments] = useState<BkCaseDocument[]>([]);
+  const [bkCounselors, setBkCounselors] = useState<BkCounselor[]>([]);
+  const [classAssignments, setClassAssignments] = useState<BkClassAssignment[]>([]);
+  const [assignmentMatrix, setAssignmentMatrix] = useState<ClassAssignmentMatrixRow[]>([]);
+  const [activeCounselorId, setActiveCounselorId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(ACTIVE_COUNSELOR_STORAGE_KEY) || 'ALL';
+    } catch {
+      return 'ALL';
+    }
+  });
 
   const [selectedStudentId, setSelectedStudentId] = useState<number | null>(null);
   const [prefillRpl, setPrefillRpl] = useState<PrefillRplRequest | null>(null);
@@ -235,8 +260,9 @@ export function App() {
 
   const loadAllData = useCallback(async (executor: SqlExecutor) => {
     const reqId = ++loadDataReqIdRef.current;
+    const cfg = await getSchoolSettings(executor);
+    const activeYr = (cfg.active_academic_year ?? '').trim() || '2025/2026';
     const [
-      cfg,
       stList,
       qList,
       respList,
@@ -254,8 +280,10 @@ export function App() {
       gbList,
       letterList,
       caseDocList,
+      counselorList,
+      assignList,
+      matrixList,
     ] = await Promise.all([
-      getSchoolSettings(executor),
       listStudents(executor),
       listAkpdQuestions(executor),
       listAkpdResponses(executor),
@@ -273,10 +301,13 @@ export function App() {
       listGuestBook(executor),
       listGeneratedLetters(executor),
       listBkCaseDocuments(executor),
+      listBkCounselors(executor, true),
+      listBkClassAssignments(executor, activeYr),
+      getClassAssignmentMatrix(executor, activeYr),
     ]);
     if (reqId !== loadDataReqIdRef.current) return cfg;
     setSettings(cfg);
-    setAcademicYear((cfg.active_academic_year ?? '').trim() || '2025/2026');
+    setAcademicYear(activeYr);
     setStudents(stList);
     setQuestions(qList);
     setAkpdResponses(respList);
@@ -294,6 +325,14 @@ export function App() {
     setGuestBook(gbList);
     setGeneratedLetters(letterList);
     setCaseDocuments(caseDocList);
+    setBkCounselors(counselorList);
+    setClassAssignments(assignList);
+    setAssignmentMatrix(matrixList);
+    setActiveCounselorId((prev) => {
+      if (prev === 'ALL') return 'ALL';
+      const stillActive = counselorList.some((c) => c.id === prev && c.isActive);
+      return stillActive ? prev : 'ALL';
+    });
     return cfg;
   }, []);
 
@@ -510,33 +549,202 @@ export function App() {
     };
   }, [settings?.pin_hash, settings?.auto_lock_minutes, locked, lockApp, lanStatus.running]);
 
+  const handleSelectActiveCounselor = useCallback((nextId: string) => {
+    setActiveCounselorId(nextId);
+    try {
+      localStorage.setItem(ACTIVE_COUNSELOR_STORAGE_KEY, nextId);
+    } catch {
+      // Abaikan jika localStorage dibatasi.
+    }
+  }, []);
+
+  const activeCounselors = useMemo(
+    () => bkCounselors.filter((c) => c.isActive),
+    [bkCounselors],
+  );
+  const activeCounselor = useMemo(
+    () =>
+      activeCounselorId !== 'ALL'
+        ? (activeCounselors.find((c) => c.id === activeCounselorId) ?? null)
+        : null,
+    [activeCounselors, activeCounselorId],
+  );
+  const assignedClasses = useMemo(() => {
+    if (!activeCounselor) return [];
+    return classAssignments
+      .filter((a) => a.academicYear === academicYear && a.counselorId === activeCounselor.id)
+      .map((a) => a.className);
+  }, [activeCounselor, classAssignments, academicYear]);
+  const assignedClassTokens = useMemo(
+    () => new Set(assignedClasses.map((c) => normalizeClassToken(c))),
+    [assignedClasses],
+  );
+
+  const scopedStudents = useMemo(
+    () =>
+      activeCounselor
+        ? students.filter((s) => assignedClassTokens.has(normalizeClassToken(s.class_name)))
+        : students,
+    [activeCounselor, students, assignedClassTokens],
+  );
+  const scopedStudentIds = useMemo(
+    () => new Set(scopedStudents.map((s) => s.id)),
+    [scopedStudents],
+  );
+  const scopedAkpdResponses = useMemo(
+    () =>
+      activeCounselor
+        ? akpdResponses.filter((r) => scopedStudentIds.has(r.student_id))
+        : akpdResponses,
+    [activeCounselor, akpdResponses, scopedStudentIds],
+  );
+  const scopedSociometry = useMemo(
+    () =>
+      activeCounselor
+        ? sociometrySessions.filter((s) => assignedClassTokens.has(normalizeClassToken(s.class_name)))
+        : sociometrySessions,
+    [activeCounselor, sociometrySessions, assignedClassTokens],
+  );
+  const scopedBehaviorLogs = useMemo(
+    () =>
+      activeCounselor
+        ? behaviorLogs.filter((b) => scopedStudentIds.has(b.student_id))
+        : behaviorLogs,
+    [activeCounselor, behaviorLogs, scopedStudentIds],
+  );
+  const scopedCounselingRecords = useMemo(
+    () =>
+      activeCounselor
+        ? counselingRecords.filter((c) =>
+            c.counselor_id
+              ? c.counselor_id === activeCounselor.id
+              : scopedStudentIds.has(c.student_id),
+          )
+        : counselingRecords,
+    [activeCounselor, counselingRecords, scopedStudentIds],
+  );
+  const scopedInbox = useMemo(
+    () =>
+      activeCounselor
+        ? studentInbox.filter((i) => assignedClassTokens.has(normalizeClassToken(i.class_name)))
+        : studentInbox,
+    [activeCounselor, studentInbox, assignedClassTokens],
+  );
+  const scopedHomeVisits = useMemo(
+    () =>
+      activeCounselor
+        ? homeVisits.filter((h) => scopedStudentIds.has(h.student_id))
+        : homeVisits,
+    [activeCounselor, homeVisits, scopedStudentIds],
+  );
+  const scopedGuestBook = useMemo(
+    () =>
+      activeCounselor
+        ? guestBook.filter(
+            (g) => g.related_student_id === null || scopedStudentIds.has(g.related_student_id),
+          )
+        : guestBook,
+    [activeCounselor, guestBook, scopedStudentIds],
+  );
+  const scopedLetters = useMemo(
+    () =>
+      activeCounselor
+        ? generatedLetters.filter(
+            (l) => l.student_id !== null && scopedStudentIds.has(l.student_id),
+          )
+        : generatedLetters,
+    [activeCounselor, generatedLetters, scopedStudentIds],
+  );
+  const scopedRplDocuments = useMemo(
+    () =>
+      activeCounselor
+        ? rplDocuments.filter((r) => {
+            if (r.counselor_id) return r.counselor_id === activeCounselor.id;
+            const clsTok = normalizeClassToken(r.target_class);
+            return clsTok === 'semuakelas' || assignedClassTokens.has(clsTok);
+          })
+        : rplDocuments,
+    [activeCounselor, rplDocuments, assignedClassTokens],
+  );
+  const scopedBkJournals = useMemo(
+    () =>
+      activeCounselor
+        ? bkJournals.filter((j) => {
+            if (j.counselor_id) return j.counselor_id === activeCounselor.id;
+            const sasTok = normalizeClassToken(j.sasaran);
+            if (assignedClassTokens.has(sasTok)) return true;
+            const open = j.sasaran.lastIndexOf('(');
+            const close = j.sasaran.lastIndexOf(')');
+            if (open >= 0 && close > open) {
+              return assignedClassTokens.has(normalizeClassToken(j.sasaran.slice(open + 1, close)));
+            }
+            return false;
+          })
+        : bkJournals,
+    [activeCounselor, bkJournals, assignedClassTokens],
+  );
+  const scopedCaseDocuments = useMemo(
+    () =>
+      activeCounselor
+        ? caseDocuments.filter((doc) => {
+            if (doc.counselor_id) return doc.counselor_id === activeCounselor.id;
+            if (doc.student_id !== null && scopedStudentIds.has(doc.student_id)) return true;
+            try {
+              const parsed = JSON.parse(doc.payload_json) as { studentClass?: string };
+              return assignedClassTokens.has(normalizeClassToken(parsed.studentClass ?? ''));
+            } catch {
+              return false;
+            }
+          })
+        : caseDocuments,
+    [activeCounselor, caseDocuments, scopedStudentIds, assignedClassTokens],
+  );
+
+  const effectiveSettings = useMemo(() => {
+    if (!settings) return null;
+    if (!activeCounselor) return settings;
+    return {
+      ...settings,
+      counselor_name: activeCounselor.name,
+      counselor_nip: activeCounselor.nip,
+    };
+  }, [settings, activeCounselor]);
+
+  const availableAcademicYears = useMemo(() => {
+    const set = new Set<string>([academicYear]);
+    for (const r of rplDocuments) if (r.academic_year.trim()) set.add(r.academic_year.trim());
+    for (const a of akpdResponses) if (a.academic_year.trim()) set.add(a.academic_year.trim());
+    for (const asg of classAssignments) if (asg.academicYear.trim()) set.add(asg.academicYear.trim());
+    return Array.from(set);
+  }, [academicYear, rplDocuments, akpdResponses, classAssignments]);
+
   const warnings = useMemo(
     () =>
       computeEarlyWarnings({
-        students,
-        akpdResponses,
+        students: scopedStudents,
+        akpdResponses: scopedAkpdResponses,
         akpdQuestions: questions,
-        sociometrySessions,
-        behaviorLogs,
+        sociometrySessions: scopedSociometry,
+        behaviorLogs: scopedBehaviorLogs,
       }),
-    [students, akpdResponses, questions, sociometrySessions, behaviorLogs],
+    [scopedStudents, scopedAkpdResponses, questions, scopedSociometry, scopedBehaviorLogs],
   );
 
   const activeStudentsCount = useMemo(
-    () => students.filter((s) => isStudentActive(s)).length,
-    [students],
+    () => scopedStudents.filter((s) => isStudentActive(s)).length,
+    [scopedStudents],
   );
   const classCount = useMemo(
-    () => new Set(students.filter((s) => isStudentActive(s)).map((s) => s.class_name)).size,
-    [students],
+    () => new Set(scopedStudents.filter((s) => isStudentActive(s)).map((s) => s.class_name)).size,
+    [scopedStudents],
   );
   const activeAkpdCount = useMemo(() => {
-    const activeIds = new Set(students.filter((s) => isStudentActive(s)).map((s) => s.id));
-    return akpdResponses.filter((r) => activeIds.has(r.student_id)).length;
-  }, [students, akpdResponses]);
+    const activeIds = new Set(scopedStudents.filter((s) => isStudentActive(s)).map((s) => s.id));
+    return scopedAkpdResponses.filter((r) => activeIds.has(r.student_id)).length;
+  }, [scopedStudents, scopedAkpdResponses]);
   const newInboxCount = useMemo(
-    () => studentInbox.filter((i) => i.status === 'Baru').length,
-    [studentInbox],
+    () => scopedInbox.filter((i) => i.status === 'Baru').length,
+    [scopedInbox],
   );
 
   if (loading) {
@@ -789,6 +997,66 @@ export function App() {
       {/* Area Konten Utama */}
       <main className="min-w-0 flex-1 overflow-y-auto p-6 lg:p-8">
         <div className="mx-auto max-w-7xl">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E2E8F0] bg-white px-4 py-2.5 shadow-xs print:hidden">
+            <div className="flex flex-wrap items-center gap-2">
+              {activeCounselor ? (
+                <>
+                  <StatusBadge tone="teal" icon={<UserCheck className="h-3.5 w-3.5" />}>
+                    Filter Rombel Asuh Aktif: {activeCounselor.name}
+                  </StatusBadge>
+                  {assignedClasses.length > 0 ? (
+                    <span className="text-xs font-medium text-[#475569]">
+                      {assignedClasses.length} rombel ({assignedClasses.join(', ')})
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('pengaturan')}
+                      className="text-xs font-medium text-[#B45309] hover:underline"
+                    >
+                      Belum ada rombel asuh pada TA {academicYear} — atur di Pengaturan
+                    </button>
+                  )}
+                </>
+              ) : (
+                <span className="flex items-center gap-2 text-xs text-[#475569]">
+                  <Building2 className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                  <span>
+                    Menampilkan <strong className="text-[#0F172A]">Semua Rombel (Sekolah)</strong> • TA{' '}
+                    <span className="tabular-nums font-medium">{academicYear}</span>
+                  </span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="active-counselor-select"
+                className="text-xs font-semibold text-[#334155]"
+              >
+                Guru BK Aktif:
+              </label>
+              <select
+                id="active-counselor-select"
+                value={activeCounselor ? activeCounselor.id : 'ALL'}
+                onChange={(e) => handleSelectActiveCounselor(e.target.value)}
+                className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] focus:border-[#0F766E] focus:ring-2 focus:ring-[#0F766E]/20 focus:outline-none"
+              >
+                <option value="ALL">Semua Rombel (Sekolah)</option>
+                {activeCounselors.map((c) => {
+                  const cnt = classAssignments.filter(
+                    (a) => a.academicYear === academicYear && a.counselorId === c.id,
+                  ).length;
+                  return (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.role === 'koordinator' ? 'Koordinator' : 'Guru BK'} • {cnt} rombel)
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          </div>
+
           {availableUpdate && !updateBannerDismissed && (
             <div
               role="region"
@@ -841,15 +1109,15 @@ export function App() {
 
           {activeTab === 'beranda' && (
             <BerandaPage
-              settings={settings}
-              students={students}
+              settings={effectiveSettings ?? settings}
+              students={scopedStudents}
               totalStudents={activeStudentsCount}
               classCount={classCount}
               akpdCount={activeAkpdCount}
-              rplCount={rplDocuments.length}
+              rplCount={scopedRplDocuments.length}
               warnings={warnings}
-              counselingRecords={counselingRecords}
-              studentInbox={studentInbox}
+              counselingRecords={scopedCounselingRecords}
+              studentInbox={scopedInbox}
               onNavigate={setActiveTab}
               onOpenStudent={(stId) => {
                 setSelectedStudentId(stId);
@@ -868,8 +1136,8 @@ export function App() {
             {activeTab === 'siswa' && (
             <StudentsPage
               db={db}
-              settings={settings}
-              students={students}
+              settings={effectiveSettings ?? settings}
+              students={scopedStudents}
               questions={questions}
               academicYear={academicYear}
               onChangeAcademicYear={handleChangeAcademicYear}
@@ -887,11 +1155,11 @@ export function App() {
           {activeTab === 'asesmen' && (
             <AssessmentsPage
               db={db}
-              settings={settings}
-              students={students}
+              settings={effectiveSettings ?? settings}
+              students={scopedStudents}
               questions={questions}
-              responses={akpdResponses}
-              sociometrySessions={sociometrySessions}
+              responses={scopedAkpdResponses}
+              sociometrySessions={scopedSociometry}
               otherAssessments={otherAssessments}
               customInstruments={customInstruments}
               customInstrumentItems={customInstrumentItems}
@@ -925,11 +1193,11 @@ export function App() {
           {activeTab === 'program' && (
             <ProgramRplPage
               db={db}
-              settings={settings}
-              students={students}
+              settings={effectiveSettings ?? settings}
+              students={scopedStudents}
               questions={questions}
-              responses={akpdResponses}
-              rplDocuments={rplDocuments}
+              responses={scopedAkpdResponses}
+              rplDocuments={scopedRplDocuments}
               academicYear={academicYear}
               prefillRpl={prefillRpl}
               onClearPrefill={() => setPrefillRpl(null)}
@@ -943,6 +1211,7 @@ export function App() {
                 setReportsSubTab('evaluasi');
                 setActiveTab('laporan');
               }}
+              activeCounselorId={activeCounselor?.id ?? null}
               onReload={reloadAll}
               notify={notify}
             />
@@ -951,8 +1220,8 @@ export function App() {
           {activeTab === 'kalender' && (
             <CalendarPage
               db={db}
-              settings={settings}
-              rplDocuments={rplDocuments}
+              settings={effectiveSettings ?? settings}
+              rplDocuments={scopedRplDocuments}
               onNavigate={(t) => setActiveTab(t)}
               onReload={reloadAll}
               notify={notify}
@@ -962,13 +1231,13 @@ export function App() {
           {activeTab === 'layanan' && (
             <ServicesCasesPage
               db={db}
-              settings={settings}
-              students={students}
-              counselingRecords={counselingRecords}
-              studentInbox={studentInbox}
-              behaviorLogs={behaviorLogs}
-              homeVisits={homeVisits}
-              guestBook={guestBook}
+              settings={effectiveSettings ?? settings}
+              students={scopedStudents}
+              counselingRecords={scopedCounselingRecords}
+              studentInbox={scopedInbox}
+              behaviorLogs={scopedBehaviorLogs}
+              homeVisits={scopedHomeVisits}
+              guestBook={scopedGuestBook}
               sensitiveUnlocked={sensitiveUnlocked}
               onSetSensitiveUnlocked={setSensitiveUnlocked}
               prefillCounseling={prefillCounseling}
@@ -978,6 +1247,7 @@ export function App() {
                 setActiveTab('persuratan');
               }}
               onNavigate={setActiveTab}
+              activeCounselorId={activeCounselor?.id ?? null}
               onReload={reloadAll}
               notify={notify}
             />
@@ -986,12 +1256,13 @@ export function App() {
           {activeTab === 'persuratan' && (
             <LettersPage
               db={db}
-              settings={settings}
-              students={students}
-              generatedLetters={generatedLetters}
-              caseDocuments={caseDocuments}
+              settings={effectiveSettings ?? settings}
+              students={scopedStudents}
+              generatedLetters={scopedLetters}
+              caseDocuments={scopedCaseDocuments}
               prefillCaseDoc={prefillCaseDoc}
               onClearPrefillCaseDoc={() => setPrefillCaseDoc(null)}
+              activeCounselorId={activeCounselor?.id ?? null}
               onReload={reloadAll}
               notify={notify}
             />
@@ -1000,21 +1271,32 @@ export function App() {
           {activeTab === 'laporan' && (
             <ReportsPage
               db={db}
-              settings={settings}
-              students={students}
-              rplDocuments={rplDocuments}
-              bkJournals={bkJournals}
+              settings={effectiveSettings ?? settings}
+              students={scopedStudents}
+              rplDocuments={scopedRplDocuments}
+              bkJournals={scopedBkJournals}
               bkEvaluations={bkEvaluations}
-              counselingRecords={counselingRecords}
-              homeVisits={homeVisits}
-              behaviorLogs={behaviorLogs}
-              guestBook={guestBook}
+              counselingRecords={scopedCounselingRecords}
+              homeVisits={scopedHomeVisits}
+              behaviorLogs={scopedBehaviorLogs}
+              guestBook={scopedGuestBook}
               academicYear={academicYear}
               onChangeAcademicYear={handleChangeAcademicYear}
               initialSubTab={reportsSubTab}
               prefillEvalRplId={prefillEvalRplId}
               onClearPrefillEvalRplId={() => setPrefillEvalRplId(null)}
+              activeCounselorId={activeCounselor?.id ?? null}
               onReload={reloadAll}
+              notify={notify}
+            />
+          )}
+
+          {activeTab === 'kepala_sekolah' && (
+            <PrincipalDashboardPage
+              db={db}
+              settings={settings}
+              academicYear={academicYear}
+              availableAcademicYears={availableAcademicYears}
               notify={notify}
             />
           )}
@@ -1024,6 +1306,9 @@ export function App() {
               db={db}
               dbStatus={dbStatus}
               settings={settings}
+              academicYear={academicYear}
+              bkCounselors={bkCounselors}
+              assignmentMatrix={assignmentMatrix}
               theme={theme}
               onChangeTheme={handleChangeTheme}
               onNavigate={(t) => {

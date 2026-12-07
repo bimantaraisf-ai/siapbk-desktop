@@ -39,6 +39,8 @@ const ALL_TABLES = [
   'bk_case_documents',
   'calendar_events',
   'calendar_integrations',
+  'bk_counselors',
+  'bk_class_assignments',
 ] as const;
 
 type RowRecord = Record<string, unknown>;
@@ -257,6 +259,7 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       asesmen_proses: '',
       asesmen_hasil: '',
       catatan_tindak_lanjut: '',
+      counselor_id: null,
       created_at: ts,
       ...row,
     };
@@ -274,6 +277,7 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       hasil_tindak_lanjut: '',
       source_type: 'manual',
       source_id: null,
+      counselor_id: null,
       created_at: ts,
       ...row,
     };
@@ -314,8 +318,26 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       location: '',
       payload_json: '{}',
       summary: '',
+      counselor_id: null,
       created_at: ts,
       updated_at: ts,
+      ...row,
+    };
+  }
+  if (table === 'bk_counselors') {
+    return {
+      nip: '',
+      role: 'guru_bk',
+      phone: '',
+      is_active: 1,
+      created_at: ts,
+      updated_at: ts,
+      ...row,
+    };
+  }
+  if (table === 'bk_class_assignments') {
+    return {
+      created_at: ts,
       ...row,
     };
   }
@@ -378,7 +400,11 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
     table === 'guest_book' ||
     table === 'generated_letters'
   ) {
-    return { synced_at: '', ...row };
+    return {
+      ...(table === 'counseling_records' ? { counselor_id: null } : {}),
+      synced_at: '',
+      ...row,
+    };
   }
   return row;
 }
@@ -472,7 +498,13 @@ export function createBrowserLocalDb(storageKey = STORAGE_KEY): SqlExecutor {
       if (parsedInsert) {
         const { orIgnore, table, cols, valTuples, conflictColsRaw, doUpdateRaw } = parsedInsert;
         const rows = state.tables[table] ?? [];
-        const stringIdTables = new Set(['akpd_questions', 'custom_instruments', 'custom_instrument_items']);
+        const stringIdTables = new Set([
+          'akpd_questions',
+          'custom_instruments',
+          'custom_instrument_items',
+          'bk_counselors',
+          'bk_class_assignments',
+        ]);
         let rowsAffected = 0;
         let lastInsertId = 0;
 

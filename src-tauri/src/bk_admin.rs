@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::backup::{format_utc_iso, now_unix_secs};
-use crate::db::DbState;
+use crate::db::{DbState, ensure_default_counselor_if_empty_on_conn};
 use crate::local_ai::ensure_db_unlocked;
 
 pub const SERVICE_DOMAINS: [&str; 4] = ["Pribadi", "Sosial", "Belajar", "Karier"];
@@ -33,6 +33,8 @@ pub struct BkJournalEntry {
     pub hasil_tindak_lanjut: String,
     pub source_type: String,
     pub source_id: Option<i64>,
+    #[serde(default)]
+    pub counselor_id: Option<String>,
     pub created_at: String,
 }
 
@@ -209,7 +211,7 @@ fn read_journal_by_source(
     conn.query_row(
         "SELECT id, tanggal, waktu_jp, bidang_layanan, komponen_layanan, jenis_kegiatan,
                 sasaran, jumlah_peserta, jumlah_laki, jumlah_perempuan, uraian_kegiatan,
-                hasil_tindak_lanjut, source_type, source_id, created_at
+                hasil_tindak_lanjut, source_type, source_id, counselor_id, created_at
          FROM bk_journals
          WHERE source_type = $1 AND source_id = $2
          LIMIT 1;",
@@ -230,7 +232,8 @@ fn read_journal_by_source(
                 hasil_tindak_lanjut: r.get(11)?,
                 source_type: r.get(12)?,
                 source_id: r.get(13)?,
-                created_at: r.get(14)?,
+                counselor_id: r.get(14)?,
+                created_at: r.get(15)?,
             })
         },
     )
@@ -251,6 +254,7 @@ struct JournalUpsert<'a> {
     hasil_tindak_lanjut: &'a str,
     source_type: &'a str,
     source_id: i64,
+    counselor_id: Option<&'a str>,
 }
 
 fn upsert_journal_source_on_conn(
@@ -261,8 +265,8 @@ fn upsert_journal_source_on_conn(
         "INSERT INTO bk_journals (
             tanggal, waktu_jp, bidang_layanan, komponen_layanan, jenis_kegiatan,
             sasaran, jumlah_peserta, jumlah_laki, jumlah_perempuan,
-            uraian_kegiatan, hasil_tindak_lanjut, source_type, source_id
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+            uraian_kegiatan, hasil_tindak_lanjut, source_type, source_id, counselor_id
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
          ON CONFLICT(source_type, source_id)
          WHERE trim(source_type) <> '' AND source_type <> 'manual' AND source_id IS NOT NULL
          DO UPDATE SET
@@ -276,7 +280,8 @@ fn upsert_journal_source_on_conn(
             jumlah_laki = excluded.jumlah_laki,
             jumlah_perempuan = excluded.jumlah_perempuan,
             uraian_kegiatan = excluded.uraian_kegiatan,
-            hasil_tindak_lanjut = excluded.hasil_tindak_lanjut;",
+            hasil_tindak_lanjut = excluded.hasil_tindak_lanjut,
+            counselor_id = COALESCE(excluded.counselor_id, bk_journals.counselor_id);",
         params![
             entry.tanggal,
             entry.waktu_jp,
@@ -290,7 +295,8 @@ fn upsert_journal_source_on_conn(
             entry.uraian_kegiatan,
             entry.hasil_tindak_lanjut,
             entry.source_type,
-            entry.source_id
+            entry.source_id,
+            entry.counselor_id
         ],
     )
     .map_err(|err| format!("Gagal menyinkronkan kegiatan ke Jurnal BK: {err}"))?;
@@ -310,7 +316,7 @@ pub fn mark_rpl_realized_and_sync_journal_on_conn(
             "SELECT topic, target_class, service_domain, komponen_pop, service_component,
                     jenis_layanan, alokasi_waktu, tanggal_rencana, tanggal_realisasi,
                     tanggal_pelaksanaan, catatan_tindak_lanjut, catatan_evaluasi,
-                    identifikasi_layanan, kegiatan_awal, inti_memahami
+                    identifikasi_layanan, kegiatan_awal, inti_memahami, counselor_id
              FROM rpl_documents WHERE id = $1;",
             [input.rpl_id],
             |r| {
@@ -330,6 +336,7 @@ pub fn mark_rpl_realized_and_sync_journal_on_conn(
                     r.get::<_, String>(12)?,
                     r.get::<_, String>(13)?,
                     r.get::<_, String>(14)?,
+                    r.get::<_, Option<String>>(15).ok().flatten(),
                 ))
             },
         )
@@ -351,6 +358,7 @@ pub fn mark_rpl_realized_and_sync_journal_on_conn(
         identifikasi_layanan,
         kegiatan_awal,
         inti_memahami,
+        counselor_id,
     ) = row;
 
     let realized_date = opt_trimmed(input.tanggal_realisasi)
@@ -427,6 +435,7 @@ pub fn mark_rpl_realized_and_sync_journal_on_conn(
             hasil_tindak_lanjut: &tindak_lanjut,
             source_type: "rpl",
             source_id: input.rpl_id,
+            counselor_id: counselor_id.as_deref(),
         },
     )
 }
@@ -471,7 +480,8 @@ pub fn sync_counseling_to_journal_on_conn(
     let row = conn
         .query_row(
             "SELECT c.session_date, c.service_type, c.symptoms, c.diagnosis, c.summary, c.follow_up_plan,
-                    COALESCE(s.full_name, 'Konseli'), COALESCE(s.class_name, ''), COALESCE(s.gender, 'L')
+                    COALESCE(s.full_name, 'Konseli'), COALESCE(s.class_name, ''), COALESCE(s.gender, 'L'),
+                    c.counselor_id
              FROM counseling_records c
              LEFT JOIN students s ON s.id = c.student_id
              WHERE c.id = $1;",
@@ -487,6 +497,7 @@ pub fn sync_counseling_to_journal_on_conn(
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
                     r.get::<_, String>(8)?,
+                    r.get::<_, Option<String>>(9).ok().flatten(),
                 ))
             },
         )
@@ -502,6 +513,7 @@ pub fn sync_counseling_to_journal_on_conn(
         student_name,
         class_name,
         gender,
+        counselor_id,
     ) = row;
 
     let combined_text = format!("{symptoms} {diagnosis} {summary}");
@@ -543,6 +555,7 @@ pub fn sync_counseling_to_journal_on_conn(
             hasil_tindak_lanjut: &hasil,
             source_type: "counseling",
             source_id: counseling_id,
+            counselor_id: counselor_id.as_deref(),
         },
     )
 }
@@ -1457,6 +1470,8 @@ pub struct BkCaseDocument {
     pub location: String,
     pub payload_json: String,
     pub summary: String,
+    #[serde(default)]
+    pub counselor_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1473,6 +1488,8 @@ pub struct SaveBkCaseDocumentInput {
     pub location: String,
     pub payload_json: String,
     pub summary: String,
+    #[serde(default)]
+    pub counselor_id: Option<String>,
     #[serde(default)]
     pub sync_to_journal: bool,
 }
@@ -1639,7 +1656,7 @@ pub fn next_case_document_number(
 fn read_case_document_by_id(conn: &Connection, id: i64) -> Result<BkCaseDocument, String> {
     conn.query_row(
         "SELECT id, doc_type, document_number, student_id, event_date, event_time,
-                location, payload_json, summary, created_at, updated_at
+                location, payload_json, summary, counselor_id, created_at, updated_at
          FROM bk_case_documents
          WHERE id = $1;",
         [id],
@@ -1654,8 +1671,9 @@ fn read_case_document_by_id(conn: &Connection, id: i64) -> Result<BkCaseDocument
                 location: r.get(6)?,
                 payload_json: r.get(7)?,
                 summary: r.get(8)?,
-                created_at: r.get(9)?,
-                updated_at: r.get(10)?,
+                counselor_id: r.get(9)?,
+                created_at: r.get(10)?,
+                updated_at: r.get(11)?,
             })
         },
     )
@@ -1674,7 +1692,7 @@ pub fn list_bk_case_documents_on_conn(
     let mut stmt = conn
         .prepare(
             "SELECT id, doc_type, document_number, student_id, event_date, event_time,
-                    location, payload_json, summary, created_at, updated_at
+                    location, payload_json, summary, counselor_id, created_at, updated_at
              FROM bk_case_documents
              WHERE ($1 IS NULL OR doc_type = $1)
                AND ($2 IS NULL OR student_id = $2)
@@ -1693,8 +1711,9 @@ pub fn list_bk_case_documents_on_conn(
                 location: r.get(6)?,
                 payload_json: r.get(7)?,
                 summary: r.get(8)?,
-                created_at: r.get(9)?,
-                updated_at: r.get(10)?,
+                counselor_id: r.get(9)?,
+                created_at: r.get(10)?,
+                updated_at: r.get(11)?,
             })
         })
         .map_err(|err| format!("Gagal membaca daftar dokumen kasus POP BK: {err}"))?;
@@ -1848,6 +1867,7 @@ fn sync_case_doc_to_journal_on_conn(
             hasil_tindak_lanjut: &hasil,
             source_type: &doc.doc_type,
             source_id: doc.id,
+            counselor_id: doc.counselor_id.as_deref(),
         },
     )
 }
@@ -1909,6 +1929,7 @@ pub fn save_bk_case_document_on_conn(
         input.summary.trim().to_string()
     };
 
+    let counselor_id = opt_trimmed(input.counselor_id);
     let doc_id = if let Some(existing_id) = input.id.filter(|&id| id > 0) {
         let updated = conn
             .execute(
@@ -1921,8 +1942,9 @@ pub fn save_bk_case_document_on_conn(
                      location = $6,
                      payload_json = $7,
                      summary = $8,
+                     counselor_id = COALESCE($9, counselor_id),
                      updated_at = datetime('now')
-                 WHERE id = $9;",
+                 WHERE id = $10;",
                 params![
                     norm_type,
                     doc_number,
@@ -1932,6 +1954,7 @@ pub fn save_bk_case_document_on_conn(
                     input.location.trim(),
                     input.payload_json,
                     summary,
+                    counselor_id,
                     existing_id,
                 ],
             )
@@ -1944,8 +1967,8 @@ pub fn save_bk_case_document_on_conn(
         conn.execute(
             "INSERT INTO bk_case_documents (
                 doc_type, document_number, student_id, event_date, event_time,
-                location, payload_json, summary, updated_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,datetime('now'));",
+                location, payload_json, summary, counselor_id, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,datetime('now'));",
             params![
                 norm_type,
                 doc_number,
@@ -1955,6 +1978,7 @@ pub fn save_bk_case_document_on_conn(
                 input.location.trim(),
                 input.payload_json,
                 summary,
+                counselor_id,
             ],
         )
         .map_err(|err| format!("Gagal menyimpan dokumen kasus POP BK: {err}"))?;
@@ -2000,6 +2024,1261 @@ pub fn delete_bk_case_document(db_state: &DbState, id: i64) -> Result<(), String
     let guard = db_state.lock_conn()?;
     let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
     delete_bk_case_document_on_conn(conn, id)
+}
+
+// ==================== MULTI-GURU BK, ROMBEL ASUH & DASBOR KEPALA SEKOLAH ====================
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BkCounselor {
+    pub id: String,
+    pub name: String,
+    pub nip: String,
+    pub role: String,
+    pub phone: String,
+    pub is_active: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveBkCounselorInput {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub nip: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub phone: String,
+    pub is_active: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BkClassAssignment {
+    pub id: String,
+    pub counselor_id: String,
+    pub counselor_name: String,
+    pub academic_year: String,
+    pub class_name: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassAssignmentMatrixRow {
+    pub class_name: String,
+    pub grade_level: String,
+    pub student_count: i64,
+    pub assignment_id: Option<String>,
+    pub counselor_id: Option<String>,
+    pub counselor_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssignClassCounselorInput {
+    pub academic_year: String,
+    pub class_name: String,
+    pub counselor_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrincipalDashboardFilter {
+    pub academic_year: String,
+    #[serde(default)]
+    pub semester: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrincipalKeyMetrics {
+    pub total_active_students: usize,
+    pub total_classes: usize,
+    pub active_counselors_count: usize,
+    pub unassigned_classes_count: usize,
+    pub total_services_realized: usize,
+    pub rpl_total: usize,
+    pub rpl_terlaksana: usize,
+    pub rpl_terjadwal: usize,
+    pub rpl_draft: usize,
+    pub rpl_tertunda: usize,
+    pub rpl_completion_percent: f64,
+    pub early_warning_students_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CounselorWorkloadStat {
+    pub counselor_id: String,
+    pub counselor_name: String,
+    pub role: String,
+    pub assigned_classes_count: usize,
+    pub assigned_students_count: usize,
+    pub ideal_ratio_max_students: usize,
+    pub rpl_total: usize,
+    pub rpl_terlaksana: usize,
+    pub journal_services_count: usize,
+    pub counseling_sessions_count: usize,
+    pub follow_up_docs_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradeLevelServiceStat {
+    pub grade_level: String,
+    pub classes_count: usize,
+    pub students_count: usize,
+    pub early_warning_count: usize,
+    pub rpl_total: usize,
+    pub rpl_terlaksana: usize,
+    pub services_realized_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainDistributionStat {
+    pub domain: String,
+    pub rpl_count: usize,
+    pub journal_count: usize,
+    pub akpd_affected_students: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentDistributionStat {
+    pub component: String,
+    pub rpl_count: usize,
+    pub journal_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopAssessmentTrendItem {
+    pub question_id: String,
+    pub item_number: i64,
+    pub domain: String,
+    pub topic: String,
+    pub is_critical: bool,
+    pub respondent_count: usize,
+    pub percentage: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowUpSummaryStat {
+    pub home_visit_count: usize,
+    pub case_conference_count: usize,
+    pub referral_count: usize,
+    pub informed_consent_count: usize,
+    pub total_follow_ups: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrincipalDashboardSummary {
+    pub academic_year: String,
+    pub semester: String,
+    pub school_name: String,
+    pub education_level: String,
+    pub principal_name: String,
+    pub principal_nip: String,
+    pub coordinator_name: String,
+    pub key_metrics: PrincipalKeyMetrics,
+    pub counselor_workloads: Vec<CounselorWorkloadStat>,
+    pub grade_level_stats: Vec<GradeLevelServiceStat>,
+    pub domain_distribution: Vec<DomainDistributionStat>,
+    pub component_distribution: Vec<ComponentDistributionStat>,
+    pub top_assessment_trends: Vec<TopAssessmentTrendItem>,
+    pub follow_up_summary: FollowUpSummaryStat,
+}
+
+fn generate_random_id(prefix: &str) -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|_| "Gagal menghasilkan ID unik.".to_string())?;
+    let mut hex = String::with_capacity(16);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!("{prefix}-{hex}"))
+}
+
+pub fn normalize_counselor_role(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "koordinator" || lower.contains("koordinator") {
+        "koordinator"
+    } else {
+        "guru_bk"
+    }
+}
+
+pub fn normalize_class_key(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn infer_grade_level_from_class(grade_level: &str, class_name: &str) -> String {
+    let explicit = grade_level.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    let upper = class_name.trim().to_ascii_uppercase();
+    for prefix in [
+        "XII", "XI", "X", "IX", "VIII", "VII", "VI", "V", "IV", "III", "II", "I", "12", "11",
+        "10", "9", "8", "7", "6", "5", "4", "3", "2", "1",
+    ] {
+        if let Some(rest) = upper.strip_prefix(prefix)
+            && (rest.is_empty()
+                || !rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()))
+        {
+            return prefix.to_string();
+        }
+    }
+    if let Some(tok) = upper.split(|c: char| !c.is_ascii_alphanumeric()).find(|s| !s.is_empty())
+    {
+        return tok.to_string();
+    }
+    "Umum".to_string()
+}
+
+fn read_counselor_by_id(conn: &Connection, id: &str) -> Result<BkCounselor, String> {
+    conn.query_row(
+        "SELECT id, name, COALESCE(nip, ''), role, COALESCE(phone, ''),
+                is_active, COALESCE(created_at, ''), COALESCE(updated_at, '')
+         FROM bk_counselors
+         WHERE id = $1;",
+        [id],
+        |r| {
+            Ok(BkCounselor {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                nip: r.get(2)?,
+                role: r.get(3)?,
+                phone: r.get(4)?,
+                is_active: r.get::<_, i64>(5).unwrap_or(1) != 0,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        },
+    )
+    .map_err(|err| format!("Data Guru BK '{id}' tidak ditemukan: {err}"))
+}
+
+pub fn list_bk_counselors_on_conn(
+    conn: &Connection,
+    include_inactive: bool,
+) -> Result<Vec<BkCounselor>, String> {
+    ensure_default_counselor_if_empty_on_conn(conn)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, COALESCE(nip, ''), role, COALESCE(phone, ''),
+                    is_active, COALESCE(created_at, ''), COALESCE(updated_at, '')
+             FROM bk_counselors
+             WHERE ($1 <> 0 OR is_active = 1)
+             ORDER BY CASE role WHEN 'koordinator' THEN 0 ELSE 1 END, is_active DESC, lower(name) ASC;",
+        )
+        .map_err(|err| format!("Gagal menyiapkan daftar Guru BK: {err}"))?;
+    let rows = stmt
+        .query_map([if include_inactive { 1i64 } else { 0i64 }], |r| {
+            Ok(BkCounselor {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                nip: r.get(2)?,
+                role: r.get(3)?,
+                phone: r.get(4)?,
+                is_active: r.get::<_, i64>(5).unwrap_or(1) != 0,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })
+        .map_err(|err| format!("Gagal membaca daftar Guru BK: {err}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|err| format!("Gagal memindai baris Guru BK: {err}"))?);
+    }
+    Ok(out)
+}
+
+pub fn list_bk_counselors(
+    db_state: &DbState,
+    include_inactive: Option<bool>,
+) -> Result<Vec<BkCounselor>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    list_bk_counselors_on_conn(conn, include_inactive.unwrap_or(true))
+}
+
+pub fn save_bk_counselor_on_conn(
+    conn: &Connection,
+    input: SaveBkCounselorInput,
+) -> Result<BkCounselor, String> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err("Nama Guru BK wajib diisi.".to_string());
+    }
+    let nip = input.nip.trim();
+    let role = normalize_counselor_role(&input.role);
+    let phone = input.phone.trim();
+    let is_active = input.is_active.unwrap_or(true);
+
+    let existing_id = opt_trimmed(input.id);
+    if let Some(ref cid) = existing_id {
+        if !is_active {
+            let other_active: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bk_counselors WHERE is_active = 1 AND id <> $1;",
+                    [cid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if other_active == 0 {
+                return Err(
+                    "Minimal harus ada satu Guru BK aktif di sekolah sebelum menonaktifkan anggota ini."
+                        .to_string(),
+                );
+            }
+        }
+        let updated = conn
+            .execute(
+                "UPDATE bk_counselors
+                 SET name = $1, nip = $2, role = $3, phone = $4, is_active = $5, updated_at = datetime('now')
+                 WHERE id = $6;",
+                params![name, nip, role, phone, if is_active { 1i64 } else { 0i64 }, cid],
+            )
+            .map_err(|err| format!("Gagal memperbarui data Guru BK: {err}"))?;
+        if updated == 0 {
+            return Err(format!("Data Guru BK '{cid}' tidak ditemukan."));
+        }
+        read_counselor_by_id(conn, cid)
+    } else {
+        let new_id = generate_random_id("cns")?;
+        conn.execute(
+            "INSERT INTO bk_counselors (
+                id, name, nip, role, phone, is_active, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, datetime('now'), datetime('now'));",
+            params![new_id, name, nip, role, phone, if is_active { 1i64 } else { 0i64 }],
+        )
+        .map_err(|err| format!("Gagal menambahkan Guru BK baru: {err}"))?;
+        read_counselor_by_id(conn, &new_id)
+    }
+}
+
+pub fn save_bk_counselor(
+    db_state: &DbState,
+    input: SaveBkCounselorInput,
+) -> Result<BkCounselor, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    save_bk_counselor_on_conn(conn, input)
+}
+
+pub fn set_bk_counselor_active_on_conn(
+    conn: &Connection,
+    id: &str,
+    is_active: bool,
+) -> Result<BkCounselor, String> {
+    let cid = id.trim();
+    if cid.is_empty() {
+        return Err("ID Guru BK tidak valid.".to_string());
+    }
+    if !is_active {
+        let other_active: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bk_counselors WHERE is_active = 1 AND id <> $1;",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if other_active == 0 {
+            return Err(
+                "Minimal harus ada satu Guru BK aktif di sekolah.".to_string(),
+            );
+        }
+    }
+    let updated = conn
+        .execute(
+            "UPDATE bk_counselors SET is_active = $1, updated_at = datetime('now') WHERE id = $2;",
+            params![if is_active { 1i64 } else { 0i64 }, cid],
+        )
+        .map_err(|err| format!("Gagal mengubah status aktif Guru BK: {err}"))?;
+    if updated == 0 {
+        return Err(format!("Data Guru BK '{cid}' tidak ditemukan."));
+    }
+    read_counselor_by_id(conn, cid)
+}
+
+pub fn set_bk_counselor_active(
+    db_state: &DbState,
+    id: String,
+    is_active: bool,
+) -> Result<BkCounselor, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    set_bk_counselor_active_on_conn(conn, &id, is_active)
+}
+
+pub fn list_bk_class_assignments_on_conn(
+    conn: &Connection,
+    academic_year: &str,
+) -> Result<Vec<BkClassAssignment>, String> {
+    let year = academic_year.trim();
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.counselor_id, COALESCE(c.name, ''), a.academic_year, a.class_name,
+                    COALESCE(a.created_at, '')
+             FROM bk_class_assignments a
+             LEFT JOIN bk_counselors c ON c.id = a.counselor_id
+             WHERE ($1 = '' OR a.academic_year = $1)
+             ORDER BY a.class_name ASC;",
+        )
+        .map_err(|err| format!("Gagal menyiapkan daftar pembagian rombel asuh: {err}"))?;
+    let rows = stmt
+        .query_map([year], |r| {
+            Ok(BkClassAssignment {
+                id: r.get(0)?,
+                counselor_id: r.get(1)?,
+                counselor_name: r.get(2)?,
+                academic_year: r.get(3)?,
+                class_name: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })
+        .map_err(|err| format!("Gagal membaca pembagian rombel asuh: {err}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|err| format!("Gagal memindai baris rombel asuh: {err}"))?);
+    }
+    Ok(out)
+}
+
+pub fn list_bk_class_assignments(
+    db_state: &DbState,
+    academic_year: String,
+) -> Result<Vec<BkClassAssignment>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    list_bk_class_assignments_on_conn(conn, &academic_year)
+}
+
+pub fn get_class_assignment_matrix_on_conn(
+    conn: &Connection,
+    academic_year: &str,
+) -> Result<Vec<ClassAssignmentMatrixRow>, String> {
+    ensure_default_counselor_if_empty_on_conn(conn)?;
+    let year = academic_year.trim();
+
+    let mut class_stats: HashMap<String, (String, String, i64)> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT trim(class_name) AS cls, COALESCE(MAX(NULLIF(trim(grade_level), '')), ''), COUNT(*)
+                 FROM students
+                 WHERE lower(trim(status)) IN ('active', 'aktif')
+                   AND trim(class_name) <> ''
+                 GROUP BY trim(class_name);",
+            )
+            .map_err(|err| format!("Gagal mengelompokkan rombel siswa aktif: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let cls: String = r.get(0).unwrap_or_default();
+            let grade_raw: String = r.get(1).unwrap_or_default();
+            let cnt: i64 = r.get(2).unwrap_or(0);
+            let key = normalize_class_key(&cls);
+            if key.is_empty() {
+                continue;
+            }
+            let entry = class_stats.entry(key).or_insert_with(|| {
+                (
+                    cls.clone(),
+                    infer_grade_level_from_class(&grade_raw, &cls),
+                    0,
+                )
+            });
+            entry.2 += cnt;
+        }
+    }
+
+    let mut assignment_by_key: HashMap<String, BkClassAssignment> = HashMap::new();
+    for asg in list_bk_class_assignments_on_conn(conn, year)? {
+        let key = normalize_class_key(&asg.class_name);
+        if key.is_empty() {
+            continue;
+        }
+        class_stats.entry(key.clone()).or_insert_with(|| {
+            (
+                asg.class_name.clone(),
+                infer_grade_level_from_class("", &asg.class_name),
+                0,
+            )
+        });
+        assignment_by_key.insert(key, asg);
+    }
+
+    let mut result: Vec<ClassAssignmentMatrixRow> = class_stats
+        .into_iter()
+        .map(|(key, (class_name, grade_level, student_count))| {
+            let asg = assignment_by_key.get(&key);
+            ClassAssignmentMatrixRow {
+                class_name,
+                grade_level,
+                student_count,
+                assignment_id: asg.map(|a| a.id.clone()),
+                counselor_id: asg.map(|a| a.counselor_id.clone()),
+                counselor_name: asg.map(|a| a.counselor_name.clone()),
+            }
+        })
+        .collect();
+    result.sort_by(|a, b| a.class_name.cmp(&b.class_name));
+    Ok(result)
+}
+
+pub fn get_class_assignment_matrix(
+    db_state: &DbState,
+    academic_year: String,
+) -> Result<Vec<ClassAssignmentMatrixRow>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    get_class_assignment_matrix_on_conn(conn, &academic_year)
+}
+
+pub fn assign_class_counselor_on_conn(
+    conn: &Connection,
+    input: AssignClassCounselorInput,
+) -> Result<Option<BkClassAssignment>, String> {
+    let academic_year = input.academic_year.trim();
+    let class_name = input.class_name.trim();
+    if academic_year.is_empty() || class_name.is_empty() {
+        return Err("Tahun pelajaran dan nama rombel wajib diisi.".to_string());
+    }
+
+    let target_counselor_id = opt_trimmed(input.counselor_id);
+    let Some(cid) = target_counselor_id else {
+        conn.execute(
+            "DELETE FROM bk_class_assignments
+             WHERE academic_year = $1 AND lower(trim(class_name)) = lower(trim($2));",
+            params![academic_year, class_name],
+        )
+        .map_err(|err| format!("Gagal melepas penugasan rombel '{class_name}': {err}"))?;
+        return Ok(None);
+    };
+
+    let (counselor_name, is_active): (String, i64) = conn
+        .query_row(
+            "SELECT name, is_active FROM bk_counselors WHERE id = $1;",
+            [&cid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| format!("Guru BK '{cid}' tidak ditemukan."))?;
+    if is_active == 0 {
+        return Err(format!(
+            "Guru BK '{counselor_name}' berstatus nonaktif dan tidak dapat menerima rombel asuh."
+        ));
+    }
+
+    // Bersihkan variasi spasi/kapitalisasi rombel yang sama pada tahun pelajaran ini sebelum upsert.
+    conn.execute(
+        "DELETE FROM bk_class_assignments
+         WHERE academic_year = $1
+           AND lower(trim(class_name)) = lower(trim($2))
+           AND class_name <> $2;",
+        params![academic_year, class_name],
+    )
+    .map_err(|err| format!("Gagal menormalkan pemetaan rombel '{class_name}': {err}"))?;
+
+    let new_id = generate_random_id("asg")?;
+    conn.execute(
+        "INSERT INTO bk_class_assignments (
+            id, counselor_id, academic_year, class_name, created_at
+         ) VALUES ($1, $2, $3, $4, datetime('now'))
+         ON CONFLICT(academic_year, class_name) DO UPDATE SET
+            counselor_id = excluded.counselor_id;",
+        params![new_id, cid, academic_year, class_name],
+    )
+    .map_err(|err| format!("Gagal menyimpan pembagian rombel '{class_name}': {err}"))?;
+
+    let row = conn
+        .query_row(
+            "SELECT a.id, a.counselor_id, COALESCE(c.name, ''), a.academic_year, a.class_name,
+                    COALESCE(a.created_at, '')
+             FROM bk_class_assignments a
+             LEFT JOIN bk_counselors c ON c.id = a.counselor_id
+             WHERE a.academic_year = $1 AND a.class_name = $2
+             LIMIT 1;",
+            params![academic_year, class_name],
+            |r| {
+                Ok(BkClassAssignment {
+                    id: r.get(0)?,
+                    counselor_id: r.get(1)?,
+                    counselor_name: r.get(2)?,
+                    academic_year: r.get(3)?,
+                    class_name: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            },
+        )
+        .map_err(|err| format!("Gagal membaca pemetaan rombel tersimpan: {err}"))?;
+    Ok(Some(row))
+}
+
+pub fn assign_class_counselor(
+    db_state: &DbState,
+    input: AssignClassCounselorInput,
+) -> Result<Option<BkClassAssignment>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    assign_class_counselor_on_conn(conn, input)
+}
+
+fn extract_class_key_from_sasaran(sasaran: &str, known_class_keys: &HashSet<String>) -> Option<String> {
+    let direct = normalize_class_key(sasaran);
+    if known_class_keys.contains(&direct) {
+        return Some(direct);
+    }
+    if let (Some(open), Some(close)) = (sasaran.rfind('('), sasaran.rfind(')'))
+        && close > open
+    {
+        let inner = normalize_class_key(&sasaran[open + 1..close]);
+        if known_class_keys.contains(&inner) {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+pub fn get_principal_dashboard_summary_on_conn(
+    conn: &Connection,
+    filter: PrincipalDashboardFilter,
+) -> Result<PrincipalDashboardSummary, String> {
+    ensure_default_counselor_if_empty_on_conn(conn)?;
+
+    let (school_name, education_level, principal_name, principal_nip, coordinator_name, default_year): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT COALESCE(school_name, 'Sekolah'), COALESCE(education_level, 'SMA'),
+                    COALESCE(principal_name, ''), COALESCE(principal_nip, ''),
+                    COALESCE(coordinator_name, ''), COALESCE(active_academic_year, '2025/2026')
+             FROM school_settings
+             WHERE id = 1
+             LIMIT 1;",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap_or_else(|_| {
+            (
+                "Sekolah".to_string(),
+                "SMA".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "2025/2026".to_string(),
+            )
+        });
+
+    let acad_year = if filter.academic_year.trim().is_empty() {
+        default_year
+    } else {
+        filter.academic_year.trim().to_string()
+    };
+    let sem_raw = filter.semester.as_deref().map(str::trim).unwrap_or("ALL");
+    let norm_sem = if sem_raw.eq_ignore_ascii_case("Ganjil") {
+        "Ganjil".to_string()
+    } else if sem_raw.eq_ignore_ascii_case("Genap") {
+        "Genap".to_string()
+    } else {
+        "ALL".to_string()
+    };
+    let period_mode = match norm_sem.as_str() {
+        "Ganjil" => "Semester Ganjil",
+        "Genap" => "Semester Genap",
+        _ => "Tahun Pelajaran",
+    };
+
+    // 1. Guru BK aktif & pemetaan rombel asuh pada Tahun Pelajaran terpilih
+    let active_counselors = list_bk_counselors_on_conn(conn, false)?;
+    let assignments = list_bk_class_assignments_on_conn(conn, &acad_year)?;
+    let mut class_to_counselor: HashMap<String, String> = HashMap::new();
+    let mut counselor_classes: HashMap<String, HashSet<String>> = HashMap::new();
+    for asg in &assignments {
+        let ckey = normalize_class_key(&asg.class_name);
+        if ckey.is_empty() {
+            continue;
+        }
+        class_to_counselor.insert(ckey.clone(), asg.counselor_id.clone());
+        counselor_classes
+            .entry(asg.counselor_id.clone())
+            .or_default()
+            .insert(ckey);
+    }
+
+    // 2. Siswa aktif (HANYA kolom non-sensitif: id, class_name, grade_level, risk_flag)
+    struct StudentMeta {
+        id: i64,
+        grade: String,
+        risk_flag: i64,
+    }
+    let mut active_students: Vec<StudentMeta> = Vec::new();
+    let mut student_by_id: HashMap<i64, (String, String)> = HashMap::new();
+    let mut active_classes: HashSet<String> = HashSet::new();
+    let mut grade_classes: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut grade_students_count: HashMap<String, usize> = HashMap::new();
+    let mut counselor_students_count: HashMap<String, usize> = HashMap::new();
+
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, COALESCE(class_name, ''), COALESCE(grade_level, ''), COALESCE(risk_flag, 0)
+                 FROM students
+                 WHERE lower(trim(status)) IN ('active', 'aktif');",
+            )
+            .map_err(|err| format!("Gagal membaca agregat siswa aktif: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let sid: i64 = r.get(0).unwrap_or(0);
+            let cls: String = r.get(1).unwrap_or_default();
+            let grade_raw: String = r.get(2).unwrap_or_default();
+            let risk_flag: i64 = r.get(3).unwrap_or(0);
+            let class_key = normalize_class_key(&cls);
+            let grade = infer_grade_level_from_class(&grade_raw, &cls);
+            if !class_key.is_empty() {
+                active_classes.insert(class_key.clone());
+                grade_classes.entry(grade.clone()).or_default().insert(class_key.clone());
+                if let Some(cid) = class_to_counselor.get(&class_key) {
+                    *counselor_students_count.entry(cid.clone()).or_default() += 1;
+                }
+            }
+            *grade_students_count.entry(grade.clone()).or_default() += 1;
+            student_by_id.insert(sid, (class_key.clone(), grade.clone()));
+            active_students.push(StudentMeta {
+                id: sid,
+                grade,
+                risk_flag,
+            });
+        }
+    }
+
+    let unassigned_classes_count = active_classes
+        .iter()
+        .filter(|ckey| !class_to_counselor.contains_key(*ckey))
+        .count();
+
+    // 3. Early Warning agregat (tanpa mengekspos teks catatan perilaku atau detail jawaban pribadi)
+    let mut critical_qids: HashSet<String> = HashSet::new();
+    struct AkpdItemMeta {
+        item_number: i64,
+        domain: String,
+        topic: String,
+        is_critical: bool,
+    }
+    let mut akpd_meta_by_id: HashMap<String, AkpdItemMeta> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, item_number, domain, COALESCE(NULLIF(trim(default_rpl_topic), ''), statement), is_critical
+                 FROM akpd_questions;",
+            )
+            .map_err(|err| format!("Gagal membaca katalog butir AKPD: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let qid: String = r.get(0).unwrap_or_default();
+            let item_number: i64 = r.get(1).unwrap_or(0);
+            let domain = normalize_domain(&r.get::<_, String>(2).unwrap_or_default()).to_string();
+            let topic: String = r.get(3).unwrap_or_default();
+            let is_critical = r.get::<_, i64>(4).unwrap_or(0) != 0;
+            if is_critical {
+                critical_qids.insert(qid.clone());
+            }
+            akpd_meta_by_id.insert(
+                qid,
+                AkpdItemMeta {
+                    item_number,
+                    domain,
+                    topic,
+                    is_critical,
+                },
+            );
+        }
+    }
+
+    let mut akpd_critical_students: HashSet<i64> = HashSet::new();
+    let mut akpd_item_counts: HashMap<String, usize> = HashMap::new();
+    let mut akpd_domain_students: HashMap<&'static str, HashSet<i64>> = HashMap::new();
+    let mut akpd_respondents_count: usize = 0;
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT student_id, answers_json
+                 FROM akpd_responses
+                 WHERE trim(academic_year) = '' OR academic_year = $1;",
+            )
+            .map_err(|err| format!("Gagal membaca agregat respons AKPD: {err}"))?;
+        let mut rows = stmt.query([&acad_year]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let sid: i64 = r.get(0).unwrap_or(0);
+            if !student_by_id.contains_key(&sid) {
+                continue;
+            }
+            akpd_respondents_count += 1;
+            let raw_ans: String = r.get(1).unwrap_or_default();
+            if let Ok(JsonValue::Array(arr)) = serde_json::from_str::<JsonValue>(&raw_ans) {
+                let mut seen_for_student: HashSet<String> = HashSet::new();
+                for v in arr {
+                    let Some(qid) = v.as_str() else { continue };
+                    if !seen_for_student.insert(qid.to_string()) {
+                        continue;
+                    }
+                    if critical_qids.contains(qid) {
+                        akpd_critical_students.insert(sid);
+                    }
+                    if let Some(meta) = akpd_meta_by_id.get(qid) {
+                        *akpd_item_counts.entry(qid.to_string()).or_default() += 1;
+                        akpd_domain_students
+                            .entry(normalize_domain(&meta.domain))
+                            .or_default()
+                            .insert(sid);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut beh_points_by_student: HashMap<i64, i64> = HashMap::new();
+    let mut beh_alpa_by_student: HashMap<i64, usize> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT student_id, category, points, description
+                 FROM behavior_logs;",
+            )
+            .map_err(|err| format!("Gagal memeriksa indikator perilaku untuk Early Warning: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let sid: i64 = r.get(0).unwrap_or(0);
+            let cat: String = r.get(1).unwrap_or_default();
+            if !cat.trim().eq_ignore_ascii_case("Pelanggaran") {
+                continue;
+            }
+            let pts: i64 = r.get(2).unwrap_or(0);
+            let desc: String = r.get(3).unwrap_or_default();
+            *beh_points_by_student.entry(sid).or_default() += pts.abs();
+            let lower = desc.to_ascii_lowercase();
+            if lower.contains("alpa")
+                || lower.contains("tanpa keterangan")
+                || lower.contains("bolos")
+            {
+                *beh_alpa_by_student.entry(sid).or_default() += 1;
+            }
+        }
+    }
+
+    let mut early_warning_ids: HashSet<i64> = HashSet::new();
+    let mut grade_ew_count: HashMap<String, usize> = HashMap::new();
+    for st in &active_students {
+        let is_ew = st.risk_flag != 0
+            || akpd_critical_students.contains(&st.id)
+            || beh_points_by_student.get(&st.id).copied().unwrap_or(0) >= 50
+            || beh_alpa_by_student.get(&st.id).copied().unwrap_or(0) >= 3;
+        if is_ew {
+            early_warning_ids.insert(st.id);
+            *grade_ew_count.entry(st.grade.clone()).or_default() += 1;
+        }
+    }
+
+    // 4. Agregasi Jurnal BK, RPL, Konseling, dan Tindak Lanjut (HANYA metadata & hitungan)
+    let mut seen_rpl_ids: HashSet<i64> = HashSet::new();
+    let mut seen_counseling_ids: HashSet<i64> = HashSet::new();
+
+    let mut domain_rpl_count: HashMap<&'static str, usize> = HashMap::new();
+    let mut domain_journal_count: HashMap<&'static str, usize> = HashMap::new();
+    let mut comp_rpl_count: HashMap<&'static str, usize> = HashMap::new();
+    let mut comp_journal_count: HashMap<&'static str, usize> = HashMap::new();
+
+    let mut counselor_rpl_total: HashMap<String, usize> = HashMap::new();
+    let mut counselor_rpl_done: HashMap<String, usize> = HashMap::new();
+    let mut counselor_journals: HashMap<String, usize> = HashMap::new();
+    let mut counselor_counseling: HashMap<String, usize> = HashMap::new();
+    let mut counselor_follow_ups: HashMap<String, usize> = HashMap::new();
+
+    let mut grade_rpl_total: HashMap<String, usize> = HashMap::new();
+    let mut grade_rpl_done: HashMap<String, usize> = HashMap::new();
+    let mut grade_services: HashMap<String, usize> = HashMap::new();
+
+    let mut total_services_realized: usize = 0;
+
+    // 4a. Jurnal BK
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT tanggal, bidang_layanan, komponen_layanan, sasaran, source_type, source_id, counselor_id
+                 FROM bk_journals;",
+            )
+            .map_err(|err| format!("Gagal membaca agregat Jurnal BK: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let tanggal: String = r.get(0).unwrap_or_default();
+            if !date_matches_period(&tanggal, period_mode, "", &acad_year) {
+                continue;
+            }
+            let dom = normalize_domain(&r.get::<_, String>(1).unwrap_or_default());
+            let comp = normalize_component_4(&r.get::<_, String>(2).unwrap_or_default());
+            let sasaran: String = r.get(3).unwrap_or_default();
+            let src_type: String = r.get(4).unwrap_or_default();
+            let src_id: Option<i64> = r.get(5).ok().flatten();
+            let cid_opt: Option<String> = r.get(6).ok().flatten().filter(|s: &String| !s.trim().is_empty());
+
+            if let Some(sid) = src_id {
+                if src_type == "rpl" {
+                    seen_rpl_ids.insert(sid);
+                } else if src_type == "counseling" {
+                    seen_counseling_ids.insert(sid);
+                }
+            }
+
+            total_services_realized += 1;
+            *domain_journal_count.entry(dom).or_default() += 1;
+            *comp_journal_count.entry(comp).or_default() += 1;
+
+            let ckey = extract_class_key_from_sasaran(&sasaran, &active_classes);
+            let resolved_cid = cid_opt.or_else(|| ckey.as_ref().and_then(|k| class_to_counselor.get(k).cloned()));
+            if let Some(cid) = resolved_cid {
+                *counselor_journals.entry(cid).or_default() += 1;
+            }
+            if let Some(k) = ckey {
+                let gr = infer_grade_level_from_class("", &k);
+                *grade_services.entry(gr).or_default() += 1;
+            }
+        }
+    }
+
+    // 4b. RPL Deep Learning
+    let mut rpl_total: usize = 0;
+    let mut rpl_terlaksana: usize = 0;
+    let mut rpl_terjadwal: usize = 0;
+    let mut rpl_draft: usize = 0;
+    let mut rpl_tertunda: usize = 0;
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, academic_year, semester, target_class, service_domain, komponen_pop,
+                        service_component, status, counselor_id
+                 FROM rpl_documents;",
+            )
+            .map_err(|err| format!("Gagal membaca agregat RPL Deep Learning: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let id: i64 = r.get(0).unwrap_or(0);
+            let r_year: String = r.get(1).unwrap_or_default();
+            let r_sem: String = r.get(2).unwrap_or_default();
+            if r_year.trim() != acad_year {
+                continue;
+            }
+            if norm_sem != "ALL" && !r_sem.trim().eq_ignore_ascii_case(&norm_sem) {
+                continue;
+            }
+            let target_class: String = r.get(3).unwrap_or_default();
+            let dom = normalize_domain(&r.get::<_, String>(4).unwrap_or_default());
+            let pop_raw: String = r.get(5).unwrap_or_default();
+            let svc_raw: String = r.get(6).unwrap_or_default();
+            let comp = normalize_component_4(if pop_raw.trim().is_empty() { &svc_raw } else { &pop_raw });
+            let status_raw: String = r.get(7).unwrap_or_else(|_| "draft".to_string());
+            let cid_opt: Option<String> = r.get(8).ok().flatten().filter(|s: &String| !s.trim().is_empty());
+
+            rpl_total += 1;
+            let norm_status = match status_raw.trim().to_ascii_lowercase().as_str() {
+                "terlaksana" => {
+                    rpl_terlaksana += 1;
+                    "terlaksana"
+                }
+                "terjadwal" => {
+                    rpl_terjadwal += 1;
+                    "terjadwal"
+                }
+                "tertunda" => {
+                    rpl_tertunda += 1;
+                    "tertunda"
+                }
+                _ => {
+                    rpl_draft += 1;
+                    "draft"
+                }
+            };
+
+            *domain_rpl_count.entry(dom).or_default() += 1;
+            *comp_rpl_count.entry(comp).or_default() += 1;
+
+            let ckey = normalize_class_key(&target_class);
+            let resolved_cid = cid_opt.or_else(|| class_to_counselor.get(&ckey).cloned());
+            if let Some(cid) = resolved_cid {
+                *counselor_rpl_total.entry(cid.clone()).or_default() += 1;
+                if norm_status == "terlaksana" {
+                    *counselor_rpl_done.entry(cid).or_default() += 1;
+                }
+            }
+            if !ckey.is_empty() && ckey != "semuakelas" {
+                let gr = infer_grade_level_from_class("", &target_class);
+                *grade_rpl_total.entry(gr.clone()).or_default() += 1;
+                if norm_status == "terlaksana" {
+                    *grade_rpl_done.entry(gr.clone()).or_default() += 1;
+                }
+                if norm_status == "terlaksana" && !seen_rpl_ids.contains(&id) {
+                    *grade_services.entry(gr).or_default() += 1;
+                }
+            }
+
+            if norm_status == "terlaksana" && !seen_rpl_ids.contains(&id) {
+                total_services_realized += 1;
+                *domain_journal_count.entry(dom).or_default() += 1;
+                *comp_journal_count.entry(comp).or_default() += 1;
+            }
+        }
+    }
+
+    // 4c. Konseling (HANYA id, student_id, session_date, counselor_id — DILARANG MEMBACA CATATAN KONSELING)
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, student_id, session_date, counselor_id
+                 FROM counseling_records;",
+            )
+            .map_err(|err| format!("Gagal membaca hitungan sesi konseling: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let id: i64 = r.get(0).unwrap_or(0);
+            let student_id: i64 = r.get(1).unwrap_or(0);
+            let sdate: String = r.get(2).unwrap_or_default();
+            let cid_opt: Option<String> = r.get(3).ok().flatten().filter(|s: &String| !s.trim().is_empty());
+
+            if !date_matches_period(&sdate, period_mode, "", &acad_year) {
+                continue;
+            }
+            let st_meta = student_by_id.get(&student_id);
+            let resolved_cid = cid_opt.or_else(|| {
+                st_meta.and_then(|(ckey, _)| class_to_counselor.get(ckey).cloned())
+            });
+            if let Some(cid) = resolved_cid {
+                *counselor_counseling.entry(cid).or_default() += 1;
+            }
+            if !seen_counseling_ids.contains(&id) {
+                total_services_realized += 1;
+                *comp_journal_count.entry("Layanan Responsif").or_default() += 1;
+                if let Some((_, gr)) = st_meta {
+                    *grade_services.entry(gr.clone()).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    // 4d. Tindak Lanjut Kasus (HANYA doc_type, student_id, event_date, counselor_id — DILARANG MEMBACA payload_json/summary)
+    let mut home_visit_count: usize = 0;
+    let mut case_conference_count: usize = 0;
+    let mut referral_count: usize = 0;
+    let mut informed_consent_count: usize = 0;
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT doc_type, student_id, event_date, counselor_id
+                 FROM bk_case_documents;",
+            )
+            .map_err(|err| format!("Gagal membaca rekap tindak lanjut kasus: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let dtype: String = r.get(0).unwrap_or_default();
+            let student_id: Option<i64> = r.get(1).ok().flatten();
+            let edate: String = r.get(2).unwrap_or_default();
+            let cid_opt: Option<String> = r.get(3).ok().flatten().filter(|s: &String| !s.trim().is_empty());
+            if !date_matches_period(&edate, period_mode, "", &acad_year) {
+                continue;
+            }
+            match dtype.as_str() {
+                "home_visit" => home_visit_count += 1,
+                "case_conference" => case_conference_count += 1,
+                "referral" => referral_count += 1,
+                "informed_consent" => informed_consent_count += 1,
+                _ => {}
+            }
+            let resolved_cid = cid_opt.or_else(|| {
+                student_id
+                    .and_then(|sid| student_by_id.get(&sid))
+                    .and_then(|(ckey, _)| class_to_counselor.get(ckey).cloned())
+            });
+            if let Some(cid) = resolved_cid {
+                *counselor_follow_ups.entry(cid).or_default() += 1;
+            }
+        }
+    }
+    // Hitung juga entri home_visits legacy jika ada dalam periode
+    {
+        let mut stmt = conn
+            .prepare("SELECT student_id, visit_date FROM home_visits;")
+            .map_err(|err| format!("Gagal membaca rekap kunjungan rumah: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let sid: i64 = r.get(0).unwrap_or(0);
+            let vdate: String = r.get(1).unwrap_or_default();
+            if !date_matches_period(&vdate, period_mode, "", &acad_year) {
+                continue;
+            }
+            home_visit_count += 1;
+            if let Some((ckey, _)) = student_by_id.get(&sid)
+                && let Some(cid) = class_to_counselor.get(ckey)
+            {
+                *counselor_follow_ups.entry(cid.clone()).or_default() += 1;
+            }
+        }
+    }
+
+    let counselor_workloads: Vec<CounselorWorkloadStat> = active_counselors
+        .iter()
+        .map(|c| CounselorWorkloadStat {
+            counselor_id: c.id.clone(),
+            counselor_name: c.name.clone(),
+            role: c.role.clone(),
+            assigned_classes_count: counselor_classes.get(&c.id).map_or(0, HashSet::len),
+            assigned_students_count: counselor_students_count.get(&c.id).copied().unwrap_or(0),
+            ideal_ratio_max_students: 150,
+            rpl_total: counselor_rpl_total.get(&c.id).copied().unwrap_or(0),
+            rpl_terlaksana: counselor_rpl_done.get(&c.id).copied().unwrap_or(0),
+            journal_services_count: counselor_journals.get(&c.id).copied().unwrap_or(0),
+            counseling_sessions_count: counselor_counseling.get(&c.id).copied().unwrap_or(0),
+            follow_up_docs_count: counselor_follow_ups.get(&c.id).copied().unwrap_or(0),
+        })
+        .collect();
+
+    let mut all_grades: HashSet<String> = grade_students_count.keys().cloned().collect();
+    all_grades.extend(grade_rpl_total.keys().cloned());
+    all_grades.extend(grade_services.keys().cloned());
+    let mut sorted_grades: Vec<String> = all_grades.into_iter().collect();
+    sorted_grades.sort();
+    let grade_level_stats: Vec<GradeLevelServiceStat> = sorted_grades
+        .into_iter()
+        .map(|gr| GradeLevelServiceStat {
+            classes_count: grade_classes.get(&gr).map_or(0, HashSet::len),
+            students_count: grade_students_count.get(&gr).copied().unwrap_or(0),
+            early_warning_count: grade_ew_count.get(&gr).copied().unwrap_or(0),
+            rpl_total: grade_rpl_total.get(&gr).copied().unwrap_or(0),
+            rpl_terlaksana: grade_rpl_done.get(&gr).copied().unwrap_or(0),
+            services_realized_count: grade_services.get(&gr).copied().unwrap_or(0),
+            grade_level: gr,
+        })
+        .collect();
+
+    let domain_distribution: Vec<DomainDistributionStat> = SERVICE_DOMAINS
+        .iter()
+        .map(|&dom| DomainDistributionStat {
+            domain: dom.to_string(),
+            rpl_count: domain_rpl_count.get(dom).copied().unwrap_or(0),
+            journal_count: domain_journal_count.get(dom).copied().unwrap_or(0),
+            akpd_affected_students: akpd_domain_students.get(dom).map_or(0, HashSet::len),
+        })
+        .collect();
+
+    let component_distribution: Vec<ComponentDistributionStat> = SERVICE_COMPONENTS
+        .iter()
+        .map(|&comp| ComponentDistributionStat {
+            component: comp.to_string(),
+            rpl_count: comp_rpl_count.get(comp).copied().unwrap_or(0),
+            journal_count: comp_journal_count.get(comp).copied().unwrap_or(0),
+        })
+        .collect();
+
+    let mut top_assessment_trends: Vec<TopAssessmentTrendItem> = akpd_item_counts
+        .into_iter()
+        .filter_map(|(qid, cnt)| {
+            let meta = akpd_meta_by_id.get(&qid)?;
+            Some(TopAssessmentTrendItem {
+                question_id: qid,
+                item_number: meta.item_number,
+                domain: meta.domain.clone(),
+                topic: meta.topic.clone(),
+                is_critical: meta.is_critical,
+                respondent_count: cnt,
+                percentage: round_one_decimal(cnt, akpd_respondents_count),
+            })
+        })
+        .collect();
+    top_assessment_trends.sort_by(|a, b| {
+        b.respondent_count
+            .cmp(&a.respondent_count)
+            .then_with(|| b.is_critical.cmp(&a.is_critical))
+            .then_with(|| a.item_number.cmp(&b.item_number))
+    });
+    top_assessment_trends.truncate(8);
+
+    let total_follow_ups =
+        home_visit_count + case_conference_count + referral_count + informed_consent_count;
+
+    Ok(PrincipalDashboardSummary {
+        academic_year: acad_year,
+        semester: norm_sem,
+        school_name,
+        education_level,
+        principal_name,
+        principal_nip,
+        coordinator_name,
+        key_metrics: PrincipalKeyMetrics {
+            total_active_students: active_students.len(),
+            total_classes: active_classes.len(),
+            active_counselors_count: active_counselors.len(),
+            unassigned_classes_count,
+            total_services_realized,
+            rpl_total,
+            rpl_terlaksana,
+            rpl_terjadwal,
+            rpl_draft,
+            rpl_tertunda,
+            rpl_completion_percent: round_one_decimal(rpl_terlaksana, rpl_total),
+            early_warning_students_count: early_warning_ids.len(),
+        },
+        counselor_workloads,
+        grade_level_stats,
+        domain_distribution,
+        component_distribution,
+        top_assessment_trends,
+        follow_up_summary: FollowUpSummaryStat {
+            home_visit_count,
+            case_conference_count,
+            referral_count,
+            informed_consent_count,
+            total_follow_ups,
+        },
+    })
+}
+
+pub fn get_principal_dashboard_summary(
+    db_state: &DbState,
+    filter: PrincipalDashboardFilter,
+) -> Result<PrincipalDashboardSummary, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    get_principal_dashboard_summary_on_conn(conn, filter)
 }
 
 #[cfg(test)]
@@ -2617,6 +3896,7 @@ mod tests {
                 location: "Jl. Melati No. 12".to_string(),
                 payload_json: r#"{"studentName":"Budi Santoso","studentClass":"XI-B","purpose":"Konfirmasi ketidakhadiran 4 hari","familyEnvironmentFindings":"Orang tua bekerja shift malam","agreementPlan":"Pendampingan jadwal tidur & belajar"}"#.to_string(),
                 summary: "".to_string(),
+                counselor_id: None,
                 sync_to_journal: true,
             },
         )
@@ -2641,6 +3921,7 @@ mod tests {
                 location: "Jl. Melati No. 12".to_string(),
                 payload_json: r#"{"purpose":"Kunjungan lanjutan"}"#.to_string(),
                 summary: "".to_string(),
+                counselor_id: None,
                 sync_to_journal: false,
             },
         )
@@ -2660,6 +3941,7 @@ mod tests {
                 location: "Jl. Melati No. 12".to_string(),
                 payload_json: r#"{"purpose":"Kunjungan lanjutan"}"#.to_string(),
                 summary: "".to_string(),
+                counselor_id: None,
                 sync_to_journal: false,
             },
         )
@@ -2686,6 +3968,7 @@ mod tests {
                 location: "Ruang BK".to_string(),
                 payload_json: r#"{"studentName":"Budi Santoso","studentClass":"XI-B","chairperson":"Ibu Ratna, S.Pd","notetaker":"Pak Dimas","participants":[{"name":"Wali Kelas XI-B","role":"Wali Kelas"}],"problemDescription":"Penurunan kehadiran semester ganjil","participantInputs":"Perlu jadwal remedial","jointDecision":"Pendampingan terpadu wali kelas & orang tua"}"#.to_string(),
                 summary: "".to_string(),
+                counselor_id: None,
                 sync_to_journal: true,
             },
         )
@@ -2705,6 +3988,7 @@ mod tests {
                 location: "Ruang BK".to_string(),
                 payload_json: r#"{"studentName":"Budi Santoso","parentName":"Bapak Agus","consentStatus":"Setuju"}"#.to_string(),
                 summary: "".to_string(),
+                counselor_id: None,
                 sync_to_journal: false,
             },
         )
@@ -2724,6 +4008,7 @@ mod tests {
                 location: "RSUD / Psikolog Klinis".to_string(),
                 payload_json: r#"{"studentName":"Budi Santoso","targetAgency":"Psikolog Klinis","referralNeedDescription":"Asesmen psikologis lanjutan","parentConsentConfirmed":true}"#.to_string(),
                 summary: "".to_string(),
+                counselor_id: None,
                 sync_to_journal: false,
             },
         )
@@ -2743,6 +4028,7 @@ mod tests {
                 location: "Jl. Melati No. 12".to_string(),
                 payload_json: r#"{"studentName":"Budi Santoso","studentClass":"XI-B","purpose":"Tindak lanjut kehadiran","agreementPlan":"Kesepakatan diperbarui dengan orang tua"}"#.to_string(),
                 summary: "".to_string(),
+                counselor_id: None,
                 sync_to_journal: true,
             },
         )
@@ -2795,6 +4081,7 @@ mod tests {
                     location: "".to_string(),
                     payload_json: "{}".to_string(),
                     summary: "".to_string(),
+                    counselor_id: None,
                     sync_to_journal: false,
                 },
             )
@@ -2805,6 +4092,322 @@ mod tests {
             delete_bk_case_document(&locked, 1)
                 .unwrap_err()
                 .contains("terkunci")
+        );
+    }
+
+    #[test]
+    fn class_assignment_and_reassignment_have_no_conflicts_same_academic_year() {
+        let (_dir, state) = setup_unlocked("rombel_assign");
+        {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO school_settings (id, school_name, counselor_name, counselor_nip, active_academic_year)
+                 VALUES (1, 'SMA Uji Tim', 'Bu Koordinator', '198001012005012001', '2026/2027');",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO students (full_name, gender, class_name, grade_level, status)
+                 VALUES ('Andi', 'L', 'X-A', 'X', 'active'), ('Sinta', 'P', 'X-A', 'X', 'active'), ('Raka', 'L', 'XI-B', 'XI', 'active');",
+                [],
+            )
+            .unwrap();
+        }
+
+        let counselors = list_bk_counselors(&state, Some(true)).unwrap();
+        assert_eq!(counselors.len(), 1);
+        let coord = &counselors[0];
+        assert_eq!(coord.role, "koordinator");
+
+        let guru_b = save_bk_counselor(
+            &state,
+            SaveBkCounselorInput {
+                id: None,
+                name: "Pak Guru B".to_string(),
+                nip: "199001012015011001".to_string(),
+                role: "guru_bk".to_string(),
+                phone: "08123456789".to_string(),
+                is_active: Some(true),
+            },
+        )
+        .unwrap();
+
+        // Tetapkan X-A ke Koordinator, lalu pindahkan ke Guru B pada tahun pelajaran yang sama
+        let a1 = assign_class_counselor(
+            &state,
+            AssignClassCounselorInput {
+                academic_year: "2026/2027".to_string(),
+                class_name: "X-A".to_string(),
+                counselor_id: Some(coord.id.clone()),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(a1.counselor_id, coord.id);
+
+        let a2 = assign_class_counselor(
+            &state,
+            AssignClassCounselorInput {
+                academic_year: "2026/2027".to_string(),
+                class_name: "X-A".to_string(),
+                counselor_id: Some(guru_b.id.clone()),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(a2.counselor_id, guru_b.id);
+
+        let assignments = list_bk_class_assignments(&state, "2026/2027".to_string()).unwrap();
+        assert_eq!(assignments.len(), 1);
+        assert_eq!(assignments[0].counselor_id, guru_b.id);
+
+        let matrix = get_class_assignment_matrix(&state, "2026/2027".to_string()).unwrap();
+        let row_xa = matrix.iter().find(|r| r.class_name == "X-A").unwrap();
+        assert_eq!(row_xa.student_count, 2);
+        assert_eq!(row_xa.counselor_id.as_deref(), Some(guru_b.id.as_str()));
+        let row_xib = matrix.iter().find(|r| r.class_name == "XI-B").unwrap();
+        assert_eq!(row_xib.counselor_id, None);
+
+        // Menonaktifkan guru_b lalu mencoba menugaskannya harus ditolak
+        set_bk_counselor_active(&state, guru_b.id.clone(), false).unwrap();
+        let inactive_err = assign_class_counselor(
+            &state,
+            AssignClassCounselorInput {
+                academic_year: "2026/2027".to_string(),
+                class_name: "XI-B".to_string(),
+                counselor_id: Some(guru_b.id),
+            },
+        )
+        .unwrap_err();
+        assert!(inactive_err.contains("nonaktif"));
+
+        // Tidak boleh menonaktifkan satu-satunya Guru BK aktif
+        let last_err = set_bk_counselor_active(&state, coord.id.clone(), false).unwrap_err();
+        assert!(last_err.contains("Minimal harus ada satu Guru BK aktif"));
+    }
+
+    #[test]
+    fn principal_dashboard_aggregates_accurately_without_exposing_confidential_notes() {
+        let (_dir, state) = setup_unlocked("principal_dash");
+        let secret_counseling = "RAHASIA_KONSELING_KONFLIK_KELUARGA_991";
+        let secret_symptom = "GEJALA_RAHASIA_TRAUMA_882";
+        let secret_inbox = "CURHAT_PRIBADI_SISWA_773";
+        let secret_case_doc = "TEMUAN_RAHASIA_KUNJUNGAN_664";
+        let secret_student_name = "Siswa Rahasia Eksekutif";
+
+        let st_ids: Vec<i64> = {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO school_settings (
+                    id, school_name, education_level, principal_name, principal_nip,
+                    coordinator_name, counselor_name, counselor_nip, active_academic_year
+                 ) VALUES (
+                    1, 'SMAN Eksekutif', 'SMA', 'Drs. Kepala Sekolah', '196801011995011001',
+                    'Bu Koordinator', 'Bu Koordinator', '197901012005012001', '2026/2027'
+                 );",
+                [],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, gender, class_name, grade_level, risk_flag, status)
+                 VALUES
+                    ('001', $1, 'P', 'X-A', 'X', 1, 'active'),
+                    ('002', 'Siswa Biasa', 'L', 'X-A', 'X', 0, 'active'),
+                    ('003', 'Siswa Kelas Sebelas', 'P', 'XI-B', 'XI', 0, 'active');",
+                [secret_student_name],
+            )
+            .unwrap();
+            let s1: i64 = conn.query_row("SELECT id FROM students WHERE nisn = '001';", [], |r| r.get(0)).unwrap();
+            let s2: i64 = conn.query_row("SELECT id FROM students WHERE nisn = '002';", [], |r| r.get(0)).unwrap();
+            let s3: i64 = conn.query_row("SELECT id FROM students WHERE nisn = '003';", [], |r| r.get(0)).unwrap();
+
+            conn.execute(
+                "INSERT INTO akpd_questions (id, package_key, level, grade_level, domain, item_number, statement, skkpd_aspect, default_rpl_topic, recommended_component, is_critical)
+                 VALUES
+                    ('Q1', 'SMA_10', 'SMA', 'X', 'Belajar', 1, 'Kesulitan mengatur waktu belajar', 'Kematangan Intelektual', 'Manajemen Waktu Belajar', 'Layanan Dasar', 0),
+                    ('Q2', 'SMA_10', 'SMA', 'X', 'Pribadi', 2, 'Stres akademik berat', 'Kematangan Emosi', 'Regulasi Emosi', 'Layanan Responsif', 1);",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO akpd_responses (academic_year, student_id, package_key, answers_json)
+                 VALUES
+                    ('2026/2027', $1, 'SMA_10', '[\"Q1\", \"Q2\"]'),
+                    ('2026/2027', $2, 'SMA_10', '[\"Q1\"]');",
+                params![s1, s2],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO rpl_documents (
+                    academic_year, semester, target_class, service_component, komponen_pop,
+                    service_domain, topic, skkpd_goal, method, media, status, counselor_id
+                 ) VALUES
+                    ('2026/2027', 'Ganjil', 'X-A', 'Layanan Dasar', 'Layanan Dasar', 'Belajar', 'Manajemen Waktu', 'SKKPD', 'Diskusi', 'PPT', 'terlaksana', 'counselor-default'),
+                    ('2026/2027', 'Ganjil', 'XI-B', 'Layanan Responsif', 'Layanan Responsif', 'Pribadi', 'Anti Perundungan', 'SKKPD', 'Roleplay', 'Video', 'terjadwal', 'counselor-default');",
+                [],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO counseling_records (
+                    student_id, session_date, session_number, service_type,
+                    symptoms, diagnosis, summary, follow_up_plan, counselor_id
+                 ) VALUES ($1, '2026-09-10', 1, 'Individu', $2, 'Diagnosis Rahasia', $3, 'Tindak lanjut rahasia', 'counselor-default');",
+                params![s1, secret_symptom, secret_counseling],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO student_inbox (student_name, class_name, category, message, status)
+                 VALUES ($1, 'X-A', 'Pribadi', $2, 'Baru');",
+                params![secret_student_name, secret_inbox],
+            )
+            .unwrap();
+
+            vec![s1, s2, s3]
+        };
+
+        let counselors = list_bk_counselors(&state, Some(false)).unwrap();
+        assign_class_counselor(
+            &state,
+            AssignClassCounselorInput {
+                academic_year: "2026/2027".to_string(),
+                class_name: "X-A".to_string(),
+                counselor_id: Some(counselors[0].id.clone()),
+            },
+        )
+        .unwrap();
+
+        save_bk_case_document(
+            &state,
+            SaveBkCaseDocumentInput {
+                id: None,
+                doc_type: "home_visit".to_string(),
+                document_number: None,
+                student_id: Some(st_ids[0]),
+                event_date: "2026-09-15".to_string(),
+                event_time: "09.00 WIB".to_string(),
+                location: "Rumah".to_string(),
+                payload_json: format!(r#"{{"studentName":"{secret_student_name}","purpose":"{secret_case_doc}"}}"#),
+                summary: secret_case_doc.to_string(),
+                counselor_id: Some(counselors[0].id.clone()),
+                sync_to_journal: true,
+            },
+        )
+        .unwrap();
+
+        save_bk_case_document(
+            &state,
+            SaveBkCaseDocumentInput {
+                id: None,
+                doc_type: "referral".to_string(),
+                document_number: None,
+                student_id: Some(st_ids[2]),
+                event_date: "2026-09-20".to_string(),
+                event_time: "10.00 WIB".to_string(),
+                location: "RSUD".to_string(),
+                payload_json: r#"{"targetAgency":"Psikolog"}"#.to_string(),
+                summary: "Alih tangan".to_string(),
+                counselor_id: Some(counselors[0].id.clone()),
+                sync_to_journal: false,
+            },
+        )
+        .unwrap();
+
+        let summary = get_principal_dashboard_summary(
+            &state,
+            PrincipalDashboardFilter {
+                academic_year: "2026/2027".to_string(),
+                semester: Some("Ganjil".to_string()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(summary.key_metrics.total_active_students, 3);
+        assert_eq!(summary.key_metrics.total_classes, 2);
+        assert_eq!(summary.key_metrics.active_counselors_count, 1);
+        assert_eq!(summary.key_metrics.unassigned_classes_count, 1); // XI-B belum dibagi
+        assert_eq!(summary.key_metrics.rpl_total, 2);
+        assert_eq!(summary.key_metrics.rpl_terlaksana, 1);
+        assert_eq!(summary.key_metrics.rpl_terjadwal, 1);
+        assert_eq!(summary.key_metrics.early_warning_students_count, 1);
+        // 1 home_visit journal + 1 RPL terlaksana (belum disinkron) + 1 konseling (belum disinkron) = 3 layanan terlaksana
+        assert_eq!(summary.key_metrics.total_services_realized, 3);
+        assert_eq!(summary.follow_up_summary.home_visit_count, 1);
+        assert_eq!(summary.follow_up_summary.referral_count, 1);
+        assert_eq!(summary.follow_up_summary.total_follow_ups, 2);
+        assert_eq!(summary.top_assessment_trends[0].question_id, "Q1");
+        assert_eq!(summary.top_assessment_trends[0].respondent_count, 2);
+
+        // Verifikasi ketat asas kerahasiaan BK: TIDAK ADA catatan konseling, curhat, atau nama individu
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains(secret_counseling));
+        assert!(!serialized.contains(secret_symptom));
+        assert!(!serialized.contains(secret_inbox));
+        assert!(!serialized.contains(secret_case_doc));
+        assert!(!serialized.contains(secret_student_name));
+    }
+
+    #[test]
+    fn rejects_multi_counselor_and_principal_dashboard_commands_when_db_locked() {
+        let locked = DbState::new();
+        assert!(list_bk_counselors(&locked, None).unwrap_err().contains("terkunci"));
+        assert!(
+            save_bk_counselor(
+                &locked,
+                SaveBkCounselorInput {
+                    id: None,
+                    name: "Test".to_string(),
+                    nip: "".to_string(),
+                    role: "guru_bk".to_string(),
+                    phone: "".to_string(),
+                    is_active: Some(true),
+                },
+            )
+            .unwrap_err()
+            .contains("terkunci")
+        );
+        assert!(
+            set_bk_counselor_active(&locked, "id".to_string(), false)
+                .unwrap_err()
+                .contains("terkunci")
+        );
+        assert!(
+            list_bk_class_assignments(&locked, "2026/2027".to_string())
+                .unwrap_err()
+                .contains("terkunci")
+        );
+        assert!(
+            get_class_assignment_matrix(&locked, "2026/2027".to_string())
+                .unwrap_err()
+                .contains("terkunci")
+        );
+        assert!(
+            assign_class_counselor(
+                &locked,
+                AssignClassCounselorInput {
+                    academic_year: "2026/2027".to_string(),
+                    class_name: "X-A".to_string(),
+                    counselor_id: None,
+                },
+            )
+            .unwrap_err()
+            .contains("terkunci")
+        );
+        assert!(
+            get_principal_dashboard_summary(
+                &locked,
+                PrincipalDashboardFilter {
+                    academic_year: "2026/2027".to_string(),
+                    semester: None,
+                },
+            )
+            .unwrap_err()
+            .contains("terkunci")
         );
     }
 }

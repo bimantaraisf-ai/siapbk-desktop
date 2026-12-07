@@ -32,6 +32,7 @@ export function CounselingFormCard({
   counselingRecords,
   draft,
   onClearDraft,
+  activeCounselorId,
   onReload,
   notify,
 }: {
@@ -41,6 +42,7 @@ export function CounselingFormCard({
   counselingRecords: CounselingRecord[];
   draft: CounselingDraft | null;
   onClearDraft: () => void;
+  activeCounselorId?: string | null;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
@@ -143,6 +145,7 @@ export function CounselingFormCard({
         summary: cSummary,
         follow_up_plan: cFollowUp,
         next_session_date: cNextDate,
+        counselor_id: editingCounselingId ? undefined : (activeCounselorId ?? null),
       });
       if (savedId > 0) {
         await syncCounselingToJournal(db, savedId);

@@ -65,6 +65,7 @@ export function ReportsPage({
   initialSubTab,
   prefillEvalRplId,
   onClearPrefillEvalRplId,
+  activeCounselorId,
   onReload,
   notify,
 }: {
@@ -83,6 +84,7 @@ export function ReportsPage({
   initialSubTab?: ReportsSubTab;
   prefillEvalRplId?: number | null;
   onClearPrefillEvalRplId?: () => void;
+  activeCounselorId?: string | null;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
@@ -251,6 +253,7 @@ export function ReportsPage({
           journals={bkJournals}
           rplDocuments={rplDocuments}
           counselingRecords={counselingRecords}
+          activeCounselorId={activeCounselorId}
           onReload={onReload}
           notify={notify}
         />

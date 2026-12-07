@@ -45,6 +45,7 @@ export function BkJournalPanel({
   journals,
   rplDocuments,
   counselingRecords,
+  activeCounselorId,
   onReload,
   notify,
 }: {
@@ -53,6 +54,7 @@ export function BkJournalPanel({
   journals: BkJournalEntry[];
   rplDocuments: RplDocument[];
   counselingRecords: CounselingRecord[];
+  activeCounselorId?: string | null;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
@@ -148,6 +150,7 @@ export function BkJournalPanel({
         hasil_tindak_lanjut: hasilTindakLanjut,
         source_type: 'manual',
         source_id: null,
+        counselor_id: editingId ? undefined : (activeCounselorId ?? null),
       });
       await onReload();
       setModalOpen(false);

@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { isTauriRuntime, type SqlExecutor } from '../db/client';
 import {
   computeAkpdScores,
+  computeEarlyWarnings,
   inferCohortYear,
   isStudentActive,
   normalizeClassToken,
@@ -14,9 +15,12 @@ import type {
   BehaviorLog,
   BkCaseDocType,
   BkCaseDocument,
+  BkClassAssignment,
+  BkCounselor,
   BkEvaluationEntry,
   BkJournalEntry,
   CaseConferenceDocPayload,
+  ClassAssignmentMatrixRow,
   CounselingRecord,
   CustomInstrumentItemRow,
   CustomInstrumentRow,
@@ -27,12 +31,14 @@ import type {
   OfficialLetterType,
   OtherAssessment,
   PopBkComponent,
+  PrincipalDashboardSummary,
   RplDocument,
   RplEvaluation,
   RplSteps,
   RplTrackerStatus,
   SaveBkCaseDocumentInput,
   SaveBkCaseDocumentResult,
+  SaveBkCounselorInput,
   SchoolSettings,
   ServiceActivityReport,
   SociometryChoice,
@@ -1005,6 +1011,7 @@ export async function saveRplDocument(
     asesmen_proses?: string;
     asesmen_hasil?: string;
     catatan_tindak_lanjut?: string;
+    counselor_id?: string | null;
   },
 ): Promise<number> {
   const komponenPop = toPopBkComponent(input.komponen_pop || input.service_component);
@@ -1084,8 +1091,9 @@ export async function saveRplDocument(
         praktik_pedagogis = $32, mitra_layanan = $33, lingkungan_ruang_fisik = $34,
         lingkungan_ruang_virtual = $35, lingkungan_budaya_belajar = $36, pemanfaatan_digital = $37,
         kegiatan_awal = $38, inti_memahami = $39, inti_mengaplikasi = $40, inti_merefleksi = $41,
-        kegiatan_penutup = $42, asesmen_proses = $43, asesmen_hasil = $44, catatan_tindak_lanjut = $45
-      WHERE id = $46;`,
+        kegiatan_penutup = $42, asesmen_proses = $43, asesmen_hasil = $44, catatan_tindak_lanjut = $45,
+        counselor_id = COALESCE($46, counselor_id)
+      WHERE id = $47;`,
       [
         input.academic_year,
         input.semester,
@@ -1132,6 +1140,7 @@ export async function saveRplDocument(
         asesmenProses,
         asesmenHasil,
         catatanTindakLanjut,
+        input.counselor_id?.trim() || null,
         input.id,
       ],
     );
@@ -1148,8 +1157,8 @@ export async function saveRplDocument(
       tujuan_umum, tujuan_khusus, praktik_pedagogis, mitra_layanan, lingkungan_ruang_fisik,
       lingkungan_ruang_virtual, lingkungan_budaya_belajar, pemanfaatan_digital,
       kegiatan_awal, inti_memahami, inti_mengaplikasi, inti_merefleksi, kegiatan_penutup,
-      asesmen_proses, asesmen_hasil, catatan_tindak_lanjut
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45);`,
+      asesmen_proses, asesmen_hasil, catatan_tindak_lanjut, counselor_id
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46);`,
     [
       input.academic_year,
       input.semester,
@@ -1196,6 +1205,7 @@ export async function saveRplDocument(
       asesmenProses,
       asesmenHasil,
       catatanTindakLanjut,
+      input.counselor_id?.trim() || null,
     ],
   );
   return res.lastInsertId ?? 0;
@@ -1222,14 +1232,16 @@ export async function saveBkJournal(
   const komponen = normalizeComponent4(input.komponen_layanan);
   const srcType = (input.source_type ?? 'manual').trim() || 'manual';
   const srcId = srcType === 'manual' ? null : (input.source_id ?? null);
+  const counselorId = input.counselor_id?.trim() || null;
 
   if (input.id) {
     await db.execute(
       `UPDATE bk_journals SET
         tanggal = $1, waktu_jp = $2, bidang_layanan = $3, komponen_layanan = $4,
         jenis_kegiatan = $5, sasaran = $6, jumlah_peserta = $7, jumlah_laki = $8,
-        jumlah_perempuan = $9, uraian_kegiatan = $10, hasil_tindak_lanjut = $11
-      WHERE id = $12;`,
+        jumlah_perempuan = $9, uraian_kegiatan = $10, hasil_tindak_lanjut = $11,
+        counselor_id = COALESCE($12, counselor_id)
+      WHERE id = $13;`,
       [
         input.tanggal.trim(),
         input.waktu_jp.trim(),
@@ -1242,6 +1254,7 @@ export async function saveBkJournal(
         cleanP,
         input.uraian_kegiatan.trim(),
         input.hasil_tindak_lanjut.trim(),
+        counselorId,
         input.id,
       ],
     );
@@ -1263,8 +1276,8 @@ export async function saveBkJournal(
     `INSERT INTO bk_journals (
       tanggal, waktu_jp, bidang_layanan, komponen_layanan, jenis_kegiatan,
       sasaran, jumlah_peserta, jumlah_laki, jumlah_perempuan,
-      uraian_kegiatan, hasil_tindak_lanjut, source_type, source_id
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13);`,
+      uraian_kegiatan, hasil_tindak_lanjut, source_type, source_id, counselor_id
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14);`,
     [
       input.tanggal.trim(),
       input.waktu_jp.trim(),
@@ -1279,6 +1292,7 @@ export async function saveBkJournal(
       input.hasil_tindak_lanjut.trim(),
       srcType,
       srcId,
+      counselorId,
     ],
   );
   return res.lastInsertId ?? 0;
@@ -1678,13 +1692,15 @@ export async function saveCounselingRecord(
   db: SqlExecutor,
   input: Omit<CounselingRecord, 'id'> & { id?: number },
 ): Promise<number> {
+  const counselorId = input.counselor_id?.trim() || null;
   if (input.id) {
     await db.execute(
       `UPDATE counseling_records SET
         student_id = $1, session_date = $2, session_number = $3, service_type = $4,
         referral_source = $5, symptoms = $6, diagnosis = $7, counseling_approach = $8,
-        summary = $9, follow_up_plan = $10, next_session_date = $11, updated_at = datetime('now')
-      WHERE id = $12;`,
+        summary = $9, follow_up_plan = $10, next_session_date = $11,
+        counselor_id = COALESCE($12, counselor_id), updated_at = datetime('now')
+      WHERE id = $13;`,
       [
         input.student_id,
         input.session_date,
@@ -1697,6 +1713,7 @@ export async function saveCounselingRecord(
         input.summary,
         input.follow_up_plan,
         input.next_session_date,
+        counselorId,
         input.id,
       ],
     );
@@ -1705,8 +1722,9 @@ export async function saveCounselingRecord(
   const res = await db.execute(
     `INSERT INTO counseling_records (
       student_id, session_date, session_number, service_type, referral_source,
-      symptoms, diagnosis, counseling_approach, summary, follow_up_plan, next_session_date, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,datetime('now'));`,
+      symptoms, diagnosis, counseling_approach, summary, follow_up_plan, next_session_date,
+      counselor_id, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,datetime('now'));`,
     [
       input.student_id,
       input.session_date,
@@ -1719,6 +1737,7 @@ export async function saveCounselingRecord(
       input.summary,
       input.follow_up_plan,
       input.next_session_date,
+      counselorId,
     ],
   );
   return res.lastInsertId ?? 0;
@@ -2045,6 +2064,7 @@ export async function saveBkCaseDocument(
         location: input.location,
         payloadJson: input.payload_json,
         summary: input.summary ?? '',
+        counselorId: input.counselor_id ?? null,
         syncToJournal: Boolean(input.sync_to_journal),
       },
     });
@@ -2073,12 +2093,14 @@ export async function saveBkCaseDocument(
   const eventDate = input.event_date.trim() || new Date().toISOString().slice(0, 10);
 
   let docId = input.id ?? 0;
+  const counselorId = input.counselor_id?.trim() || null;
   if (docId > 0) {
     await db.execute(
       `UPDATE bk_case_documents SET
         doc_type = $1, document_number = $2, student_id = $3, event_date = $4,
-        event_time = $5, location = $6, payload_json = $7, summary = $8, updated_at = datetime('now')
-       WHERE id = $9;`,
+        event_time = $5, location = $6, payload_json = $7, summary = $8,
+        counselor_id = COALESCE($9, counselor_id), updated_at = datetime('now')
+       WHERE id = $10;`,
       [
         input.doc_type,
         docNumber,
@@ -2088,6 +2110,7 @@ export async function saveBkCaseDocument(
         input.location.trim(),
         input.payload_json,
         summary,
+        counselorId,
         docId,
       ],
     );
@@ -2095,8 +2118,8 @@ export async function saveBkCaseDocument(
     const res = await db.execute(
       `INSERT INTO bk_case_documents (
         doc_type, document_number, student_id, event_date, event_time,
-        location, payload_json, summary, updated_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,datetime('now'));`,
+        location, payload_json, summary, counselor_id, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,datetime('now'));`,
       [
         input.doc_type,
         docNumber,
@@ -2106,6 +2129,7 @@ export async function saveBkCaseDocument(
         input.location.trim(),
         input.payload_json,
         summary,
+        counselorId,
       ],
     );
     docId = res.lastInsertId ?? 0;
@@ -2145,6 +2169,7 @@ export async function saveBkCaseDocument(
       hasil_tindak_lanjut: hasil,
       source_type: input.doc_type,
       source_id: docId,
+      counselor_id: counselorId,
     });
     const jRows = await db.select<BkJournalEntry[]>('SELECT * FROM bk_journals WHERE id = $1;', [jId]);
     journalEntry = jRows[0] ?? null;
@@ -2159,6 +2184,463 @@ export async function deleteBkCaseDocument(db: SqlExecutor, id: number): Promise
     return;
   }
   await db.execute('DELETE FROM bk_case_documents WHERE id = $1;', [id]);
+}
+
+// ==================== MULTI-GURU BK, PEMBAGIAN ROMBEL & DASBOR KEPALA SEKOLAH ====================
+
+interface RawCounselorRow {
+  id: string;
+  name: string;
+  nip?: string;
+  role?: string;
+  phone?: string;
+  is_active?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+interface RawClassAssignmentRow {
+  id: string;
+  counselor_id: string;
+  academic_year: string;
+  class_name: string;
+  created_at?: string;
+}
+
+function inferGradeFromClass(gradeLevel: string | undefined, className: string): string {
+  const explicit = (gradeLevel ?? '').trim();
+  if (explicit) return explicit;
+  const upper = className.trim().toUpperCase();
+  for (const prefix of ['XII', 'XI', 'X', 'IX', 'VIII', 'VII', 'VI', 'V', 'IV', 'III', 'II', 'I', '12', '11', '10', '9', '8', '7']) {
+    if (upper.startsWith(prefix)) {
+      const next = upper.slice(prefix.length, prefix.length + 1);
+      if (!next || !/[A-Z0-9]/.test(next)) return prefix;
+    }
+  }
+  return upper.split(/[^A-Z0-9]+/)[0] || 'Umum';
+}
+
+export async function listBkCounselors(
+  db: SqlExecutor,
+  includeInactive = true,
+): Promise<BkCounselor[]> {
+  if (isTauriRuntime()) {
+    return invoke<BkCounselor[]>('bk_list_counselors', { includeInactive });
+  }
+  const rows = await db.select<RawCounselorRow[]>('SELECT * FROM bk_counselors;');
+  const mapped: BkCounselor[] = rows
+    .map((r) => ({
+      id: r.id,
+      name: r.name,
+      nip: r.nip ?? '',
+      role: r.role === 'koordinator' ? 'koordinator' : 'guru_bk',
+      phone: r.phone ?? '',
+      isActive: (r.is_active ?? 1) !== 0,
+      createdAt: r.created_at ?? '',
+      updatedAt: r.updated_at ?? '',
+    }))
+    .filter((c) => includeInactive || c.isActive);
+  return mapped.sort((a, b) => {
+    if (a.role !== b.role) return a.role === 'koordinator' ? -1 : 1;
+    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+    return a.name.localeCompare(b.name, 'id');
+  });
+}
+
+export async function saveBkCounselor(
+  db: SqlExecutor,
+  input: SaveBkCounselorInput,
+): Promise<BkCounselor> {
+  if (isTauriRuntime()) {
+    return invoke<BkCounselor>('bk_save_counselor', {
+      input: {
+        id: input.id ?? null,
+        name: input.name,
+        nip: input.nip ?? '',
+        role: input.role ?? 'guru_bk',
+        phone: input.phone ?? '',
+        isActive: input.isActive ?? true,
+      },
+    });
+  }
+  const name = input.name.trim();
+  if (!name) throw new Error('Nama Guru BK wajib diisi.');
+  const nip = (input.nip ?? '').trim();
+  const role = input.role === 'koordinator' ? 'koordinator' : 'guru_bk';
+  const phone = (input.phone ?? '').trim();
+  const isActive = input.isActive ?? true;
+  const existing = await listBkCounselors(db, true);
+
+  if (input.id) {
+    if (!isActive && existing.filter((c) => c.isActive && c.id !== input.id).length === 0) {
+      throw new Error('Minimal harus ada satu Guru BK aktif di sekolah.');
+    }
+    await db.execute(
+      `UPDATE bk_counselors SET name = $1, nip = $2, role = $3, phone = $4, is_active = $5, updated_at = datetime('now') WHERE id = $6;`,
+      [name, nip, role, phone, isActive ? 1 : 0, input.id],
+    );
+    const updated = (await listBkCounselors(db, true)).find((c) => c.id === input.id);
+    if (!updated) throw new Error('Data Guru BK tidak ditemukan.');
+    return updated;
+  }
+
+  const newId = `cns-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+  await db.execute(
+    `INSERT INTO bk_counselors (id, name, nip, role, phone, is_active, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,datetime('now'),datetime('now'));`,
+    [newId, name, nip, role, phone, isActive ? 1 : 0],
+  );
+  const created = (await listBkCounselors(db, true)).find((c) => c.id === newId);
+  if (!created) throw new Error('Gagal menyimpan Guru BK baru.');
+  return created;
+}
+
+export async function setBkCounselorActive(
+  db: SqlExecutor,
+  id: string,
+  isActive: boolean,
+): Promise<BkCounselor> {
+  if (isTauriRuntime()) {
+    return invoke<BkCounselor>('bk_set_counselor_active', { id, isActive });
+  }
+  const existing = await listBkCounselors(db, true);
+  if (!isActive && existing.filter((c) => c.isActive && c.id !== id).length === 0) {
+    throw new Error('Minimal harus ada satu Guru BK aktif di sekolah.');
+  }
+  await db.execute(`UPDATE bk_counselors SET is_active = $1, updated_at = datetime('now') WHERE id = $2;`, [
+    isActive ? 1 : 0,
+    id,
+  ]);
+  const updated = (await listBkCounselors(db, true)).find((c) => c.id === id);
+  if (!updated) throw new Error('Data Guru BK tidak ditemukan.');
+  return updated;
+}
+
+export async function listBkClassAssignments(
+  db: SqlExecutor,
+  academicYear: string,
+): Promise<BkClassAssignment[]> {
+  if (isTauriRuntime()) {
+    return invoke<BkClassAssignment[]>('bk_list_class_assignments', { academicYear });
+  }
+  const [rawRows, counselors] = await Promise.all([
+    db.select<RawClassAssignmentRow[]>('SELECT * FROM bk_class_assignments;'),
+    listBkCounselors(db, true),
+  ]);
+  const nameById = new Map(counselors.map((c) => [c.id, c.name]));
+  const yr = academicYear.trim();
+  return rawRows
+    .filter((r) => !yr || r.academic_year === yr)
+    .map((r) => ({
+      id: r.id,
+      counselorId: r.counselor_id,
+      counselorName: nameById.get(r.counselor_id) ?? '',
+      academicYear: r.academic_year,
+      className: r.class_name,
+      createdAt: r.created_at ?? '',
+    }))
+    .sort((a, b) => a.className.localeCompare(b.className, 'id', { numeric: true }));
+}
+
+export async function getClassAssignmentMatrix(
+  db: SqlExecutor,
+  academicYear: string,
+): Promise<ClassAssignmentMatrixRow[]> {
+  if (isTauriRuntime()) {
+    return invoke<ClassAssignmentMatrixRow[]>('bk_get_class_assignment_matrix', { academicYear });
+  }
+  const [students, assignments] = await Promise.all([
+    listStudents(db),
+    listBkClassAssignments(db, academicYear),
+  ]);
+  const map = new Map<string, { className: string; gradeLevel: string; studentCount: number }>();
+  for (const s of students) {
+    if (!isStudentActive(s) || !s.class_name.trim()) continue;
+    const key = normalizeClassToken(s.class_name);
+    const cur = map.get(key) ?? {
+      className: s.class_name.trim(),
+      gradeLevel: inferGradeFromClass(s.grade_level, s.class_name),
+      studentCount: 0,
+    };
+    cur.studentCount += 1;
+    map.set(key, cur);
+  }
+  const asgByKey = new Map<string, BkClassAssignment>();
+  for (const a of assignments) {
+    const key = normalizeClassToken(a.className);
+    asgByKey.set(key, a);
+    if (!map.has(key)) {
+      map.set(key, {
+        className: a.className,
+        gradeLevel: inferGradeFromClass('', a.className),
+        studentCount: 0,
+      });
+    }
+  }
+  return Array.from(map.entries())
+    .map(([key, info]) => {
+      const asg = asgByKey.get(key);
+      return {
+        className: info.className,
+        gradeLevel: info.gradeLevel,
+        studentCount: info.studentCount,
+        assignmentId: asg?.id ?? null,
+        counselorId: asg?.counselorId ?? null,
+        counselorName: asg?.counselorName ?? null,
+      };
+    })
+    .sort((a, b) => a.className.localeCompare(b.className, 'id', { numeric: true }));
+}
+
+export async function assignClassCounselor(
+  db: SqlExecutor,
+  input: { academicYear: string; className: string; counselorId: string | null },
+): Promise<BkClassAssignment | null> {
+  if (isTauriRuntime()) {
+    return invoke<BkClassAssignment | null>('bk_assign_class_counselor', { input });
+  }
+  const academicYear = input.academicYear.trim();
+  const className = input.className.trim();
+  if (!academicYear || !className) {
+    throw new Error('Tahun pelajaran dan nama rombel wajib diisi.');
+  }
+  if (!input.counselorId?.trim()) {
+    await db.execute(
+      'DELETE FROM bk_class_assignments WHERE academic_year = $1 AND class_name = $2;',
+      [academicYear, className],
+    );
+    return null;
+  }
+  const cid = input.counselorId.trim();
+  const counselors = await listBkCounselors(db, true);
+  const found = counselors.find((c) => c.id === cid);
+  if (!found || !found.isActive) {
+    throw new Error('Guru BK tidak ditemukan atau berstatus nonaktif.');
+  }
+  const newId = `asg-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+  await db.execute(
+    `INSERT INTO bk_class_assignments (id, counselor_id, academic_year, class_name, created_at)
+     VALUES ($1,$2,$3,$4,datetime('now'))
+     ON CONFLICT(academic_year, class_name) DO UPDATE SET counselor_id = excluded.counselor_id;`,
+    [newId, cid, academicYear, className],
+  );
+  const list = await listBkClassAssignments(db, academicYear);
+  return list.find((a) => a.className === className) ?? null;
+}
+
+export async function getPrincipalDashboardSummary(
+  db: SqlExecutor,
+  filter: { academicYear: string; semester?: string },
+): Promise<PrincipalDashboardSummary> {
+  if (isTauriRuntime()) {
+    return invoke<PrincipalDashboardSummary>('bk_get_principal_dashboard_summary', {
+      filter: {
+        academicYear: filter.academicYear,
+        semester: filter.semester ?? 'ALL',
+      },
+    });
+  }
+
+  // Fallback agregasi mode peramban web (hanya mengembalikan hitungan agregat non-rahasia)
+  const [
+    settings,
+    students,
+    counselors,
+    assignments,
+    rpls,
+    journals,
+    counseling,
+    caseDocs,
+    homeVisits,
+    akpdQuestions,
+    akpdResponses,
+    behaviorLogs,
+    sociometry,
+  ] = await Promise.all([
+    getSchoolSettings(db),
+    listStudents(db),
+    listBkCounselors(db, false),
+    listBkClassAssignments(db, filter.academicYear),
+    listRplDocuments(db),
+    listBkJournals(db),
+    listCounselingRecords(db),
+    listBkCaseDocuments(db),
+    listHomeVisits(db),
+    listAkpdQuestions(db),
+    listAkpdResponses(db, filter.academicYear),
+    listBehaviorLogs(db),
+    listSociometrySessions(db),
+  ]);
+
+  const sem = filter.semester === 'Ganjil' || filter.semester === 'Genap' ? filter.semester : 'ALL';
+  const periodMode = sem === 'Ganjil' ? 'Semester Ganjil' : sem === 'Genap' ? 'Semester Genap' : 'Tahun Pelajaran';
+  const activeStudents = students.filter((s) => isStudentActive(s));
+  const activeClassKeys = new Set(activeStudents.map((s) => normalizeClassToken(s.class_name)).filter(Boolean));
+  const classToCounselor = new Map(assignments.map((a) => [normalizeClassToken(a.className), a.counselorId]));
+  const warnings = computeEarlyWarnings({
+    students: activeStudents,
+    akpdResponses,
+    akpdQuestions,
+    sociometrySessions: sociometry,
+    behaviorLogs,
+  });
+  const warningIds = new Set(warnings.map((w) => w.student.id));
+  const periodReport = aggregateServiceActivityReport({
+    mode: periodMode,
+    monthKey: '',
+    academicYear: filter.academicYear,
+    journals,
+    rplDocuments: rpls,
+    counselingRecords: counseling,
+    students,
+  });
+  const filteredRpls = rpls.filter(
+    (r) => r.academic_year === filter.academicYear && (sem === 'ALL' || r.semester === sem),
+  );
+  const rplTerlaksana = filteredRpls.filter((r) => r.status === 'terlaksana').length;
+  const rplTerjadwal = filteredRpls.filter((r) => r.status === 'terjadwal').length;
+  const rplDraft = filteredRpls.filter((r) => !r.status || r.status === 'draft').length;
+  const rplTertunda = filteredRpls.filter((r) => r.status === 'tertunda').length;
+
+  const qById = new Map(akpdQuestions.map((q) => [q.id, q]));
+  const activeStudentIdSet = new Set(activeStudents.map((s) => s.id));
+  const activeResps = akpdResponses.filter((r) => activeStudentIdSet.has(r.student_id));
+  const itemCounts = new Map<string, number>();
+  const domAffected: Record<string, Set<number>> = { Pribadi: new Set(), Sosial: new Set(), Belajar: new Set(), Karier: new Set() };
+  for (const resp of activeResps) {
+    try {
+      const ids = JSON.parse(resp.answers_json) as string[];
+      for (const qid of new Set(ids)) {
+        itemCounts.set(qid, (itemCounts.get(qid) ?? 0) + 1);
+        const q = qById.get(qid);
+        if (q) domAffected[normalizeDomain(q.domain)].add(resp.student_id);
+      }
+    } catch {
+      // Abaikan JSON rusak
+    }
+  }
+
+  const studentMap = new Map(activeStudents.map((s) => [s.id, s]));
+  const gradeMap = new Map<string, { classes: Set<string>; students: number; ew: number; rplTotal: number; rplDone: number; services: number }>();
+  for (const s of activeStudents) {
+    const gr = inferGradeFromClass(s.grade_level, s.class_name);
+    const cur = gradeMap.get(gr) ?? { classes: new Set(), students: 0, ew: 0, rplTotal: 0, rplDone: 0, services: 0 };
+    if (s.class_name.trim()) cur.classes.add(normalizeClassToken(s.class_name));
+    cur.students += 1;
+    if (warningIds.has(s.id)) cur.ew += 1;
+    gradeMap.set(gr, cur);
+  }
+  for (const r of filteredRpls) {
+    const ckey = normalizeClassToken(r.target_class);
+    if (!ckey || ckey === 'semuakelas') continue;
+    const gr = inferGradeFromClass('', r.target_class);
+    const cur = gradeMap.get(gr) ?? { classes: new Set(), students: 0, ew: 0, rplTotal: 0, rplDone: 0, services: 0 };
+    cur.rplTotal += 1;
+    if (r.status === 'terlaksana') {
+      cur.rplDone += 1;
+      cur.services += 1;
+    }
+    gradeMap.set(gr, cur);
+  }
+
+  const hvDocs = caseDocs.filter((d) => d.doc_type === 'home_visit').length + homeVisits.length;
+  const ccDocs = caseDocs.filter((d) => d.doc_type === 'case_conference').length;
+  const rfDocs = caseDocs.filter((d) => d.doc_type === 'referral').length;
+  const icDocs = caseDocs.filter((d) => d.doc_type === 'informed_consent').length;
+
+  return {
+    academicYear: filter.academicYear,
+    semester: sem,
+    schoolName: settings.school_name,
+    educationLevel: settings.education_level,
+    principalName: settings.principal_name,
+    principalNip: settings.principal_nip,
+    coordinatorName: settings.coordinator_name,
+    keyMetrics: {
+      totalActiveStudents: activeStudents.length,
+      totalClasses: activeClassKeys.size,
+      activeCounselorsCount: counselors.length,
+      unassignedClassesCount: Array.from(activeClassKeys).filter((k) => !classToCounselor.has(k)).length,
+      totalServicesRealized: periodReport.totalRealisasi,
+      rplTotal: filteredRpls.length,
+      rplTerlaksana,
+      rplTerjadwal,
+      rplDraft,
+      rplTertunda,
+      rplCompletionPercent:
+        filteredRpls.length > 0 ? Math.round((rplTerlaksana / filteredRpls.length) * 1000) / 10 : 0,
+      earlyWarningStudentsCount: warnings.length,
+    },
+    counselorWorkloads: counselors.map((c) => {
+      const assignedKeys = new Set(assignments.filter((a) => a.counselorId === c.id).map((a) => normalizeClassToken(a.className)));
+      return {
+        counselorId: c.id,
+        counselorName: c.name,
+        role: c.role,
+        assignedClassesCount: assignedKeys.size,
+        assignedStudentsCount: activeStudents.filter((s) => assignedKeys.has(normalizeClassToken(s.class_name))).length,
+        idealRatioMaxStudents: 150,
+        rplTotal: filteredRpls.filter((r) => (r.counselor_id ? r.counselor_id === c.id : assignedKeys.has(normalizeClassToken(r.target_class)))).length,
+        rplTerlaksana: filteredRpls.filter((r) => r.status === 'terlaksana' && (r.counselor_id ? r.counselor_id === c.id : assignedKeys.has(normalizeClassToken(r.target_class)))).length,
+        journalServicesCount: journals.filter((j) => (j.counselor_id ? j.counselor_id === c.id : assignedKeys.has(normalizeClassToken(j.sasaran)))).length,
+        counselingSessionsCount: counseling.filter((cr) => {
+          if (cr.counselor_id) return cr.counselor_id === c.id;
+          const st = studentMap.get(cr.student_id);
+          return st ? assignedKeys.has(normalizeClassToken(st.class_name)) : false;
+        }).length,
+        followUpDocsCount: caseDocs.filter((d) => {
+          if (d.counselor_id) return d.counselor_id === c.id;
+          const st = d.student_id ? studentMap.get(d.student_id) : undefined;
+          return st ? assignedKeys.has(normalizeClassToken(st.class_name)) : false;
+        }).length,
+      };
+    }),
+    gradeLevelStats: Array.from(gradeMap.entries())
+      .sort(([a], [b]) => a.localeCompare(b, 'id'))
+      .map(([gradeLevel, g]) => ({
+        gradeLevel,
+        classesCount: g.classes.size,
+        studentsCount: g.students,
+        earlyWarningCount: g.ew,
+        rplTotal: g.rplTotal,
+        rplTerlaksana: g.rplDone,
+        servicesRealizedCount: g.services,
+      })),
+    domainDistribution: periodReport.byBidang.map((b) => ({
+      domain: b.key,
+      rplCount: b.target,
+      journalCount: b.realisasi,
+      akpdAffectedStudents: domAffected[b.key]?.size ?? 0,
+    })),
+    componentDistribution: periodReport.byKomponen.map((c) => ({
+      component: c.key,
+      rplCount: c.target,
+      journalCount: c.realisasi,
+    })),
+    topAssessmentTrends: Array.from(itemCounts.entries())
+      .map(([qid, cnt]) => {
+        const q = qById.get(qid);
+        if (!q) return null;
+        return {
+          questionId: qid,
+          itemNumber: q.item_number,
+          domain: q.domain,
+          topic: q.default_rpl_topic || q.statement,
+          isCritical: q.is_critical === 1,
+          respondentCount: cnt,
+          percentage: activeResps.length > 0 ? Math.round((cnt / activeResps.length) * 1000) / 10 : 0,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .sort((a, b) => b.respondentCount - a.respondentCount || a.itemNumber - b.itemNumber)
+      .slice(0, 8),
+    followUpSummary: {
+      homeVisitCount: hvDocs,
+      caseConferenceCount: ccDocs,
+      referralCount: rfDocs,
+      informedConsentCount: icDocs,
+      totalFollowUps: hvDocs + ccDocs + rfDocs + icDocs,
+    },
+  };
 }
 
 const BACKUP_TABLES = [
@@ -2182,6 +2664,8 @@ const BACKUP_TABLES = [
   'bk_case_documents',
   'calendar_events',
   'calendar_integrations',
+  'bk_counselors',
+  'bk_class_assignments',
 ] as const;
 
 export type BackupSnapshot = {
@@ -2253,12 +2737,12 @@ const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<s
     'lingkungan_ruang_virtual', 'lingkungan_budaya_belajar', 'pemanfaatan_digital',
     'kegiatan_awal', 'inti_memahami', 'inti_mengaplikasi', 'inti_merefleksi',
     'kegiatan_penutup', 'asesmen_proses', 'asesmen_hasil', 'catatan_tindak_lanjut',
-    'created_at',
+    'counselor_id', 'created_at',
   ]),
   bk_journals: new Set([
     'id', 'tanggal', 'waktu_jp', 'bidang_layanan', 'komponen_layanan',
     'jenis_kegiatan', 'sasaran', 'jumlah_peserta', 'jumlah_laki', 'jumlah_perempuan',
-    'uraian_kegiatan', 'hasil_tindak_lanjut', 'source_type', 'source_id', 'created_at',
+    'uraian_kegiatan', 'hasil_tindak_lanjut', 'source_type', 'source_id', 'counselor_id', 'created_at',
   ]),
   bk_evaluations: new Set([
     'id', 'rpl_id', 'judul_program', 'periode', 'tanggal_evaluasi',
@@ -2272,7 +2756,7 @@ const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<s
   counseling_records: new Set([
     'id', 'student_id', 'session_date', 'session_number', 'service_type',
     'referral_source', 'symptoms', 'diagnosis', 'counseling_approach', 'summary',
-    'follow_up_plan', 'next_session_date', 'synced_at', 'updated_at',
+    'follow_up_plan', 'next_session_date', 'counselor_id', 'synced_at', 'updated_at',
   ]),
   student_inbox: new Set([
     'id', 'student_name', 'class_name', 'nisn', 'nis', 'category', 'message',
@@ -2297,7 +2781,7 @@ const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<s
   ]),
   bk_case_documents: new Set([
     'id', 'doc_type', 'document_number', 'student_id', 'event_date',
-    'event_time', 'location', 'payload_json', 'summary', 'created_at', 'updated_at',
+    'event_time', 'location', 'payload_json', 'summary', 'counselor_id', 'created_at', 'updated_at',
   ]),
   calendar_events: new Set([
     'id', 'title', 'description', 'category', 'source_table', 'source_id',
@@ -2309,6 +2793,12 @@ const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<s
     'client_id', 'client_secret', 'calendar_id', 'ical_url', 'oauth_tokens_enc',
     'account_email', 'connected', 'auto_sync_enabled', 'last_sync_at',
     'last_sync_error', 'updated_at',
+  ]),
+  bk_counselors: new Set([
+    'id', 'name', 'nip', 'role', 'phone', 'is_active', 'created_at', 'updated_at',
+  ]),
+  bk_class_assignments: new Set([
+    'id', 'counselor_id', 'academic_year', 'class_name', 'created_at',
   ]),
 };
 

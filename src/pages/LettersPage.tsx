@@ -56,6 +56,7 @@ export function LettersPage({
   caseDocuments,
   prefillCaseDoc,
   onClearPrefillCaseDoc,
+  activeCounselorId,
   onReload,
   notify,
 }: {
@@ -66,6 +67,7 @@ export function LettersPage({
   caseDocuments: BkCaseDocument[];
   prefillCaseDoc?: PrefillCaseDocRequest | null;
   onClearPrefillCaseDoc?: () => void;
+  activeCounselorId?: string | null;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
@@ -207,6 +209,7 @@ export function LettersPage({
           caseDocuments={caseDocuments}
           prefillCaseDoc={prefillCaseDoc}
           onClearPrefill={onClearPrefillCaseDoc}
+          activeCounselorId={activeCounselorId}
           onReload={onReload}
           notify={notify}
         />

@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
-const CURRENT_DB_SCHEMA_VERSION: u32 = 10;
+const CURRENT_DB_SCHEMA_VERSION: u32 = 11;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 
 #[derive(Clone)]
@@ -410,6 +410,10 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("calendar_integrations", "oauth_tokens_enc", "ALTER TABLE calendar_integrations ADD COLUMN oauth_tokens_enc TEXT NOT NULL DEFAULT '';"),
         ("calendar_integrations", "account_email", "ALTER TABLE calendar_integrations ADD COLUMN account_email TEXT NOT NULL DEFAULT '';"),
         ("calendar_integrations", "connected", "ALTER TABLE calendar_integrations ADD COLUMN connected INTEGER NOT NULL DEFAULT 0;"),
+        ("rpl_documents", "counselor_id", "ALTER TABLE rpl_documents ADD COLUMN counselor_id TEXT;"),
+        ("bk_journals", "counselor_id", "ALTER TABLE bk_journals ADD COLUMN counselor_id TEXT;"),
+        ("bk_case_documents", "counselor_id", "ALTER TABLE bk_case_documents ADD COLUMN counselor_id TEXT;"),
+        ("counseling_records", "counselor_id", "ALTER TABLE counseling_records ADD COLUMN counselor_id TEXT;"),
     ];
     for (table, col, sql) in migrations {
         ensure_column(conn, table, col, sql)?;
@@ -427,7 +431,8 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
          CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external_uid ON calendar_events(external_uid) WHERE trim(external_uid) <> '';
          CREATE INDEX IF NOT EXISTS idx_bk_case_docs_type_date ON bk_case_documents(doc_type, event_date);
          CREATE INDEX IF NOT EXISTS idx_bk_case_docs_student ON bk_case_documents(student_id, doc_type);
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_case_docs_number ON bk_case_documents(document_number) WHERE trim(document_number) <> '';",
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_case_docs_number ON bk_case_documents(document_number) WHERE trim(document_number) <> '';
+         CREATE INDEX IF NOT EXISTS idx_bk_class_assignments_counselor ON bk_class_assignments(counselor_id, academic_year);",
     )
     .map_err(|err| format!("Gagal membuat indeks skema database: {err}"))?;
     let current_ver: u32 = conn
@@ -441,6 +446,9 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
     }
     if current_ver < 9 {
         backfill_students_v9(conn)?;
+    }
+    if current_ver < 11 {
+        ensure_default_counselor_if_empty_on_conn(conn)?;
     }
     if current_ver < CURRENT_DB_SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"))
@@ -780,6 +788,117 @@ fn backfill_students_v9(conn: &Connection) -> Result<(), String> {
         [],
     )
     .map_err(|err| format!("Gagal memigrasikan arsip alumni v9: {err}"))?;
+
+    Ok(())
+}
+
+pub fn ensure_default_counselor_if_empty_on_conn(conn: &Connection) -> Result<(), String> {
+    let existing_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bk_counselors;", [], |r| r.get(0))
+        .unwrap_or(0);
+    if existing_count > 0 {
+        return Ok(());
+    }
+
+    let settings_row = conn.query_row(
+        "SELECT COALESCE(counselor_name, ''), COALESCE(counselor_nip, ''),
+                COALESCE(coordinator_name, ''), COALESCE(counselors_json, '[]'),
+                COALESCE(active_academic_year, '2025/2026')
+         FROM school_settings
+         WHERE id = 1
+         LIMIT 1;",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        },
+    );
+
+    let Ok((counselor_name, counselor_nip, coordinator_name, counselors_json, active_year)) =
+        settings_row
+    else {
+        return Ok(());
+    };
+
+    let primary_name = non_empty_or(
+        &counselor_name,
+        &non_empty_or(&coordinator_name, "Koordinator BK"),
+    );
+    let primary_nip = counselor_nip.trim().to_string();
+    let academic_year = non_empty_or(&active_year, "2025/2026");
+
+    conn.execute(
+        "INSERT OR IGNORE INTO bk_counselors (
+            id, name, nip, role, phone, is_active, created_at, updated_at
+         ) VALUES ('counselor-default', $1, $2, 'koordinator', '', 1, datetime('now'), datetime('now'));",
+        rightkit_db::rusqlite::params![primary_name, primary_nip],
+    )
+    .map_err(|err| format!("Gagal memigrasikan profil Koordinator BK default: {err}"))?;
+
+    if let Ok(JsonValue::Array(legacy_entries)) = serde_json::from_str::<JsonValue>(&counselors_json)
+    {
+        for (idx, item) in legacy_entries.iter().enumerate() {
+            let name = item
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let nip = item
+                .get("nip")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let classes_raw = item
+                .get("classes")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+
+            let target_id = if name.eq_ignore_ascii_case(&primary_name) {
+                "counselor-default".to_string()
+            } else {
+                let raw_id = item
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("legacy-{}", idx + 1));
+                let cid = format!("counselor-{raw_id}");
+                conn.execute(
+                    "INSERT OR IGNORE INTO bk_counselors (
+                        id, name, nip, role, phone, is_active, created_at, updated_at
+                     ) VALUES ($1, $2, $3, 'guru_bk', '', 1, datetime('now'), datetime('now'));",
+                    rightkit_db::rusqlite::params![cid, name, nip],
+                )
+                .map_err(|err| format!("Gagal memigrasikan anggota tim BK lama: {err}"))?;
+                cid
+            };
+
+            for (cidx, cls) in classes_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+            {
+                let assign_id = format!("assign-mig-{idx}-{cidx}");
+                conn.execute(
+                    "INSERT OR IGNORE INTO bk_class_assignments (
+                        id, counselor_id, academic_year, class_name, created_at
+                     ) VALUES ($1, $2, $3, $4, datetime('now'));",
+                    rightkit_db::rusqlite::params![assign_id, target_id, academic_year, cls],
+                )
+                .map_err(|err| format!("Gagal memigrasikan rombel asuh lama: {err}"))?;
+            }
+        }
+    }
 
     Ok(())
 }
@@ -1352,7 +1471,7 @@ fn bind_json_params(
     Ok(())
 }
 
-const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 20] = [
+const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 22] = [
     (
         "school_settings",
         &[
@@ -1433,7 +1552,7 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 20] = [
             "lingkungan_ruang_virtual", "lingkungan_budaya_belajar", "pemanfaatan_digital",
             "kegiatan_awal", "inti_memahami", "inti_mengaplikasi", "inti_merefleksi",
             "kegiatan_penutup", "asesmen_proses", "asesmen_hasil", "catatan_tindak_lanjut",
-            "created_at",
+            "counselor_id", "created_at",
         ],
     ),
     (
@@ -1441,7 +1560,8 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 20] = [
         &[
             "id", "tanggal", "waktu_jp", "bidang_layanan", "komponen_layanan",
             "jenis_kegiatan", "sasaran", "jumlah_peserta", "jumlah_laki", "jumlah_perempuan",
-            "uraian_kegiatan", "hasil_tindak_lanjut", "source_type", "source_id", "created_at",
+            "uraian_kegiatan", "hasil_tindak_lanjut", "source_type", "source_id",
+            "counselor_id", "created_at",
         ],
     ),
     (
@@ -1461,7 +1581,7 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 20] = [
         &[
             "id", "student_id", "session_date", "session_number", "service_type",
             "referral_source", "symptoms", "diagnosis", "counseling_approach", "summary",
-            "follow_up_plan", "next_session_date", "synced_at", "updated_at",
+            "follow_up_plan", "next_session_date", "counselor_id", "synced_at", "updated_at",
         ],
     ),
     (
@@ -1504,7 +1624,8 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 20] = [
         "bk_case_documents",
         &[
             "id", "doc_type", "document_number", "student_id", "event_date",
-            "event_time", "location", "payload_json", "summary", "created_at", "updated_at",
+            "event_time", "location", "payload_json", "summary", "counselor_id",
+            "created_at", "updated_at",
         ],
     ),
     (
@@ -1522,6 +1643,18 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 20] = [
             "client_id", "client_secret", "calendar_id", "ical_url", "oauth_tokens_enc",
             "account_email", "connected", "auto_sync_enabled", "last_sync_at",
             "last_sync_error", "updated_at",
+        ],
+    ),
+    (
+        "bk_counselors",
+        &[
+            "id", "name", "nip", "role", "phone", "is_active", "created_at", "updated_at",
+        ],
+    ),
+    (
+        "bk_class_assignments",
+        &[
+            "id", "counselor_id", "academic_year", "class_name", "created_at",
         ],
     ),
 ];
@@ -2431,5 +2564,66 @@ mod tests {
             .unwrap();
         assert_eq!(restored_student, "Siswa Pulih");
         assert_eq!(restored_pin_hash, ENCRYPTED_PIN_MARKER);
+    }
+
+    #[test]
+    fn migrates_default_coordinator_and_legacy_team_without_data_loss() {
+        let dir = TempDirGuard::new("migrate_counselors_v11");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "112233".to_string()).unwrap();
+
+        {
+            let conn = slot.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO school_settings (
+                    id, school_name, counselor_name, counselor_nip, counselors_json, active_academic_year, pin_hash
+                 ) VALUES (
+                    1, 'SMAN 1 Nusantara', 'Dra. Ratna Dewi, M.Pd', '197901012005012001',
+                    '[{\"id\":\"2\",\"name\":\"Budi Santoso, S.Pd\",\"nip\":\"198502022010011002\",\"classes\":\"X-B, X-C\"}]',
+                    '2026/2027', 'encrypted:argon2id'
+                 );",
+                [],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM bk_class_assignments;", []).unwrap();
+            conn.execute("DELETE FROM bk_counselors;", []).unwrap();
+            conn.execute_batch("PRAGMA user_version = 10;").unwrap();
+        }
+        lock_slot(&mut slot);
+
+        unlock_with_paths(&mut slot, &paths, "112233".to_string()).unwrap();
+        let conn = slot.as_ref().unwrap();
+        let ver: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, CURRENT_DB_SCHEMA_VERSION);
+
+        let (coord_name, coord_nip, coord_role): (String, String, String) = conn
+            .query_row(
+                "SELECT name, nip, role FROM bk_counselors WHERE id = 'counselor-default';",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(coord_name, "Dra. Ratna Dewi, M.Pd");
+        assert_eq!(coord_nip, "197901012005012001");
+        assert_eq!(coord_role, "koordinator");
+
+        let legacy_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bk_counselors WHERE name = 'Budi Santoso, S.Pd' AND role = 'guru_bk';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_count, 1);
+
+        let assign_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bk_class_assignments WHERE academic_year = '2026/2027' AND class_name IN ('X-B', 'X-C');",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(assign_count, 2);
     }
 }

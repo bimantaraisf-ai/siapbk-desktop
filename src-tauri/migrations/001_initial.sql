@@ -174,6 +174,7 @@ CREATE TABLE IF NOT EXISTS rpl_documents (
   alokasi_waktu TEXT NOT NULL DEFAULT '2 JP x @ 45 Menit',
   tanggal_pelaksanaan TEXT NOT NULL DEFAULT '',
   status_pelaksanaan TEXT NOT NULL DEFAULT 'Rencana',
+  counselor_id TEXT,
   identifikasi_layanan TEXT NOT NULL DEFAULT '',
   dimensi_profil_lulusan TEXT NOT NULL DEFAULT '[]',
   capaian_layanan TEXT NOT NULL DEFAULT '',
@@ -214,6 +215,7 @@ CREATE TABLE IF NOT EXISTS bk_journals (
   hasil_tindak_lanjut TEXT NOT NULL DEFAULT '',
   source_type TEXT NOT NULL DEFAULT 'manual',
   source_id INTEGER,
+  counselor_id TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -267,6 +269,7 @@ CREATE TABLE IF NOT EXISTS counseling_records (
   summary TEXT NOT NULL DEFAULT '',
   follow_up_plan TEXT NOT NULL DEFAULT '',
   next_session_date TEXT NOT NULL DEFAULT '',
+  counselor_id TEXT,
   synced_at TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -347,6 +350,7 @@ CREATE TABLE IF NOT EXISTS bk_case_documents (
   location TEXT NOT NULL DEFAULT '',
   payload_json TEXT NOT NULL DEFAULT '{}',
   summary TEXT NOT NULL DEFAULT '',
+  counselor_id TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -399,3 +403,26 @@ CREATE TABLE IF NOT EXISTS calendar_integrations (
 );
 
 INSERT OR IGNORE INTO calendar_integrations (id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS bk_counselors (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  nip TEXT DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'guru_bk' CHECK (role IN ('koordinator', 'guru_bk')),
+  phone TEXT DEFAULT '',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT DEFAULT (datetime('now')),
+  updated_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS bk_class_assignments (
+  id TEXT PRIMARY KEY,
+  counselor_id TEXT NOT NULL,
+  academic_year TEXT NOT NULL,
+  class_name TEXT NOT NULL,
+  created_at TEXT DEFAULT (datetime('now')),
+  UNIQUE(academic_year, class_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bk_class_assignments_counselor
+  ON bk_class_assignments(counselor_id, academic_year);

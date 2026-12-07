@@ -23,13 +23,18 @@ mod commands {
         restore_backup_archive_checked,
     };
     use crate::bk_admin::{
-        BkCaseDocument, BkEvaluationEntry, BkJournalEntry, BulkPromotionInput,
-        BulkPromotionResult, DapodikStudentUpsertRow, DapodikUpsertResult, MarkRplRealizedInput,
-        SaveBkCaseDocumentInput, SaveBkCaseDocumentResult, SaveBkEvaluationInput,
-        ServiceActivityReport, delete_bk_case_document, get_service_activity_report,
-        list_bk_case_documents, mark_rpl_realized_and_sync_journal, next_case_document_number,
-        promote_and_graduate_students, save_bk_case_document, save_bk_evaluation,
-        smart_upsert_students_dapodik, sync_counseling_to_journal,
+        AssignClassCounselorInput, BkCaseDocument, BkClassAssignment, BkCounselor,
+        BkEvaluationEntry, BkJournalEntry, BulkPromotionInput, BulkPromotionResult,
+        ClassAssignmentMatrixRow, DapodikStudentUpsertRow, DapodikUpsertResult,
+        MarkRplRealizedInput, PrincipalDashboardFilter, PrincipalDashboardSummary,
+        SaveBkCaseDocumentInput, SaveBkCaseDocumentResult, SaveBkCounselorInput,
+        SaveBkEvaluationInput, ServiceActivityReport, assign_class_counselor,
+        delete_bk_case_document, get_class_assignment_matrix, get_principal_dashboard_summary,
+        get_service_activity_report, list_bk_case_documents, list_bk_class_assignments,
+        list_bk_counselors, mark_rpl_realized_and_sync_journal, next_case_document_number,
+        promote_and_graduate_students, save_bk_case_document, save_bk_counselor,
+        save_bk_evaluation, set_bk_counselor_active, smart_upsert_students_dapodik,
+        sync_counseling_to_journal,
     };
     use crate::calendar::{
         CalendarIntegrationStatus, CalendarScheduleItem, CalendarState, CalendarSyncResult,
@@ -741,6 +746,72 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn bk_list_counselors(
+        state: State<'_, DbState>,
+        include_inactive: Option<bool>,
+    ) -> Result<Vec<BkCounselor>, String> {
+        list_bk_counselors(&state, include_inactive)
+    }
+
+    #[tauri::command]
+    pub fn bk_save_counselor(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: SaveBkCounselorInput,
+    ) -> Result<BkCounselor, String> {
+        let res = save_bk_counselor(&state, input)?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn bk_set_counselor_active(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        id: String,
+        is_active: bool,
+    ) -> Result<BkCounselor, String> {
+        let res = set_bk_counselor_active(&state, id, is_active)?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn bk_list_class_assignments(
+        state: State<'_, DbState>,
+        academic_year: String,
+    ) -> Result<Vec<BkClassAssignment>, String> {
+        list_bk_class_assignments(&state, academic_year)
+    }
+
+    #[tauri::command]
+    pub fn bk_get_class_assignment_matrix(
+        state: State<'_, DbState>,
+        academic_year: String,
+    ) -> Result<Vec<ClassAssignmentMatrixRow>, String> {
+        get_class_assignment_matrix(&state, academic_year)
+    }
+
+    #[tauri::command]
+    pub fn bk_assign_class_counselor(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: AssignClassCounselorInput,
+    ) -> Result<Option<BkClassAssignment>, String> {
+        let res = assign_class_counselor(&state, input)?;
+        gdrive_state.mark_dirty();
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn bk_get_principal_dashboard_summary(
+        state: State<'_, DbState>,
+        filter: PrincipalDashboardFilter,
+    ) -> Result<PrincipalDashboardSummary, String> {
+        get_principal_dashboard_summary(&state, filter)
+    }
+
+    #[tauri::command]
     pub fn students_promote_and_graduate(
         state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
@@ -1044,6 +1115,13 @@ pub fn run() {
             commands::bk_next_case_document_number,
             commands::bk_save_case_document,
             commands::bk_delete_case_document,
+            commands::bk_list_counselors,
+            commands::bk_save_counselor,
+            commands::bk_set_counselor_active,
+            commands::bk_list_class_assignments,
+            commands::bk_get_class_assignment_matrix,
+            commands::bk_assign_class_counselor,
+            commands::bk_get_principal_dashboard_summary,
             commands::students_promote_and_graduate,
             commands::students_upsert_dapodik,
             commands::calendar_list_unified_events,

@@ -83,4 +83,29 @@ export async function seedDatabase(db: SqlExecutor): Promise<void> {
   }
 
   await db.execute(`INSERT OR IGNORE INTO calendar_integrations (id) VALUES (1);`);
+
+  const existingCounselors = await db.select<{ id: string }[]>(
+    'SELECT id FROM bk_counselors LIMIT 1;',
+  );
+  if (existingCounselors.length === 0) {
+    const settingsRows = await db.select<
+      {
+        counselor_name?: string;
+        counselor_nip?: string;
+        coordinator_name?: string;
+      }[]
+    >('SELECT counselor_name, counselor_nip, coordinator_name FROM school_settings WHERE id = 1;');
+    const st = settingsRows[0];
+    const defaultName =
+      (st?.counselor_name ?? '').trim() ||
+      (st?.coordinator_name ?? '').trim() ||
+      'Koordinator BK';
+    const defaultNip = (st?.counselor_nip ?? '').trim();
+    await db.execute(
+      `INSERT OR IGNORE INTO bk_counselors (
+        id, name, nip, role, phone, is_active
+      ) VALUES ('counselor-default', $1, $2, 'koordinator', '', 1);`,
+      [defaultName, defaultNip],
+    );
+  }
 }

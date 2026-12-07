@@ -48,6 +48,7 @@ import {
 import { createBrowserLocalDb, formatInvokeError, type SqlExecutor } from '../src/lib/db.ts';
 import {
   archiveCohortStudents,
+  assignClassCounselor,
   buildDapodikImportPreview,
   createGeneratedLetter,
   createSociometrySession,
@@ -55,6 +56,8 @@ import {
   deleteStudent,
   deleteBkCaseDocument,
   exportAllTables,
+  getClassAssignmentMatrix,
+  getPrincipalDashboardSummary,
   getSchoolSettings,
   getServiceActivityReport,
   getStudent360Detail,
@@ -64,6 +67,8 @@ import {
   listAkpdResponses,
   listBehaviorLogs,
   listBkCaseDocuments,
+  listBkClassAssignments,
+  listBkCounselors,
   listBkEvaluations,
   listBkJournals,
   listCounselingRecords,
@@ -83,6 +88,7 @@ import {
   saveAkpdResponse,
   saveBehaviorLog,
   saveBkCaseDocument,
+  saveBkCounselor,
   saveBkEvaluation,
   saveCounselingRecord,
   saveCustomInstrumentWithItems,
@@ -91,6 +97,7 @@ import {
   saveOtherAssessment,
   saveRplDocument,
   saveStudent,
+  setBkCounselorActive,
   syncCounselingToJournal,
   updateActiveAcademicYear,
   updateConfirmStudentDeletePref,
@@ -642,8 +649,10 @@ test('Fondasi SQLite + Modul 1-4 end-to-end verification (SQLite)', async () => 
     const tables = await db.select<{ name: string }[]>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
     );
-    assert.equal(tables.length, 20);
+    assert.equal(tables.length, 22);
     assert.ok(tables.some((t) => t.name === 'bk_case_documents'));
+    assert.ok(tables.some((t) => t.name === 'bk_counselors'));
+    assert.ok(tables.some((t) => t.name === 'bk_class_assignments'));
     await runEndToEndVerification(db);
   } finally {
     raw.close();
@@ -2829,4 +2838,85 @@ test('Tahap 2 POP BK: 4 dokumen kasus, penomoran otomatis, sinkronisasi jurnal a
   await deleteBkCaseDocument(db, rf.document.id);
   const remaining = await listBkCaseDocuments(db, undefined, studentId);
   assert.equal(remaining.length, 3);
+});
+
+test('Multi-counselor, rombel asuh & dasbor kepala sekolah menjaga konsistensi dan kerahasiaan', async () => {
+  const db = createBrowserLocalDb('test-multi-counselor');
+  await seedDatabase(db);
+
+  const counselors = await listBkCounselors(db, true);
+  assert.equal(counselors.length, 1);
+  assert.equal(counselors[0].role, 'koordinator');
+
+  const guru2 = await saveBkCounselor(db, {
+    name: 'Pak Dimas, S.Pd',
+    nip: '199103032018011001',
+    role: 'guru_bk',
+    phone: '0812999888',
+  });
+  await saveStudent(db, {
+    nisn: '0098887771',
+    full_name: 'Siswa Rahasia Uji',
+    gender: 'L',
+    class_name: 'X-A',
+    grade_level: 'X',
+    birth_place_date: '',
+    address: '',
+    parent_name: '',
+    parent_phone: '',
+    family_condition: '',
+    is_kip: 0,
+    risk_flag: 1,
+    status: 'active',
+  });
+
+  await assignClassCounselor(db, {
+    academicYear: '2025/2026',
+    className: 'X-A',
+    counselorId: counselors[0].id,
+  });
+  await assignClassCounselor(db, {
+    academicYear: '2025/2026',
+    className: 'X-A',
+    counselorId: guru2.id,
+  });
+
+  const assignments = await listBkClassAssignments(db, '2025/2026');
+  assert.equal(assignments.length, 1);
+  assert.equal(assignments[0].counselorId, guru2.id);
+
+  const matrix = await getClassAssignmentMatrix(db, '2025/2026');
+  assert.equal(matrix.find((m) => m.className === 'X-A')?.counselorId, guru2.id);
+
+  const students = await listStudents(db);
+  await saveCounselingRecord(db, {
+    student_id: students[0].id,
+    session_date: '2025-09-10',
+    session_number: 1,
+    service_type: 'Individu',
+    referral_source: 'Datang Sendiri',
+    symptoms: 'KELUHAN_RAHASIA_999',
+    diagnosis: 'DIAGNOSIS_RAHASIA_999',
+    counseling_approach: 'SFBC',
+    summary: 'RINGKASAN_RAHASIA_999',
+    follow_up_plan: 'TINDAK_LANJUT_RAHASIA_999',
+    next_session_date: '',
+    counselor_id: guru2.id,
+  });
+
+  const summary = await getPrincipalDashboardSummary(db, {
+    academicYear: '2025/2026',
+    semester: 'ALL',
+  });
+  assert.equal(summary.keyMetrics.activeCounselorsCount, 2);
+  assert.equal(summary.keyMetrics.totalActiveStudents, 1);
+  assert.equal(summary.keyMetrics.earlyWarningStudentsCount, 1);
+  const raw = JSON.stringify(summary);
+  assert.ok(!raw.includes('KELUHAN_RAHASIA_999'));
+  assert.ok(!raw.includes('RINGKASAN_RAHASIA_999'));
+  assert.ok(!raw.includes('Siswa Rahasia Uji'));
+
+  await setBkCounselorActive(db, guru2.id, false);
+  const activeOnly = await listBkCounselors(db, false);
+  assert.equal(activeOnly.length, 1);
 });
