@@ -21,6 +21,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { PrintLetterhead } from '../components/PrintLetterhead';
 import {
   Card,
   EmptyState,
@@ -113,21 +114,19 @@ export function PrincipalDashboardPage({
 
   return (
     <div className="space-y-6">
-      <div className="hidden border-b-2 border-[#0F172A] pb-3 print:block">
-        <div className="flex items-center justify-between gap-4">
+      <div className="hidden print:block">
+        <PrintLetterhead settings={settings} compact />
+        <div className="mb-3 flex items-center justify-between text-xs">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-wide text-[#475569]">
-              {settings.department_name || 'Laporan Eksekutif Bimbingan dan Konseling'}
-            </p>
-            <h1 className="text-lg font-bold text-[#0F172A]">
-              REKAPITULASI EKSEKUTIF LAYANAN BK — {settings.school_name}
+            <h1 className="text-sm font-bold uppercase text-[#0F172A]">
+              REKAPITULASI EKSEKUTIF LAYANAN BK (DASBOR KEPALA SEKOLAH)
             </h1>
-            <p className="text-xs text-[#475569]">
+            <p className="text-[#475569]">
               Tahun Pelajaran {selectedYear} • Semester{' '}
               {semester === 'ALL' ? 'Ganjil & Genap (Satu Tahun)' : semester}
             </p>
           </div>
-          <div className="text-right text-xs text-[#475569]">
+          <div className="text-right text-[#475569]">
             <p>Dicetak: {new Date().toLocaleDateString('id-ID')}</p>
             <p className="font-semibold text-[#0F766E]">Agregat Non-Rahasia</p>
           </div>

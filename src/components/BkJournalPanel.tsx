@@ -20,6 +20,7 @@ import {
   inputCls,
   labelCls,
 } from './ui';
+import { PrintLetterhead } from './PrintLetterhead';
 import type { SqlExecutor } from '../db/client';
 import {
   deleteBkJournal,
@@ -79,6 +80,7 @@ export function BkJournalPanel({
   const [uraian, setUraian] = useState('');
   const [hasilTindakLanjut, setHasilTindakLanjut] = useState('');
   const [saving, setSaving] = useState(false);
+  const [printOpen, setPrintOpen] = useState(false);
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -234,12 +236,16 @@ export function BkJournalPanel({
               <Plus className="h-4 w-4" aria-hidden="true" />
               <span>Tambah Jurnal Manual</span>
             </button>
+            <button type="button" onClick={() => setPrintOpen(true)} className={btnSecondary}>
+              <Printer className="h-4 w-4" aria-hidden="true" />
+              <span>Pratinjau Cetak</span>
+            </button>
             <button type="button" onClick={() => void handleExport('docx')} className={btnSecondary}>
               <FileDown className="h-4 w-4" aria-hidden="true" />
               <span>.DOCX</span>
             </button>
             <button type="button" onClick={() => void handleExport('pdf')} className={btnSecondary}>
-              <Printer className="h-4 w-4" aria-hidden="true" />
+              <FileDown className="h-4 w-4" aria-hidden="true" />
               <span>.PDF</span>
             </button>
           </div>
@@ -564,6 +570,53 @@ export function BkJournalPanel({
             </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={printOpen}
+        onClose={() => setPrintOpen(false)}
+        title="Pratinjau Cetak — Jurnal Kegiatan BK"
+        maxWidthClass="max-w-4xl"
+      >
+        <div className="space-y-4">
+          <div className="flex justify-end print:hidden">
+            <button type="button" onClick={() => window.print()} className={btnPrimary}>
+              <Printer className="h-4 w-4" aria-hidden="true" />
+              <span>Cetak Langsung</span>
+            </button>
+          </div>
+          <article className="rounded-xl border border-[#CBD5E1] bg-white p-6 text-xs text-[#0F172A] print:border-0 print:p-0">
+            <PrintLetterhead settings={settings} compact />
+            <div className="mb-3 text-center">
+              <h1 className="text-sm font-bold uppercase underline">JURNAL KEGIATAN BIMBINGAN DAN KONSELING</h1>
+              <p className="text-[11px] text-[#475569]">
+                Periode: {monthFilter || (startDate || endDate ? `${startDate || 'Awal'} s.d. ${endDate || 'Sekarang'}` : 'Semua Periode')}
+              </p>
+            </div>
+            <table className="w-full border-collapse border border-[#334155] text-[11px]">
+              <thead className="bg-[#F8FAFC]">
+                <tr>
+                  <th className="border border-[#334155] p-1.5 text-left">Tanggal / JP</th>
+                  <th className="border border-[#334155] p-1.5 text-left">Bidang / Komponen</th>
+                  <th className="border border-[#334155] p-1.5 text-left">Kegiatan &amp; Sasaran</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Peserta</th>
+                  <th className="border border-[#334155] p-1.5 text-left">Uraian &amp; Tindak Lanjut</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((item) => (
+                  <tr key={item.id}>
+                    <td className="border border-[#334155] p-1.5 align-top">{item.tanggal} ({item.waktu_jp || '-'})</td>
+                    <td className="border border-[#334155] p-1.5 align-top">{item.bidang_layanan} / {item.komponen_layanan}</td>
+                    <td className="border border-[#334155] p-1.5 align-top font-medium">{item.jenis_kegiatan} ({item.sasaran || '-'})</td>
+                    <td className="border border-[#334155] p-1.5 text-right align-top tabular-nums">{item.jumlah_peserta}</td>
+                    <td className="border border-[#334155] p-1.5 align-top">{item.uraian_kegiatan} {item.hasil_tindak_lanjut ? `— ${item.hasil_tindak_lanjut}` : ''}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </article>
+        </div>
       </Modal>
     </div>
   );

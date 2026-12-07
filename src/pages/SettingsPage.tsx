@@ -7,6 +7,8 @@ import {
   KeyRound,
   Lock,
   Moon,
+  Play,
+  Receipt,
   Save,
   ShieldCheck,
   Sun,
@@ -15,6 +17,8 @@ import {
 } from 'lucide-react';
 import { BackupRestoreCard } from '../components/BackupRestoreCard';
 import { BkTeamManagementPanel } from '../components/BkTeamManagementPanel';
+import { PrintLetterhead } from '../components/PrintLetterhead';
+import { SpjReceiptPanel } from '../components/SpjReceiptPanel';
 import {
   Card,
   SectionHeader,
@@ -27,8 +31,8 @@ import {
 } from '../components/ui';
 import { changeDbPin, isTauriRuntime, type DbStatus, type SqlExecutor } from '../db/client';
 import { formatInvokeError } from '../lib/db';
-import { updateHideDonationPref, updatePinHash, updateSchoolSettings } from '../db/queries';
-import { imageFileToPngDataUrl } from '../lib/files';
+import { saveSchoolLetterhead, updateHideDonationPref, updatePinHash } from '../db/queries';
+import { imageFileToLogoDataUrl } from '../lib/files';
 import { hashPin, isValidPinFormat, verifyPin } from '../lib/security';
 import type { SchoolEducationLevel } from '../data/bkInstruments';
 import type { AppTheme } from '../lib/theme';
@@ -51,6 +55,7 @@ export function SettingsPage({
   onNavigate,
   onSettingsChanged,
   onLockNow,
+  onEnterDemoMode,
   notify,
 }: {
   db: SqlExecutor;
@@ -64,9 +69,10 @@ export function SettingsPage({
   onNavigate?: (tab: NavKey) => void;
   onSettingsChanged: () => Promise<void>;
   onLockNow: () => void;
+  onEnterDemoMode?: () => Promise<void> | void;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
-  const [settingsTab, setSettingsTab] = useState<'umum' | 'tim'>('umum');
+  const [settingsTab, setSettingsTab] = useState<'umum' | 'tim' | 'spj'>('umum');
   const [form, setForm] = useState({
     department_name: settings.department_name,
     school_name: settings.school_name,
@@ -75,6 +81,13 @@ export function SettingsPage({
     address: settings.address,
     phone_email: settings.phone_email,
     logo_base64: settings.logo_base64,
+    institution_header_line1: settings.institution_header_line1 ?? '',
+    institution_header_line2: settings.institution_header_line2 ?? settings.department_name ?? '',
+    school_phone: settings.school_phone ?? '',
+    school_email: settings.school_email ?? '',
+    school_website: settings.school_website ?? '',
+    logo_left_data_url: settings.logo_left_data_url ?? '',
+    logo_right_data_url: settings.logo_right_data_url ?? settings.logo_base64 ?? '',
     principal_name: settings.principal_name,
     principal_nip: settings.principal_nip,
     coordinator_name: settings.coordinator_name,
@@ -103,6 +116,13 @@ export function SettingsPage({
       address: settings.address,
       phone_email: settings.phone_email,
       logo_base64: settings.logo_base64,
+      institution_header_line1: settings.institution_header_line1 ?? '',
+      institution_header_line2: settings.institution_header_line2 ?? settings.department_name ?? '',
+      school_phone: settings.school_phone ?? '',
+      school_email: settings.school_email ?? '',
+      school_website: settings.school_website ?? '',
+      logo_left_data_url: settings.logo_left_data_url ?? '',
+      logo_right_data_url: settings.logo_right_data_url ?? settings.logo_base64 ?? '',
       principal_name: settings.principal_name,
       principal_nip: settings.principal_nip,
       coordinator_name: settings.coordinator_name,
@@ -115,15 +135,29 @@ export function SettingsPage({
     });
   }, [settings]);
 
-  async function handleLogoChange(e: React.ChangeEvent<HTMLInputElement>) {
+  async function handleLogoChange(
+    slot: 'left' | 'right',
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const pngDataUrl = await imageFileToPngDataUrl(file);
-      setForm((prev) => ({ ...prev, logo_base64: pngDataUrl }));
-      notify('info', 'Logo sekolah siap disimpan. Klik "Simpan Identitas Sekolah".');
+      const dataUrl = await imageFileToLogoDataUrl(file);
+      setForm((prev) =>
+        slot === 'left'
+          ? { ...prev, logo_left_data_url: dataUrl }
+          : { ...prev, logo_right_data_url: dataUrl, logo_base64: dataUrl },
+      );
+      notify(
+        'info',
+        slot === 'left'
+          ? 'Logo Instansi/Pemda (kiri) siap disimpan.'
+          : 'Logo Sekolah (kanan) siap disimpan.',
+      );
     } catch (err) {
       notify('error', formatInvokeError(err, 'Gagal memproses gambar logo.'));
+    } finally {
+      e.target.value = '';
     }
   }
 
@@ -135,12 +169,33 @@ export function SettingsPage({
     }
     setSaving(true);
     try {
-      await updateSchoolSettings(db, {
-        ...form,
-        counselors_json: settings.counselors_json || '[]',
+      await saveSchoolLetterhead(db, {
+        departmentName: form.institution_header_line2 || form.department_name,
+        schoolName: form.school_name,
+        npsn: form.npsn,
+        educationLevel: form.education_level,
+        address: form.address,
+        phoneEmail: form.phone_email,
+        logoBase64: form.logo_right_data_url || form.logo_base64,
+        institutionHeaderLine1: form.institution_header_line1,
+        institutionHeaderLine2: form.institution_header_line2 || form.department_name,
+        schoolPhone: form.school_phone,
+        schoolEmail: form.school_email,
+        schoolWebsite: form.school_website,
+        logoLeftDataUrl: form.logo_left_data_url,
+        logoRightDataUrl: form.logo_right_data_url || form.logo_base64,
+        principalName: form.principal_name,
+        principalNip: form.principal_nip,
+        coordinatorName: form.coordinator_name,
+        counselorName: form.counselor_name,
+        counselorNip: form.counselor_nip,
+        autoLockMinutes: form.auto_lock_minutes,
+        confirmStudentDelete: form.confirm_student_delete,
+        hideSidebarDonation: form.hide_sidebar_donation,
+        activeAcademicYear: form.active_academic_year,
       });
       await onSettingsChanged();
-      notify('success', 'Identitas sekolah & pengaturan kop berhasil disimpan.');
+      notify('success', 'Identitas sekolah & kop surat dinamis berhasil disimpan.');
     } catch (err) {
       notify('error', formatInvokeError(err, 'Gagal menyimpan pengaturan.'));
     } finally {
@@ -264,6 +319,18 @@ export function SettingsPage({
             </span>
           )}
         </button>
+        <button
+          type="button"
+          onClick={() => setSettingsTab('spj')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+            settingsTab === 'spj'
+              ? 'bg-[#0F766E] text-white shadow-xs'
+              : 'border border-[#CBD5E1] bg-white text-[#334155] hover:bg-[#F8FAFC]'
+          }`}
+        >
+          <Receipt className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Invoice &amp; Kuitansi SPJ BOS</span>
+        </button>
       </div>
 
       {settingsTab === 'tim' ? (
@@ -275,6 +342,8 @@ export function SettingsPage({
           onReload={onSettingsChanged}
           notify={notify}
         />
+      ) : settingsTab === 'spj' ? (
+        <SpjReceiptPanel db={db} settings={settings} notify={notify} />
       ) : (
       <>
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
@@ -288,56 +357,140 @@ export function SettingsPage({
               <StatusBadge tone="teal">Otomatis di Kop Word & PDF</StatusBadge>
             </div>
 
-            <div className="mb-5 flex flex-wrap items-center gap-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
-              {form.logo_base64 ? (
-                <img
-                  src={form.logo_base64}
-                  alt="Logo sekolah"
-                  className="h-16 w-16 rounded-lg border border-[#E2E8F0] bg-white object-contain p-1"
-                />
-              ) : (
-                <div className="flex h-16 w-16 items-center justify-center rounded-lg border border-dashed border-[#CBD5E1] bg-white text-xs text-[#64748B]">
-                  Tanpa Logo
-                </div>
-              )}
-              <div className="flex-1">
-                <p className="text-sm font-semibold text-[#0F172A]">Logo Sekolah / Instansi</p>
-                <p className="text-xs text-[#475569]">
-                  Format PNG/JPG/SVG (otomatis disesuaikan ukurannya untuk aplikasi & dokumen cetak).
-                </p>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <label className={`${btnSecondary} cursor-pointer text-xs`}>
-                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Pilih File Logo</span>
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp,image/svg+xml"
-                      onChange={handleLogoChange}
-                      className="sr-only"
+            <div className="mb-5 space-y-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="flex items-center gap-3 rounded-lg border border-[#E2E8F0] bg-white p-3">
+                  {form.logo_left_data_url ? (
+                    <img
+                      src={form.logo_left_data_url}
+                      alt="Logo Instansi Kiri"
+                      className="h-14 w-14 rounded border border-[#E2E8F0] object-contain p-1"
                     />
-                  </label>
-                  {form.logo_base64 && (
-                    <button
-                      type="button"
-                      onClick={() => setForm((p) => ({ ...p, logo_base64: '' }))}
-                      className="text-xs font-medium text-[#DC2626] hover:underline"
-                    >
-                      Hapus Logo
-                    </button>
+                  ) : (
+                    <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded border border-dashed border-[#CBD5E1] text-[10px] text-[#64748B]">
+                      Kiri
+                    </div>
                   )}
+                  <div className="flex-1">
+                    <p className="text-xs font-semibold text-[#0F172A]">Logo Pemda / Yayasan (Kiri)</p>
+                    <p className="text-[11px] text-[#64748B]">PNG/JPEG/WebP, maks 512 KB.</p>
+                    <div className="mt-1.5 flex flex-wrap gap-2">
+                      <label className={`${btnSecondary} cursor-pointer px-2.5 py-1 text-[11px]`}>
+                        <Upload className="h-3 w-3" aria-hidden="true" />
+                        <span>Pilih Logo</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={(e) => handleLogoChange('left', e)}
+                          className="sr-only"
+                        />
+                      </label>
+                      {form.logo_left_data_url && (
+                        <button
+                          type="button"
+                          onClick={() => setForm((p) => ({ ...p, logo_left_data_url: '' }))}
+                          className="text-[11px] font-medium text-[#DC2626] hover:underline"
+                        >
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
+
+                <div className="flex items-center gap-3 rounded-lg border border-[#E2E8F0] bg-white p-3">
+                  {(form.logo_right_data_url || form.logo_base64) ? (
+                    <img
+                      src={form.logo_right_data_url || form.logo_base64}
+                      alt="Logo Sekolah Kanan"
+                      className="h-14 w-14 rounded border border-[#E2E8F0] object-contain p-1"
+                    />
+                  ) : (
+                    <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded border border-dashed border-[#CBD5E1] text-[10px] text-[#64748B]">
+                      Kanan
+                    </div>
+                  )}
+                  <div className="flex-1">
+                    <p className="text-xs font-semibold text-[#0F172A]">Logo Sekolah (Kanan)</p>
+                    <p className="text-[11px] text-[#64748B]">PNG/JPEG/WebP, maks 512 KB.</p>
+                    <div className="mt-1.5 flex flex-wrap gap-2">
+                      <label className={`${btnSecondary} cursor-pointer px-2.5 py-1 text-[11px]`}>
+                        <Upload className="h-3 w-3" aria-hidden="true" />
+                        <span>Pilih Logo</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={(e) => handleLogoChange('right', e)}
+                          className="sr-only"
+                        />
+                      </label>
+                      {(form.logo_right_data_url || form.logo_base64) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setForm((p) => ({ ...p, logo_right_data_url: '', logo_base64: '' }))
+                          }
+                          className="text-[11px] font-medium text-[#DC2626] hover:underline"
+                        >
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[#CBD5E1] bg-white p-3">
+                <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-[#64748B]">
+                  Pratinjau Kop Surat Resmi (Dipakai Seragam di Semua Dokumen Cetak)
+                </p>
+                <PrintLetterhead
+                  settings={{
+                    ...settings,
+                    school_name: form.school_name,
+                    npsn: form.npsn,
+                    address: form.address,
+                    phone_email: form.phone_email,
+                    department_name: form.institution_header_line2 || form.department_name,
+                    institution_header_line1: form.institution_header_line1,
+                    institution_header_line2: form.institution_header_line2,
+                    school_phone: form.school_phone,
+                    school_email: form.school_email,
+                    school_website: form.school_website,
+                    logo_left_data_url: form.logo_left_data_url,
+                    logo_right_data_url: form.logo_right_data_url || form.logo_base64,
+                  }}
+                  compact
+                />
               </div>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div className="sm:col-span-2">
-                <label htmlFor="dept-name" className={labelCls}>Instansi / Dinas Pendidikan</label>
+              <div>
+                <label htmlFor="header-line1" className={labelCls}>Kop Baris 1 (Pemda / Yayasan)</label>
                 <input
-                  id="dept-name"
+                  id="header-line1"
                   className={inputCls}
-                  value={form.department_name}
-                  onChange={(e) => setForm({ ...form, department_name: e.target.value })}
-                  placeholder="Contoh: Pemerintah Provinsi DIY — Dinas Pendidikan, Pemuda dan Olahraga"
+                  value={form.institution_header_line1}
+                  onChange={(e) => setForm({ ...form, institution_header_line1: e.target.value })}
+                  placeholder="Contoh: PEMERINTAH PROVINSI JAWA TIMUR"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="header-line2" className={labelCls}>Kop Baris 2 (Dinas / Kementerian)</label>
+                <input
+                  id="header-line2"
+                  className={inputCls}
+                  value={form.institution_header_line2}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      institution_header_line2: e.target.value,
+                      department_name: e.target.value,
+                    })
+                  }
+                  placeholder="Contoh: DINAS PENDIDIKAN"
                 />
               </div>
 
@@ -405,13 +558,36 @@ export function SettingsPage({
               </div>
 
               <div>
-                <label htmlFor="school-contact" className={labelCls}>Telepon / Email / Laman</label>
+                <label htmlFor="school-phone" className={labelCls}>Telepon Sekolah</label>
                 <input
-                  id="school-contact"
+                  id="school-phone"
                   className={inputCls}
-                  value={form.phone_email}
-                  onChange={(e) => setForm({ ...form, phone_email: e.target.value })}
-                  placeholder="(0274) 512345 • bk@sekolah.sch.id"
+                  value={form.school_phone}
+                  onChange={(e) => setForm({ ...form, school_phone: e.target.value })}
+                  placeholder="(031) 555-0145"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="school-email" className={labelCls}>Email Sekolah</label>
+                <input
+                  id="school-email"
+                  type="email"
+                  className={inputCls}
+                  value={form.school_email}
+                  onChange={(e) => setForm({ ...form, school_email: e.target.value })}
+                  placeholder="bk@sekolah.sch.id"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label htmlFor="school-website" className={labelCls}>Website Sekolah</label>
+                <input
+                  id="school-website"
+                  className={inputCls}
+                  value={form.school_website}
+                  onChange={(e) => setForm({ ...form, school_website: e.target.value })}
+                  placeholder="https://sman1nusantara.sch.id"
                 />
               </div>
 
@@ -668,23 +844,40 @@ export function SettingsPage({
             <p className="text-xs leading-relaxed text-[#475569]">
               Data dan preferensi aplikasi tersimpan terpisah di folder data pengguna ({dbStatus?.dbDir || 'AppData'}), sehingga pembaruan aplikasi tidak menghapus data. Buat cadangan sebelum memperbarui aplikasi pada kartu di bawah.
             </p>
-            {onNavigate && (
-              <div className="mt-3 flex flex-wrap gap-2">
-                <button type="button" onClick={() => onNavigate('tentang')} className={btnSecondary}>
-                  <Info className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Tentang Aplikasi & Panduan Update</span>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {onEnterDemoMode && !dbStatus?.isDemoMode && (
+                <button
+                  type="button"
+                  onClick={() => void onEnterDemoMode()}
+                  className={btnPrimary}
+                >
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Coba Mode Demo</span>
                 </button>
-                <button type="button" onClick={() => onNavigate('tentang')} className={btnSecondary}>
-                  <Heart className="h-3.5 w-3.5 text-[#DC2626]" aria-hidden="true" />
-                  <span>Info Developer & Donasi</span>
-                </button>
-              </div>
-            )}
+              )}
+              {onNavigate && (
+                <>
+                  <button type="button" onClick={() => onNavigate('tentang')} className={btnSecondary}>
+                    <Info className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Tentang Aplikasi & Panduan Update</span>
+                  </button>
+                  <button type="button" onClick={() => onNavigate('tentang')} className={btnSecondary}>
+                    <Heart className="h-3.5 w-3.5 text-[#DC2626]" aria-hidden="true" />
+                    <span>Info Developer & Donasi</span>
+                  </button>
+                </>
+              )}
+            </div>
           </Card>
         </div>
       </div>
 
-      <BackupRestoreCard db={db} onRestored={onSettingsChanged} notify={notify} />
+      <BackupRestoreCard
+        db={db}
+        isDemoMode={Boolean(dbStatus?.isDemoMode)}
+        onRestored={onSettingsChanged}
+        notify={notify}
+      />
       </>
       )}
     </div>

@@ -14,9 +14,11 @@ import {
   Info,
   Loader2,
   Lock,
+  LogOut,
   Mail,
   MessageSquareHeart,
   Moon,
+  RotateCcw,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -42,12 +44,15 @@ import {
   type ToastNotice,
 } from './components/ui';
 import {
+  enterDemoMode,
+  exitDemoMode,
   formatInvokeError,
   getDb,
   getDbStatus,
   isTauriRuntime,
   lockDb,
   resetDbVault,
+  resetDemoMode,
   setupDbPin,
   unlockDb,
   type DbStatus,
@@ -85,7 +90,7 @@ import {
   listStudents,
   updateActiveAcademicYear,
 } from './db/queries';
-import { seedDatabase } from './db/seed';
+import { seedDatabase, seedDemoBrowserDatabase } from './db/seed';
 import { computeEarlyWarnings, isStudentActive, normalizeClassToken } from './lib/bkLogic';
 import { BerandaPage } from './pages/BerandaPage';
 import type { PrefillRplRequest } from './pages/ProgramRplPage';
@@ -336,9 +341,13 @@ export function App() {
     return cfg;
   }, []);
 
-  const openAndLoadDatabase = useCallback(async () => {
+  const openAndLoadDatabase = useCallback(async (seedBrowserDemo = false) => {
     const executor = await getDb();
-    await seedDatabase(executor);
+    if (!isTauriRuntime() && seedBrowserDemo) {
+      await seedDemoBrowserDatabase(executor, false);
+    } else {
+      await seedDatabase(executor);
+    }
     const cfg = await loadAllData(executor);
     setDb(executor);
     if (isTauriRuntime()) {
@@ -346,6 +355,58 @@ export function App() {
     }
     return cfg;
   }, [loadAllData]);
+
+  const handleEnterDemoMode = useCallback(async () => {
+    try {
+      await enterDemoMode();
+      const status = await getDbStatus();
+      setDbStatus(status);
+      await openAndLoadDatabase(!isTauriRuntime());
+      setLocked(false);
+      setSensitiveUnlocked(true);
+      setLanStatus(EMPTY_LAN_STATUS);
+      notify('info', 'Mode Demo aktif: data simulasi siap untuk presentasi tanpa menyentuh brankas asli.');
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal masuk ke Mode Demo.'));
+    }
+  }, [openAndLoadDatabase, notify]);
+
+  const handleResetDemoData = useCallback(async () => {
+    try {
+      await resetDemoMode();
+      const executor = await getDb();
+      if (!isTauriRuntime()) {
+        await seedDemoBrowserDatabase(executor, true);
+      }
+      await loadAllData(executor);
+      setDb(executor);
+      notify('success', 'Data simulasi Mode Demo telah direset ke kondisi awal.');
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal mereset data Mode Demo.'));
+    }
+  }, [loadAllData, notify]);
+
+  const handleExitDemoMode = useCallback(async () => {
+    try {
+      await exitDemoMode();
+      const status = await getDbStatus();
+      setDbStatus(status);
+      setActiveCounselorId('ALL');
+      if (isTauriRuntime()) {
+        setDb(null);
+        setSettings(null);
+        setLocked(true);
+        setSensitiveUnlocked(false);
+      } else {
+        const cfg = await openAndLoadDatabase(false);
+        setLocked(Boolean(cfg.pin_hash));
+        setSensitiveUnlocked(!cfg.pin_hash);
+      }
+      notify('info', 'Keluar dari Mode Demo. Data simulasi terisolasi tidak memengaruhi brankas asli.');
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal keluar dari Mode Demo.'));
+    }
+  }, [openAndLoadDatabase, notify]);
 
   const lockApp = useCallback(async () => {
     setLocked(true);
@@ -809,6 +870,7 @@ export function App() {
             window.location.reload();
           }
         }}
+        onEnterDemoMode={handleEnterDemoMode}
       />
     );
   }
@@ -997,6 +1059,37 @@ export function App() {
       {/* Area Konten Utama */}
       <main className="min-w-0 flex-1 overflow-y-auto p-6 lg:p-8">
         <div className="mx-auto max-w-7xl">
+          {dbStatus?.isDemoMode && (
+            <div
+              role="region"
+              aria-label="Banner Mode Demo"
+              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 shadow-xs print:hidden"
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                <Sparkles className="h-4 w-4 text-amber-700" aria-hidden="true" />
+                <span>MODE DEMO AKTIF — Data simulasi untuk presentasi, brankas asli Anda aman.</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleResetDemoData()}
+                  className={`${btnSecondary} px-2.5 py-1 text-xs`}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Reset Demo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExitDemoMode()}
+                  className={`${btnPrimary} px-2.5 py-1 text-xs`}
+                >
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Keluar Mode Demo</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E2E8F0] bg-white px-4 py-2.5 shadow-xs print:hidden">
             <div className="flex flex-wrap items-center gap-2">
               {activeCounselor ? (
@@ -1140,6 +1233,7 @@ export function App() {
               students={scopedStudents}
               questions={questions}
               academicYear={academicYear}
+              isDemoMode={Boolean(dbStatus?.isDemoMode)}
               onChangeAcademicYear={handleChangeAcademicYear}
               warnings={warnings}
               lanStatus={lanStatus}
@@ -1164,6 +1258,8 @@ export function App() {
               customInstruments={customInstruments}
               customInstrumentItems={customInstrumentItems}
               academicYear={academicYear}
+              activeCounselorId={activeCounselor?.id ?? null}
+              isDemoMode={Boolean(dbStatus?.isDemoMode)}
               onChangeAcademicYear={handleChangeAcademicYear}
               lanStatus={lanStatus}
               onLanStatusChange={setLanStatus}
@@ -1317,6 +1413,7 @@ export function App() {
               }}
               onSettingsChanged={reloadAll}
               onLockNow={() => void lockApp()}
+              onEnterDemoMode={handleEnterDemoMode}
               notify={notify}
             />
           )}

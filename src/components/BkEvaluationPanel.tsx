@@ -3,6 +3,7 @@ import { ClipboardCheck, FileDown, Pencil, Printer, Save, Trash2 } from 'lucide-
 import {
   Card,
   EmptyState,
+  Modal,
   StatusBadge,
   btnDanger,
   btnPrimary,
@@ -10,6 +11,7 @@ import {
   inputCls,
   labelCls,
 } from './ui';
+import { PrintLetterhead } from './PrintLetterhead';
 import type { SqlExecutor } from '../db/client';
 import { deleteBkEvaluation, saveBkEvaluation } from '../db/queries';
 import {
@@ -83,6 +85,7 @@ export function BkEvaluationPanel({
   const [hasilCatatan, setHasilCatatan] = useState('');
   const [analisisHasil, setAnalisisHasil] = useState('');
   const [rekomendasi, setRekomendasi] = useState('');
+  const [printOpen, setPrintOpen] = useState(false);
   const [saving, setSaving] = useState(false);
 
   function applyLinkedRpl(selectedId: number | null) {
@@ -219,12 +222,16 @@ export function BkEvaluationPanel({
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={() => setPrintOpen(true)} className={btnSecondary}>
+                <Printer className="h-4 w-4" aria-hidden="true" />
+                <span>Pratinjau Cetak</span>
+              </button>
               <button type="button" onClick={() => void handleExport('docx')} className={btnSecondary}>
                 <FileDown className="h-4 w-4" aria-hidden="true" />
                 <span>.DOCX</span>
               </button>
               <button type="button" onClick={() => void handleExport('pdf')} className={btnSecondary}>
-                <Printer className="h-4 w-4" aria-hidden="true" />
+                <FileDown className="h-4 w-4" aria-hidden="true" />
                 <span>.PDF</span>
               </button>
             </div>
@@ -571,6 +578,51 @@ export function BkEvaluationPanel({
           </ul>
         )}
       </Card>
+
+      <Modal
+        open={printOpen}
+        onClose={() => setPrintOpen(false)}
+        title="Pratinjau Cetak — Evaluasi Pelaksanaan BK"
+        maxWidthClass="max-w-4xl"
+      >
+        <div className="space-y-4">
+          <div className="flex justify-end print:hidden">
+            <button type="button" onClick={() => window.print()} className={btnPrimary}>
+              <Printer className="h-4 w-4" aria-hidden="true" />
+              <span>Cetak Langsung</span>
+            </button>
+          </div>
+          <article className="rounded-xl border border-[#CBD5E1] bg-white p-6 text-xs text-[#0F172A] print:border-0 print:p-0">
+            <PrintLetterhead settings={settings} compact />
+            <div className="mb-3 text-center">
+              <h1 className="text-sm font-bold uppercase underline">LAPORAN EVALUASI PROSES &amp; HASIL LAYANAN BK</h1>
+              <p className="text-[11px] text-[#475569]">Periode: {periode || todayIso().slice(0, 7)}</p>
+            </div>
+            <table className="w-full border-collapse border border-[#334155] text-[11px]">
+              <thead className="bg-[#F8FAFC]">
+                <tr>
+                  <th className="border border-[#334155] p-1.5 text-left">Program / Topik</th>
+                  <th className="border border-[#334155] p-1.5 text-left">Bidang / Sasaran</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Proses</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Hasil</th>
+                  <th className="border border-[#334155] p-1.5 text-left">Kategori &amp; Rekomendasi</th>
+                </tr>
+              </thead>
+              <tbody>
+                {evaluations.map((ev) => (
+                  <tr key={ev.id}>
+                    <td className="border border-[#334155] p-1.5 align-top font-medium">{ev.judul_program}</td>
+                    <td className="border border-[#334155] p-1.5 align-top">{ev.bidang_layanan} ({ev.sasaran || '-'})</td>
+                    <td className="border border-[#334155] p-1.5 text-right align-top tabular-nums">{ev.proses_persentase}%</td>
+                    <td className="border border-[#334155] p-1.5 text-right align-top tabular-nums">{ev.hasil_ketuntasan_pct}%</td>
+                    <td className="border border-[#334155] p-1.5 align-top"><strong>{ev.hasil_kategori}</strong> — {ev.rekomendasi_tindak_lanjut || ev.analisis_hasil || '-'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </article>
+        </div>
+      </Modal>
     </div>
   );
 }

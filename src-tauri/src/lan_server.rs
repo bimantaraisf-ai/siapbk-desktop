@@ -350,6 +350,20 @@ impl LanServerState {
         Ok(status)
     }
 
+    pub fn start_session_when_unlocked(
+        &self,
+        db_state: &DbState,
+        input: StartLanSessionInput,
+        on_submit: Option<SubmitCallback>,
+        on_stop: Option<StopCallback>,
+    ) -> Result<LanSessionStatus, String> {
+        ensure_db_unlocked(db_state)?;
+        if db_state.is_demo_mode() {
+            return Err("Mode Demo aktif: berbagi QR & sinkronisasi LAN Wi-Fi dinonaktifkan sementara.".to_string());
+        }
+        self.start_session(input, db_state.shared_conn(), on_submit, on_stop)
+    }
+
     pub fn stop_sync(&self) {
         if let Ok(mut guard) = self.inner.lock()
             && let Some(srv) = guard.take()
@@ -2672,6 +2686,9 @@ pub async fn exchange_and_merge_wifi_sync_with_peer(
     since: &str,
     device_id: &str,
 ) -> Result<WifiSyncExchangeSummary, String> {
+    if db_state.is_demo_mode() {
+        return Err("Mode Demo aktif: sinkronisasi LAN Wi-Fi dinonaktifkan sementara.".to_string());
+    }
     let (pushed_count, delta_json) = {
         let guard = db_state.lock_conn()?;
         let conn = guard

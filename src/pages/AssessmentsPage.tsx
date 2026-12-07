@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookOpenCheck,
@@ -10,6 +10,7 @@ import {
   Monitor,
   Network,
   Plus,
+  Printer,
   QrCode,
   Save,
   ShieldAlert,
@@ -28,10 +29,12 @@ import { AkpdDiagramsPanel } from '../components/AkpdDiagramsPanel';
 import { AkpdKioskView } from '../components/AkpdKioskView';
 import { ByoiInstrumentPanel } from '../components/ByoiInstrumentPanel';
 import { LanQrModal, type LanAssessmentType, type LanSessionStatus } from '../components/LanQrModal';
+import { PrintLetterhead } from '../components/PrintLetterhead';
 import { SociogramGraph } from '../components/SociogramGraph';
 import {
   Card,
   EmptyState,
+  Modal,
   SectionHeader,
   StatusBadge,
   SyncedNewBadge,
@@ -44,11 +47,12 @@ import {
 import type { SqlExecutor } from '../db/client';
 import { formatInvokeError } from '../lib/db';
 import {
-  createSociometrySession,
+  createSociometrySessionV2,
   deleteSociometrySession,
+  getSociometryAnalysis,
   saveAkpdResponse,
+  saveSociometryChoicesV2,
   saveStudent,
-  updateSociometryChoices,
   updateSociometrySessionConfig,
   updateStudentInterventionStatus,
 } from '../db/queries';
@@ -75,6 +79,7 @@ import type {
   CustomInstrumentRow,
   OtherAssessment,
   SchoolSettings,
+  SociometryAnalysisResult,
   SociometryChoice,
   SociometrySession,
   Student,
@@ -93,6 +98,8 @@ export function AssessmentsPage({
   customInstruments,
   customInstrumentItems,
   academicYear,
+  activeCounselorId,
+  isDemoMode = false,
   onChangeAcademicYear,
   lanStatus,
   onLanStatusChange,
@@ -112,6 +119,8 @@ export function AssessmentsPage({
   customInstruments: CustomInstrumentRow[];
   customInstrumentItems: CustomInstrumentItemRow[];
   academicYear: string;
+  activeCounselorId?: string | null;
+  isDemoMode?: boolean;
   onChangeAcademicYear: (year: string) => void;
   lanStatus: LanSessionStatus;
   onLanStatusChange: (next: LanSessionStatus) => void;
@@ -143,6 +152,8 @@ export function AssessmentsPage({
 
   // Sociometry state (Negative choices OFF by default)
   const [socClass, setSocClass] = useState('');
+  const [socTitle, setSocTitle] = useState('Pemetaan Jejaring Sosial Kelas');
+  const [socSessionDate, setSocSessionDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [socCriteria, setSocCriteria] = useState<string>(SOCIOMETRY_CRITERIA_PRESETS[0]);
   const [socMaxChoices, setSocMaxChoices] = useState(3);
   const [socWeightMode, setSocWeightMode] = useState<'equal' | 'rank'>('equal');
@@ -152,6 +163,8 @@ export function AssessmentsPage({
   );
   const [socMaxNegative, setSocMaxNegative] = useState(1);
   const [activeSessionId, setActiveSessionId] = useState<number>(sociometrySessions[0]?.id ?? 0);
+  const [socV2Analysis, setSocV2Analysis] = useState<SociometryAnalysisResult | null>(null);
+  const [socPrintOpen, setSocPrintOpen] = useState(false);
   const [editingChoices, setEditingChoices] = useState<
     Record<number, { chosen: number[]; rejected: number[]; positiveReason?: string; negativeReason?: string }>
   >({});
@@ -299,9 +312,31 @@ export function AssessmentsPage({
   }, [activeSession, activeSocStudents, editingChoices]);
 
   function openQrFor(type: LanAssessmentType) {
+    if (isDemoMode) {
+      notify('info', 'Mode Demo aktif: portal QR & sinkronisasi LAN Wi-Fi dinonaktifkan.');
+      return;
+    }
     setQrDefaultInstrument(type);
     setQrModalOpen(true);
   }
+
+  useEffect(() => {
+    if (!activeSession?.id) {
+      setSocV2Analysis(null);
+      return;
+    }
+    let cancelled = false;
+    getSociometryAnalysis(db, activeSession.id)
+      .then((res) => {
+        if (!cancelled) setSocV2Analysis(res);
+      })
+      .catch(() => {
+        if (!cancelled) setSocV2Analysis(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [db, activeSession?.id, activeSession?.choices_json]);
 
   async function handleToggleStudentPriority(student: Student) {
     setBusyStudentId(student.id);
@@ -444,15 +479,18 @@ export function AssessmentsPage({
       notify('error', 'Tambahkan data siswa beserta kelasnya terlebih dahulu di Modul Data Siswa.');
       return;
     }
-    const newId = await createSociometrySession(db, {
-      academic_year: academicYear,
-      class_name: targetCls,
-      criteria_question: socCriteria.trim() || SOCIOMETRY_CRITERIA_PRESETS[0],
-      max_choices: Math.max(1, Math.min(3, socMaxChoices)),
-      weighting_mode: socWeightMode,
-      negative_enabled: socNegEnabled,
-      negative_criteria: socNegEnabled ? socNegCriteria.trim() : '',
-      max_negative: Math.max(1, Math.min(2, socMaxNegative)),
+    const newId = await createSociometrySessionV2(db, {
+      academicYear,
+      className: targetCls,
+      title: socTitle.trim() || socCriteria.trim() || SOCIOMETRY_CRITERIA_PRESETS[0],
+      criterion: socCriteria.trim() || SOCIOMETRY_CRITERIA_PRESETS[0],
+      maxChoices: Math.max(1, Math.min(3, socMaxChoices)),
+      sessionDate: socSessionDate,
+      counselorId: activeCounselorId ?? null,
+      weightingMode: socWeightMode,
+      negativeEnabled: socNegEnabled,
+      negativeCriteria: socNegEnabled ? socNegCriteria.trim() : '',
+      maxNegative: Math.max(1, Math.min(2, socMaxNegative)),
     });
     await onReload();
     setActiveSessionId(newId);
@@ -558,7 +596,18 @@ export function AssessmentsPage({
       });
     }
 
-    await updateSociometryChoices(db, activeSession.id, payload);
+    await saveSociometryChoicesV2(db, {
+      sessionId: activeSession.id,
+      entries: payload.map((p) => ({
+        chooserStudentId: p.studentId,
+        positiveChosenIds: p.chosenIds,
+        negativeChosenIds: p.rejectedIds,
+        positiveReason: p.positiveReason ?? '',
+        negativeReason: p.negativeReason ?? '',
+      })),
+    });
+    const freshAnalysis = await getSociometryAnalysis(db, activeSession.id).catch(() => null);
+    if (freshAnalysis) setSocV2Analysis(freshAnalysis);
     await onReload();
     setEditingChoices({});
     notify('success', 'Data pilihan sosiometri berhasil divalidasi dan disimpan.');
@@ -1029,7 +1078,7 @@ export function AssessmentsPage({
                     <option value={3}>3 teman</option>
                   </select>
                 </div>
-                <div className="sm:col-span-4">
+                  <div className="sm:col-span-3">
                   <label htmlFor="soc-weight" className={labelCls}>Metode Pembobotan</label>
                   <select
                     id="soc-weight"
@@ -1037,9 +1086,29 @@ export function AssessmentsPage({
                     value={socWeightMode}
                     onChange={(e) => setSocWeightMode(e.target.value as 'equal' | 'rank')}
                   >
-                    <option value="equal">Bobot Sama (Setiap pilihan = 1 poin)</option>
-                    <option value="rank">Terbobot Ranking (Pilihan #1=3, #2=2, #3=1)</option>
+                    <option value="equal">Bobot Sama (1 poin)</option>
+                    <option value="rank">Ranking (#1=3, #2=2, #3=1)</option>
                   </select>
+                </div>
+                <div className="sm:col-span-6">
+                  <label htmlFor="soc-title" className={labelCls}>Judul Sesi Sosiometri</label>
+                  <input
+                    id="soc-title"
+                    className={inputCls}
+                    value={socTitle}
+                    onChange={(e) => setSocTitle(e.target.value)}
+                    placeholder="Misal: Pemetaan Teman Belajar Kelompok"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label htmlFor="soc-date" className={labelCls}>Tanggal Sesi</label>
+                  <input
+                    id="soc-date"
+                    type="date"
+                    className={inputCls}
+                    value={socSessionDate}
+                    onChange={(e) => setSocSessionDate(e.target.value)}
+                  />
                 </div>
               </div>
 
@@ -1160,6 +1229,10 @@ export function AssessmentsPage({
                         <option value="equal">Bobot Sama (1)</option>
                         <option value="rank">Ranking 3-2-1</option>
                       </select>
+                      <button type="button" onClick={() => setSocPrintOpen(true)} className={btnSecondary}>
+                        <Printer className="h-4 w-4" aria-hidden="true" />
+                        <span>Cetak Sosiometri</span>
+                      </button>
                       <button type="button" onClick={() => openQrFor('SOSIOMETRI')} className={btnSecondary}>
                         <QrCode className="h-4 w-4" aria-hidden="true" />
                         <span>QR Sosiometri</span>
@@ -1187,6 +1260,64 @@ export function AssessmentsPage({
 
               {activeSession && activeSocAnalysis && (
                 <>
+                  {socV2Analysis && (
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                      <Card className="p-4">
+                        <p className="text-xs font-semibold text-[#0F766E]">
+                          Siswa Populer (Star) • {socV2Analysis.stars.length}
+                        </p>
+                        <ul className="mt-2 space-y-1 text-xs text-[#0F172A]">
+                          {socV2Analysis.stars.length === 0 ? (
+                            <li className="text-[#64748B]">Belum ada responden.</li>
+                          ) : (
+                            socV2Analysis.stars.map((s) => (
+                              <li key={s.studentId} className="flex justify-between">
+                                <span className="font-medium">{s.fullName}</span>
+                                <span className="font-bold text-[#0F766E] tabular-nums">{s.positiveReceived} pemilih (CSI {s.choiceStatusIndex})</span>
+                              </li>
+                            ))
+                          )}
+                        </ul>
+                      </Card>
+                      <Card className="border-amber-200 bg-amber-50/40 p-4">
+                        <p className="text-xs font-semibold text-[#B45309]">
+                          Siswa Terisolir (Isolate — 0 Pilihan +) • {socV2Analysis.isolates.length}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-[#92400E]">
+                          Prioritas pemantauan preventif potensi perundungan &amp; isolasi sosial.
+                        </p>
+                        <ul className="mt-2 space-y-1 text-xs text-[#0F172A]">
+                          {socV2Analysis.isolates.length === 0 ? (
+                            <li className="text-[#047857]">Semua siswa mendapat minimal 1 pilihan positif.</li>
+                          ) : (
+                            socV2Analysis.isolates.map((s) => (
+                              <li key={s.studentId} className="flex justify-between">
+                                <span className="font-medium">{s.fullName}</span>
+                                <StatusBadge tone="warning">{s.category}</StatusBadge>
+                              </li>
+                            ))
+                          )}
+                        </ul>
+                      </Card>
+                      <Card className="p-4">
+                        <p className="text-xs font-semibold text-[#0F172A]">
+                          Pasangan Saling Pilih (Mutual Pair) • {socV2Analysis.mutualPairs.length}
+                        </p>
+                        <ul className="mt-2 space-y-1 text-xs text-[#334155]">
+                          {socV2Analysis.mutualPairs.length === 0 ? (
+                            <li className="text-[#64748B]">Belum terbentuk pasangan saling pilih.</li>
+                          ) : (
+                            socV2Analysis.mutualPairs.map((p) => (
+                              <li key={`${p.studentAId}-${p.studentBId}`}>
+                                {p.studentAName} &harr; {p.studentBName}
+                              </li>
+                            ))
+                          )}
+                        </ul>
+                      </Card>
+                    </div>
+                  )}
+
                   <Card className="p-5">
                     <h2 className="mb-3 text-base font-semibold text-[#0F172A]">
                       Target Sociogram & Analisis Jejaring — Kelas {activeSession.class_name}
@@ -1329,6 +1460,69 @@ export function AssessmentsPage({
           notify={notify}
         />
       )}
+      <Modal
+        open={socPrintOpen && Boolean(socV2Analysis)}
+        onClose={() => setSocPrintOpen(false)}
+        title="Pratinjau Cetak — Laporan Analisis Sosiometri"
+        maxWidthClass="max-w-4xl"
+      >
+        {socV2Analysis && (
+          <div className="space-y-4">
+            <div className="flex justify-end print:hidden">
+              <button type="button" onClick={() => window.print()} className={btnPrimary}>
+                <Printer className="h-4 w-4" aria-hidden="true" />
+                <span>Cetak / Simpan PDF</span>
+              </button>
+            </div>
+            <article className="rounded-xl border border-[#CBD5E1] bg-white p-6 text-xs text-[#0F172A] print:border-0 print:p-0">
+              <PrintLetterhead settings={settings} compact />
+              <div className="mb-3 text-center">
+                <h1 className="text-sm font-bold uppercase underline">LAPORAN HASIL SOSIOMETRI KELAS {socV2Analysis.className}</h1>
+                <p className="text-[11px] text-[#475569]">
+                  {socV2Analysis.title} • Kriteria: {socV2Analysis.criterion} • TA {socV2Analysis.academicYear}
+                </p>
+              </div>
+              {socV2Analysis.hasNegativeChoices && (
+                <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-900">
+                  <strong>PERINGATAN KERAHASIAAN BK:</strong> Dokumen ini memuat indeks pilihan negatif/penolakan yang bersifat rahasia jabatan Guru BK dan tidak untuk dipublikasikan kepada peserta didik.
+                </div>
+              )}
+              <table className="mb-4 w-full border-collapse border border-[#334155] text-[11px]">
+                <thead className="bg-[#F8FAFC]">
+                  <tr>
+                    <th className="border border-[#334155] p-1.5 text-left">Nama Siswa</th>
+                    <th className="border border-[#334155] p-1.5 text-right">Pilihan (+)</th>
+                    {socV2Analysis.hasNegativeChoices && (
+                      <th className="border border-[#334155] p-1.5 text-right">Pilihan (−) Rahasia</th>
+                    )}
+                    <th className="border border-[#334155] p-1.5 text-right">Indeks Status (CSI)</th>
+                    <th className="border border-[#334155] p-1.5 text-left">Kategori Sosiometri</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {socV2Analysis.studentScores.map((row) => (
+                    <tr key={row.studentId}>
+                      <td className="border border-[#334155] p-1.5 font-medium">{row.fullName}</td>
+                      <td className="border border-[#334155] p-1.5 text-right tabular-nums">{row.positiveReceived}</td>
+                      {socV2Analysis.hasNegativeChoices && (
+                        <td className="border border-[#334155] p-1.5 text-right tabular-nums">{row.negativeReceived}</td>
+                      )}
+                      <td className="border border-[#334155] p-1.5 text-right tabular-nums">{row.choiceStatusIndex.toFixed(3)}</td>
+                      <td className="border border-[#334155] p-1.5">{row.category}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="text-[11px]">
+                <strong>Pasangan Saling Pilih (Mutual Pair):</strong>{' '}
+                {socV2Analysis.mutualPairs.length === 0
+                  ? 'Tidak ada.'
+                  : socV2Analysis.mutualPairs.map((p) => `${p.studentAName} ↔ ${p.studentBName}`).join('; ')}
+              </p>
+            </article>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

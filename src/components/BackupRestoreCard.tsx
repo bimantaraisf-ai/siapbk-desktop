@@ -70,10 +70,12 @@ function formatDateTimeId(iso: string): string {
 
 export function BackupRestoreCard({
   db,
+  isDemoMode = false,
   onRestored,
   notify,
 }: {
   db: SqlExecutor;
+  isDemoMode?: boolean;
   onRestored: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
@@ -99,7 +101,7 @@ export function BackupRestoreCard({
   const [browserRestoreFile, setBrowserRestoreFile] = useState('');
 
   const refreshDriveState = useCallback(async (withHistory = true) => {
-    if (!tauriMode) return;
+    if (!tauriMode || isDemoMode) return;
     try {
       const status = await getGdriveStatus();
       setDriveStatus(status);
@@ -121,7 +123,7 @@ export function BackupRestoreCard({
 
   useEffect(() => {
     void refreshDriveState(true);
-    if (!tauriMode) return;
+    if (!tauriMode || isDemoMode) return;
     let active = true;
     const unlistenPromise = listen('gdrive-backup-updated', () => {
       if (active) void refreshDriveState(true);
@@ -130,7 +132,7 @@ export function BackupRestoreCard({
       active = false;
       void unlistenPromise.then((fn) => fn());
     };
-  }, [tauriMode, refreshDriveState]);
+  }, [tauriMode, isDemoMode, refreshDriveState]);
 
   async function handleExportLocal() {
     if (!tauriMode) {
@@ -358,6 +360,11 @@ export function BackupRestoreCard({
           )}
         </div>
 
+        {isDemoMode && (
+          <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+            <strong>Mode Demo Aktif:</strong> Cadangan Google Drive dan pemulihan brankas dinonaktifkan agar data asli Anda tetap terisolasi dan aman.
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           {/* Kolom Kiri: Cadangan Lokal */}
           <div className="flex flex-col justify-between rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
@@ -379,7 +386,7 @@ export function BackupRestoreCard({
               <button
                 type="button"
                 onClick={() => void handleExportLocal()}
-                disabled={localBusy}
+                disabled={localBusy || isDemoMode}
                 className={btnPrimary}
               >
                 <Download className="h-4 w-4" aria-hidden="true" />
@@ -388,7 +395,7 @@ export function BackupRestoreCard({
               <button
                 type="button"
                 onClick={() => void handlePickLocalRestore()}
-                disabled={localBusy}
+                disabled={localBusy || isDemoMode}
                 className={btnSecondary}
               >
                 <Upload className="h-4 w-4" aria-hidden="true" />
@@ -406,7 +413,7 @@ export function BackupRestoreCard({
                   Auto-Backup Google Drive
                 </h3>
               </div>
-              {tauriMode && driveStatus.connected && (
+              {tauriMode && !isDemoMode && driveStatus.connected && (
                 <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-[#334155]">
                   <input
                     type="checkbox"
@@ -461,7 +468,7 @@ export function BackupRestoreCard({
                     <button
                       type="button"
                       onClick={() => void handleConnectDrive()}
-                      disabled={driveBusy || !driveStatus.clientConfigured}
+                      disabled={driveBusy || !driveStatus.clientConfigured || isDemoMode}
                       className={btnPrimary}
                     >
                       <Cloud className="h-4 w-4" aria-hidden="true" />
@@ -472,7 +479,7 @@ export function BackupRestoreCard({
                       <button
                         type="button"
                         onClick={() => void handleBackupDriveNow()}
-                        disabled={driveBusy || driveStatus.backupInProgress}
+                        disabled={driveBusy || driveStatus.backupInProgress || isDemoMode}
                         className={btnPrimary}
                       >
                         <CloudUpload className="h-4 w-4" aria-hidden="true" />

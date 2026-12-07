@@ -12,6 +12,8 @@ import {
 import type {
   AkpdQuestionRow,
   AkpdResponse,
+  AlumniTracerRow,
+  AlumniTracerSummary,
   BehaviorLog,
   BkCaseDocType,
   BkCaseDocument,
@@ -22,6 +24,7 @@ import type {
   CaseConferenceDocPayload,
   ClassAssignmentMatrixRow,
   CounselingRecord,
+  CreateSociometrySessionV2Input,
   CustomInstrumentItemRow,
   CustomInstrumentRow,
   GeneratedLetter,
@@ -36,19 +39,28 @@ import type {
   RplEvaluation,
   RplSteps,
   RplTrackerStatus,
+  SaveAlumniTracerInput,
   SaveBkCaseDocumentInput,
   SaveBkCaseDocumentResult,
   SaveBkCounselorInput,
+  SaveSchoolLetterheadInput,
+  SaveSociometryChoicesV2Input,
+  SaveSpjDocumentInput,
   SchoolSettings,
   ServiceActivityReport,
+  SociometryAnalysisResult,
   SociometryChoice,
+  SociometryMutualPair,
   SociometrySession,
+  SociometryStudentScore,
+  SpjDocument,
   Student,
   Student360Detail,
   StudentInboxItem,
   StudentInboxStatus,
   StudentInterventionStatus,
 } from '../types/models';
+import { toTerbilangRupiah } from '../lib/terbilang';
 import {
   aggregateServiceActivityReport,
   buildCaseDocSummary,
@@ -2643,12 +2655,577 @@ export async function getPrincipalDashboardSummary(
   };
 }
 
+function validateClientLogoDataUrl(raw: string): void {
+  const s = (raw ?? '').trim();
+  if (!s) return;
+  if (!/^data:image\/(png|jpeg|webp);base64,/i.test(s)) {
+    throw new Error('Format logo wajib PNG, JPEG, atau WebP.');
+  }
+  const b64 = s.split(',')[1] ?? '';
+  if (Math.floor((b64.length * 3) / 4) > 512 * 1024) {
+    throw new Error('Ukuran logo maksimal 512 KB.');
+  }
+}
+
+export async function saveSchoolLetterhead(
+  db: SqlExecutor,
+  input: SaveSchoolLetterheadInput,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('bk_save_school_letterhead', { input });
+    return;
+  }
+  if (!input.schoolName.trim()) {
+    throw new Error('Nama sekolah wajib diisi.');
+  }
+  validateClientLogoDataUrl(input.logoLeftDataUrl);
+  validateClientLogoDataUrl(input.logoRightDataUrl);
+  if (input.logoBase64.trim()) validateClientLogoDataUrl(input.logoBase64);
+  const line2 = input.institutionHeaderLine2.trim() || input.departmentName.trim();
+  const rightLogo = input.logoRightDataUrl.trim() || input.logoBase64.trim();
+  const phoneEmail =
+    input.phoneEmail.trim() ||
+    [input.schoolPhone.trim(), input.schoolEmail.trim()].filter(Boolean).join(' • ');
+  await db.execute(
+    `UPDATE school_settings SET
+      department_name = $1, school_name = $2, npsn = $3, education_level = $4,
+      address = $5, phone_email = $6, logo_base64 = $7,
+      institution_header_line1 = $8, institution_header_line2 = $9,
+      school_phone = $10, school_email = $11, school_website = $12,
+      logo_left_data_url = $13, logo_right_data_url = $14,
+      principal_name = $15, principal_nip = $16, coordinator_name = $17,
+      counselor_name = $18, counselor_nip = $19,
+      auto_lock_minutes = $20, confirm_student_delete = $21,
+      hide_sidebar_donation = $22, active_academic_year = $23,
+      updated_at = datetime('now')
+     WHERE id = 1;`,
+    [
+      line2,
+      input.schoolName.trim(),
+      input.npsn.trim(),
+      input.educationLevel.trim() || 'SMA',
+      input.address.trim(),
+      phoneEmail,
+      rightLogo,
+      input.institutionHeaderLine1.trim(),
+      line2,
+      input.schoolPhone.trim(),
+      input.schoolEmail.trim(),
+      input.schoolWebsite.trim(),
+      input.logoLeftDataUrl.trim(),
+      rightLogo,
+      input.principalName.trim(),
+      input.principalNip.trim(),
+      input.coordinatorName.trim(),
+      input.counselorName.trim(),
+      input.counselorNip.trim(),
+      input.autoLockMinutes ?? 5,
+      input.confirmStudentDelete ?? 1,
+      input.hideSidebarDonation ?? 0,
+      input.activeAcademicYear?.trim() || '2026/2027',
+    ],
+  );
+}
+
+export async function createSociometrySessionV2(
+  db: SqlExecutor,
+  input: CreateSociometrySessionV2Input,
+): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>('bk_create_sociometry_session_v2', { input });
+  }
+  const maxC = Math.max(1, Math.min(5, input.maxChoices ?? 3));
+  const title = input.title.trim() || input.criterion.trim();
+  const res = await db.execute(
+    `INSERT INTO sociometry_sessions (
+      academic_year, class_name, title, criterion, criteria_question, max_choices,
+      session_date, counselor_id, weighting_mode, negative_enabled, negative_criteria,
+      max_negative, choices_json
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, '[]');`,
+    [
+      input.academicYear.trim(),
+      input.className.trim(),
+      title,
+      input.criterion.trim(),
+      input.criterion.trim(),
+      maxC,
+      (input.sessionDate ?? '').trim() || new Date().toISOString().slice(0, 10),
+      input.counselorId ?? null,
+      input.weightingMode === 'rank' ? 'rank' : 'equal',
+      input.negativeEnabled ? 1 : 0,
+      input.negativeCriteria?.trim() ?? '',
+      Math.max(1, Math.min(3, input.maxNegative ?? 1)),
+    ],
+  );
+  return Number(res.lastInsertId ?? 0);
+}
+
+interface RawChoiceRow {
+  id?: number;
+  session_id: number;
+  chooser_student_id: number;
+  chosen_student_id: number;
+  choice_rank: number;
+  choice_type: string;
+}
+
+export async function saveSociometryChoicesV2(
+  db: SqlExecutor,
+  input: SaveSociometryChoicesV2Input,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('bk_save_sociometry_choices_v2', { input });
+    return;
+  }
+  const existing = await db.select<RawChoiceRow[]>(
+    'SELECT * FROM sociometry_choices WHERE session_id = $1;',
+    [input.sessionId],
+  );
+  const byChooser = new Map<number, SociometryChoice>();
+  for (const row of existing) {
+    const entry = byChooser.get(row.chooser_student_id) ?? {
+      studentId: row.chooser_student_id,
+      chosenIds: [],
+      rejectedIds: [],
+    };
+    if (row.choice_type === 'negative') entry.rejectedIds.push(row.chosen_student_id);
+    else entry.chosenIds.push(row.chosen_student_id);
+    byChooser.set(row.chooser_student_id, entry);
+  }
+  for (const e of input.entries) {
+    byChooser.set(e.chooserStudentId, {
+      studentId: e.chooserStudentId,
+      chosenIds: e.positiveChosenIds.filter((id) => id !== e.chooserStudentId),
+      rejectedIds: (e.negativeChosenIds ?? []).filter((id) => id !== e.chooserStudentId),
+      positiveReason: e.positiveReason ?? '',
+      negativeReason: e.negativeReason ?? '',
+      submittedAt: new Date().toISOString(),
+    });
+  }
+
+  await db.execute('DELETE FROM sociometry_choices WHERE session_id = $1;', [input.sessionId]);
+  const choicesList: SociometryChoice[] = [];
+  for (const entry of byChooser.values()) {
+    choicesList.push(entry);
+    for (let idx = 0; idx < entry.chosenIds.length; idx++) {
+      await db.execute(
+        `INSERT INTO sociometry_choices (session_id, chooser_student_id, chosen_student_id, choice_rank, choice_type)
+         VALUES ($1, $2, $3, $4, 'positive');`,
+        [input.sessionId, entry.studentId, entry.chosenIds[idx], idx + 1],
+      );
+    }
+    for (let idx = 0; idx < entry.rejectedIds.length; idx++) {
+      await db.execute(
+        `INSERT INTO sociometry_choices (session_id, chooser_student_id, chosen_student_id, choice_rank, choice_type)
+         VALUES ($1, $2, $3, $4, 'negative');`,
+        [input.sessionId, entry.studentId, entry.rejectedIds[idx], idx + 1],
+      );
+    }
+  }
+  await db.execute('UPDATE sociometry_sessions SET choices_json = $1 WHERE id = $2;', [
+    JSON.stringify(choicesList),
+    input.sessionId,
+  ]);
+}
+
+export async function getSociometryAnalysis(
+  db: SqlExecutor,
+  sessionId: number,
+): Promise<SociometryAnalysisResult> {
+  if (isTauriRuntime()) {
+    return invoke<SociometryAnalysisResult>('bk_get_sociometry_analysis', { sessionId });
+  }
+  const sessions = await db.select<SociometrySession[]>(
+    'SELECT * FROM sociometry_sessions WHERE id = $1;',
+    [sessionId],
+  );
+  const sess = sessions[0];
+  if (!sess) throw new Error(`Sesi sosiometri #${sessionId} tidak ditemukan.`);
+
+  const allStudents = await db.select<Student[]>('SELECT * FROM students ORDER BY full_name ASC;');
+  const classKey = normalizeClassToken(sess.class_name);
+  const classStudents = allStudents.filter(
+    (s) => isStudentActive(s) && normalizeClassToken(s.class_name) === classKey,
+  );
+  const classIdSet = new Set(classStudents.map((s) => s.id));
+
+  let rows = await db.select<RawChoiceRow[]>(
+    'SELECT * FROM sociometry_choices WHERE session_id = $1;',
+    [sessionId],
+  );
+  if (rows.length === 0 && sess.choices_json) {
+    try {
+      const parsed = JSON.parse(sess.choices_json) as SociometryChoice[];
+      rows = [];
+      for (const c of parsed) {
+        (c.chosenIds ?? []).forEach((tid, idx) =>
+          rows.push({ session_id: sessionId, chooser_student_id: c.studentId, chosen_student_id: tid, choice_rank: idx + 1, choice_type: 'positive' }),
+        );
+        (c.rejectedIds ?? []).forEach((tid, idx) =>
+          rows.push({ session_id: sessionId, chooser_student_id: c.studentId, chosen_student_id: tid, choice_rank: idx + 1, choice_type: 'negative' }),
+        );
+      }
+    } catch {
+      rows = [];
+    }
+  }
+
+  const maxChoices = Math.max(1, sess.max_choices || 3);
+  const posIn = new Map<number, number>();
+  const negIn = new Map<number, number>();
+  const weightSum = new Map<number, number>();
+  const outgoing = new Map<number, number[]>();
+  const respondents = new Set<number>();
+  let hasNegative = false;
+
+  for (const r of rows) {
+    if (!classIdSet.has(r.chooser_student_id) || !classIdSet.has(r.chosen_student_id)) continue;
+    if (r.chooser_student_id === r.chosen_student_id) continue;
+    respondents.add(r.chooser_student_id);
+    if (r.choice_type === 'negative') {
+      hasNegative = true;
+      negIn.set(r.chosen_student_id, (negIn.get(r.chosen_student_id) ?? 0) + 1);
+      weightSum.set(r.chosen_student_id, (weightSum.get(r.chosen_student_id) ?? 0) - 1);
+    } else {
+      posIn.set(r.chosen_student_id, (posIn.get(r.chosen_student_id) ?? 0) + 1);
+      const pts = sess.weighting_mode === 'rank' ? Math.max(1, maxChoices - r.choice_rank + 1) : 1;
+      weightSum.set(r.chosen_student_id, (weightSum.get(r.chosen_student_id) ?? 0) + pts);
+      const list = outgoing.get(r.chooser_student_id) ?? [];
+      if (!list.includes(r.chosen_student_id)) list.push(r.chosen_student_id);
+      outgoing.set(r.chooser_student_id, list);
+    }
+  }
+
+  const maxPos = Math.max(0, ...classStudents.map((s) => posIn.get(s.id) ?? 0));
+  const starThreshold = maxPos >= 2 ? Math.max(2, Math.ceil((maxPos * 2) / 3)) : Number.MAX_SAFE_INTEGER;
+  const denom = Math.max(0, classStudents.length - 1);
+
+  const studentScores: SociometryStudentScore[] = classStudents
+    .map((s) => {
+      const pos = posIn.get(s.id) ?? 0;
+      const neg = negIn.get(s.id) ?? 0;
+      const idx = denom > 0 ? Math.round((pos / denom) * 1000) / 1000 : 0;
+      const category =
+        neg > 0 && pos === 0
+          ? 'Rejected'
+          : pos === 0
+            ? 'Isolated'
+            : pos >= starThreshold || (maxPos > 0 && pos === maxPos)
+              ? 'Star'
+              : pos === 1 && classStudents.length >= 6
+                ? 'Neglected'
+                : 'Average';
+      return {
+        studentId: s.id,
+        fullName: s.full_name,
+        nisn: s.nisn,
+        className: s.class_name,
+        positiveReceived: pos,
+        negativeReceived: neg,
+        weightedScore: weightSum.get(s.id) ?? 0,
+        choiceStatusIndex: idx,
+        category,
+        outgoingPositiveIds: outgoing.get(s.id) ?? [],
+      };
+    })
+    .sort((a, b) => b.positiveReceived - a.positiveReceived || b.weightedScore - a.weightedScore || a.fullName.localeCompare(b.fullName));
+
+  const nameMap = new Map(classStudents.map((s) => [s.id, s.full_name]));
+  const mutualPairs: SociometryMutualPair[] = [];
+  for (let i = 0; i < classStudents.length; i++) {
+    for (let j = i + 1; j < classStudents.length; j++) {
+      const a = classStudents[i].id;
+      const b = classStudents[j].id;
+      if ((outgoing.get(a) ?? []).includes(b) && (outgoing.get(b) ?? []).includes(a)) {
+        mutualPairs.push({
+          studentAId: a,
+          studentAName: nameMap.get(a) ?? String(a),
+          studentBId: b,
+          studentBName: nameMap.get(b) ?? String(b),
+        });
+      }
+    }
+  }
+
+  return {
+    sessionId,
+    academicYear: sess.academic_year,
+    className: sess.class_name,
+    title: sess.title || sess.criteria_question,
+    criterion: sess.criterion || sess.criteria_question,
+    sessionDate: sess.session_date || (sess.created_at ?? '').slice(0, 10),
+    maxChoices,
+    totalStudents: classStudents.length,
+    respondentsCount: respondents.size,
+    hasNegativeChoices: hasNegative,
+    stars: studentScores.filter((s) => s.category === 'Star'),
+    isolates: studentScores.filter((s) => s.positiveReceived === 0),
+    mutualPairs,
+    studentScores,
+  };
+}
+
+interface RawAlumniTracer {
+  student_id: string;
+  status: string;
+  institution_name: string;
+  major_or_role: string;
+  city: string;
+  relevance: string;
+  notes: string;
+  updated_at: string;
+}
+
+export async function listAlumniTracer(
+  db: SqlExecutor,
+  graduationYear?: string | null,
+): Promise<AlumniTracerRow[]> {
+  if (isTauriRuntime()) {
+    return invoke<AlumniTracerRow[]>('bk_list_alumni_tracer', {
+      graduationYear: graduationYear ?? null,
+    });
+  }
+  const yearFilter = (graduationYear ?? '').trim();
+  const students = await db.select<Student[]>('SELECT * FROM students ORDER BY full_name ASC;');
+  const tracers = await db.select<RawAlumniTracer[]>('SELECT * FROM alumni_tracer;');
+  const tracerMap = new Map(tracers.map((t) => [String(t.student_id), t]));
+  return students
+    .filter((s) => {
+      const st = (s.status ?? '').trim().toLowerCase();
+      if (st !== 'alumni' && st !== 'lulus' && st !== 'pindah') return false;
+      const gy = (s.graduation_year ?? '').trim() || (s.cohort_year ?? '').trim();
+      return !yearFilter || yearFilter.toUpperCase() === 'ALL' || gy === yearFilter;
+    })
+    .map((s) => {
+      const sid = String(s.id);
+      const t = tracerMap.get(sid);
+      return {
+        studentId: sid,
+        fullName: s.full_name,
+        nisn: s.nisn ?? '',
+        className: s.class_name,
+        graduationYear: (s.graduation_year ?? '').trim() || (s.cohort_year ?? '').trim(),
+        status: t?.status || 'belum_terdata',
+        institutionName: t?.institution_name || '',
+        majorOrRole: t?.major_or_role || '',
+        city: t?.city || '',
+        relevance: t?.relevance || 'sesuai',
+        notes: t?.notes || '',
+        updatedAt: t?.updated_at || '',
+      };
+    });
+}
+
+export async function getAlumniTracerSummary(
+  db: SqlExecutor,
+  graduationYear?: string | null,
+): Promise<AlumniTracerSummary> {
+  if (isTauriRuntime()) {
+    return invoke<AlumniTracerSummary>('bk_get_alumni_tracer_summary', {
+      graduationYear: graduationYear ?? null,
+    });
+  }
+  const rows = await listAlumniTracer(db, graduationYear);
+  const total = rows.length;
+  let kuliah = 0;
+  let bekerja = 0;
+  let wirausaha = 0;
+  let kursus = 0;
+  let belum = 0;
+  for (const r of rows) {
+    if (r.status === 'kuliah') kuliah += 1;
+    else if (r.status === 'bekerja') bekerja += 1;
+    else if (r.status === 'wirausaha') wirausaha += 1;
+    else if (r.status === 'kursus') kursus += 1;
+    else belum += 1;
+  }
+  const pct = (n: number) => (total === 0 ? 0 : Math.round((n / total) * 1000) / 10);
+  return {
+    graduationYear: (graduationYear ?? '').trim() || 'ALL',
+    totalAlumni: total,
+    trackedCount: total - belum,
+    kuliahCount: kuliah,
+    bekerjaCount: bekerja,
+    wirausahaCount: wirausaha,
+    kursusCount: kursus,
+    belumTerdataCount: belum,
+    kuliahPct: pct(kuliah),
+    bekerjaPct: pct(bekerja),
+    wirausahaPct: pct(wirausaha),
+    kursusPct: pct(kursus),
+    belumTerdataPct: pct(belum),
+  };
+}
+
+export async function saveAlumniTracer(
+  db: SqlExecutor,
+  input: SaveAlumniTracerInput,
+): Promise<AlumniTracerRow> {
+  if (isTauriRuntime()) {
+    return invoke<AlumniTracerRow>('bk_save_alumni_tracer', { input });
+  }
+  await db.execute(
+    `INSERT INTO alumni_tracer (
+      student_id, status, institution_name, major_or_role, city, relevance, notes, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, datetime('now'))
+    ON CONFLICT(student_id) DO UPDATE SET
+      status = excluded.status,
+      institution_name = excluded.institution_name,
+      major_or_role = excluded.major_or_role,
+      city = excluded.city,
+      relevance = excluded.relevance,
+      notes = excluded.notes,
+      updated_at = datetime('now');`,
+    [
+      input.studentId,
+      input.status || 'belum_terdata',
+      input.institutionName.trim(),
+      input.majorOrRole.trim(),
+      input.city.trim(),
+      input.relevance || 'sesuai',
+      input.notes.trim(),
+    ],
+  );
+  const rows = await listAlumniTracer(db, null);
+  const found = rows.find((r) => r.studentId === input.studentId);
+  if (!found) throw new Error('Siswa belum berstatus alumni.');
+  return found;
+}
+
+interface RawSpjDoc {
+  id: number;
+  doc_type: string;
+  doc_number: string;
+  doc_date: string;
+  school_name: string;
+  treasurer_name: string;
+  treasurer_nip: string;
+  principal_name: string;
+  principal_nip: string;
+  package_description: string;
+  amount_idr: number;
+  amount_words: string;
+  vendor_name: string;
+  notes: string;
+  created_at: string;
+}
+
+function mapSpjRow(r: RawSpjDoc): SpjDocument {
+  return {
+    id: r.id,
+    docType: r.doc_type,
+    docNumber: r.doc_number ?? '',
+    docDate: r.doc_date,
+    schoolName: r.school_name,
+    treasurerName: r.treasurer_name ?? '',
+    treasurerNip: r.treasurer_nip ?? '',
+    principalName: r.principal_name ?? '',
+    principalNip: r.principal_nip ?? '',
+    packageDescription: r.package_description,
+    amountIdr: r.amount_idr,
+    amountWords: r.amount_words,
+    vendorName: r.vendor_name ?? '',
+    notes: r.notes ?? '',
+    createdAt: r.created_at ?? '',
+  };
+}
+
+export async function listSpjDocuments(db: SqlExecutor): Promise<SpjDocument[]> {
+  if (isTauriRuntime()) {
+    return invoke<SpjDocument[]>('bk_list_spj_documents');
+  }
+  const rows = await db.select<RawSpjDoc[]>(
+    'SELECT * FROM spj_documents ORDER BY doc_date DESC, id DESC;',
+  );
+  return rows.map(mapSpjRow);
+}
+
+export async function saveSpjDocument(
+  db: SqlExecutor,
+  input: SaveSpjDocumentInput,
+): Promise<SpjDocument> {
+  if (isTauriRuntime()) {
+    return invoke<SpjDocument>('bk_save_spj_document', { input });
+  }
+  const docType = input.docType === 'kuitansi' ? 'kuitansi' : 'invoice';
+  const amount = Math.round(input.amountIdr);
+  if (amount <= 0) throw new Error('Nominal Rupiah wajib lebih dari 0.');
+  const words = (input.amountWords ?? '').trim() || toTerbilangRupiah(amount);
+  const docDate = input.docDate.trim() || new Date().toISOString().slice(0, 10);
+  const existing = await db.select<RawSpjDoc[]>('SELECT * FROM spj_documents;');
+  const docNumber =
+    input.docNumber.trim() ||
+    `${String(existing.length + 1).padStart(3, '0')}/${docType === 'invoice' ? 'INV-BOS' : 'KWT-BOS'}/${docDate.slice(0, 4)}`;
+
+  if (input.id) {
+    await db.execute(
+      `UPDATE spj_documents SET
+        doc_type = $1, doc_number = $2, doc_date = $3, school_name = $4,
+        treasurer_name = $5, treasurer_nip = $6, principal_name = $7, principal_nip = $8,
+        package_description = $9, amount_idr = $10, amount_words = $11, vendor_name = $12, notes = $13
+       WHERE id = $14;`,
+      [
+        docType,
+        docNumber,
+        docDate,
+        input.schoolName.trim(),
+        input.treasurerName.trim(),
+        input.treasurerNip.trim(),
+        input.principalName.trim(),
+        input.principalNip.trim(),
+        input.packageDescription.trim(),
+        amount,
+        words,
+        input.vendorName.trim(),
+        input.notes.trim(),
+        input.id,
+      ],
+    );
+    const list = await listSpjDocuments(db);
+    return list.find((d) => d.id === input.id)!;
+  }
+
+  const res = await db.execute(
+    `INSERT INTO spj_documents (
+      doc_type, doc_number, doc_date, school_name, treasurer_name, treasurer_nip,
+      principal_name, principal_nip, package_description, amount_idr, amount_words, vendor_name, notes
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13);`,
+    [
+      docType,
+      docNumber,
+      docDate,
+      input.schoolName.trim(),
+      input.treasurerName.trim(),
+      input.treasurerNip.trim(),
+      input.principalName.trim(),
+      input.principalNip.trim(),
+      input.packageDescription.trim(),
+      amount,
+      words,
+      input.vendorName.trim(),
+      input.notes.trim(),
+    ],
+  );
+  const newId = Number(res.lastInsertId ?? 0);
+  const list = await listSpjDocuments(db);
+  return list.find((d) => d.id === newId) ?? list[0];
+}
+
+export async function deleteSpjDocument(db: SqlExecutor, id: number): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('bk_delete_spj_document', { id });
+    return;
+  }
+  await db.execute('DELETE FROM spj_documents WHERE id = $1;', [id]);
+}
+
 const BACKUP_TABLES = [
   'school_settings',
   'students',
   'akpd_questions',
   'akpd_responses',
   'sociometry_sessions',
+  'sociometry_choices',
   'other_assessments',
   'custom_instruments',
   'custom_instrument_items',
@@ -2666,6 +3243,8 @@ const BACKUP_TABLES = [
   'calendar_integrations',
   'bk_counselors',
   'bk_class_assignments',
+  'alumni_tracer',
+  'spj_documents',
 ] as const;
 
 export type BackupSnapshot = {
@@ -2689,7 +3268,9 @@ export async function exportAllTables(db: SqlExecutor): Promise<BackupSnapshot> 
 const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<string>> = {
   school_settings: new Set([
     'id', 'department_name', 'school_name', 'npsn', 'education_level', 'address',
-    'phone_email', 'logo_base64', 'principal_name', 'principal_nip', 'coordinator_name',
+    'phone_email', 'logo_base64', 'institution_header_line1', 'institution_header_line2',
+    'school_phone', 'school_email', 'school_website', 'logo_left_data_url',
+    'logo_right_data_url', 'principal_name', 'principal_nip', 'coordinator_name',
     'counselor_name', 'counselor_nip', 'counselors_json', 'pin_hash',
     'auto_lock_minutes', 'letter_counter', 'confirm_student_delete',
     'hide_sidebar_donation', 'active_academic_year', 'updated_at',
@@ -2709,9 +3290,12 @@ const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<s
     'score_pribadi', 'score_sosial', 'score_belajar', 'score_karier', 'submitted_at', 'synced_at',
   ]),
   sociometry_sessions: new Set([
-    'id', 'academic_year', 'class_name', 'criteria_question', 'max_choices',
-    'weighting_mode', 'negative_enabled', 'negative_criteria', 'max_negative',
-    'choices_json', 'synced_at', 'created_at',
+    'id', 'academic_year', 'class_name', 'title', 'criterion', 'criteria_question',
+    'max_choices', 'session_date', 'counselor_id', 'weighting_mode', 'negative_enabled',
+    'negative_criteria', 'max_negative', 'choices_json', 'synced_at', 'created_at',
+  ]),
+  sociometry_choices: new Set([
+    'id', 'session_id', 'chooser_student_id', 'chosen_student_id', 'choice_rank', 'choice_type',
   ]),
   other_assessments: new Set([
     'id', 'student_id', 'assessment_type', 'result_summary', 'detail_json', 'taken_at', 'synced_at',
@@ -2799,6 +3383,15 @@ const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<s
   ]),
   bk_class_assignments: new Set([
     'id', 'counselor_id', 'academic_year', 'class_name', 'created_at',
+  ]),
+  alumni_tracer: new Set([
+    'student_id', 'status', 'institution_name', 'major_or_role', 'city',
+    'relevance', 'notes', 'updated_at',
+  ]),
+  spj_documents: new Set([
+    'id', 'doc_type', 'doc_number', 'doc_date', 'school_name', 'treasurer_name',
+    'treasurer_nip', 'principal_name', 'principal_nip', 'package_description',
+    'amount_idr', 'amount_words', 'vendor_name', 'notes', 'created_at',
   ]),
 };
 

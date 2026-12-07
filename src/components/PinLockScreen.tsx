@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, KeyRound, Lock, Play, ShieldCheck } from 'lucide-react';
 import { formatInvokeError } from '../db/client';
 import { isValidPinFormat } from '../lib/security';
-import { btnDanger, btnPrimary, inputCls } from './ui';
+import { btnDanger, btnPrimary, btnSecondary, inputCls } from './ui';
 
 export type PinScreenMode = 'setup' | 'unlock' | 'migrate_pin';
 
@@ -17,12 +17,14 @@ export function PinLockScreen({
   needsMigration = false,
   onSubmitPin,
   onResetVault,
+  onEnterDemoMode,
 }: {
   mode?: PinScreenMode;
   schoolName: string;
   needsMigration?: boolean;
   onSubmitPin: (pin: string) => Promise<void>;
   onResetVault?: () => Promise<void>;
+  onEnterDemoMode?: () => Promise<void>;
 }) {
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
@@ -249,6 +251,20 @@ export function PinLockScreen({
             </>
           )}
         </p>
+
+        {onEnterDemoMode && (
+          <div className="mt-4 border-t border-slate-200 pt-3">
+            <button
+              type="button"
+              onClick={() => void onEnterDemoMode()}
+              disabled={busy || resetBusy}
+              className={`${btnSecondary} w-full py-2 text-xs`}
+            >
+              <Play className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+              <span>Coba Mode Demo (Presentasi Tanpa Mengubah Brankas Asli)</span>
+            </button>
+          </div>
+        )}
 
         {mode !== 'setup' && onResetVault && (
           <div className="mt-4 border-t border-slate-200 pt-3 text-center">

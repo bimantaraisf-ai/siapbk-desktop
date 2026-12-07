@@ -1,5 +1,6 @@
 import { FileDown, Printer, ShieldAlert } from 'lucide-react';
 import { Modal, StatusBadge, btnPrimary, btnSecondary } from './ui';
+import { PrintLetterhead } from './PrintLetterhead';
 import {
   CASE_DOC_TYPE_OPTIONS,
   createDefaultCaseDocPayload,
@@ -101,31 +102,7 @@ export function CaseDocumentPrintModal({
         </div>
 
         <article className="print-sheet rounded-xl border border-[#CBD5E1] bg-white p-7 text-xs leading-relaxed text-[#0F172A] shadow-xs print:border-0 print:p-0 print:shadow-none">
-          {/* Kop Surat Sekolah */}
-          <div className="flex items-center gap-4 border-b-2 border-[#0F172A] pb-3">
-            {settings.logo_base64 ? (
-              <img
-                src={settings.logo_base64}
-                alt="Logo sekolah"
-                className="h-14 w-14 shrink-0 object-contain"
-              />
-            ) : (
-              <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded border border-dashed border-slate-300 text-[10px] text-slate-400">
-                Logo
-              </div>
-            )}
-            <div className="flex-1 text-center">
-              {settings.department_name && (
-                <p className="text-[11px] font-bold uppercase">{settings.department_name}</p>
-              )}
-              <p className="text-sm font-bold uppercase">{settings.school_name}</p>
-              <p className="text-[10px] text-[#475569]">
-                {[settings.npsn ? `NPSN: ${settings.npsn}` : '', settings.address, settings.phone_email]
-                  .filter(Boolean)
-                  .join(' • ') || 'Unit Bimbingan dan Konseling'}
-              </p>
-            </div>
-          </div>
+          <PrintLetterhead settings={settings} compact />
 
           {/* Judul & Nomor Resmi */}
           <div className="mt-4 text-center">

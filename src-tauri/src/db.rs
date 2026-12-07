@@ -2,9 +2,11 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine as _;
 use rightkit_db::rusqlite::types::{Value as SqlValue, ValueRef};
 use rightkit_db::rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
@@ -15,8 +17,9 @@ use zeroize::Zeroizing;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
-const CURRENT_DB_SCHEMA_VERSION: u32 = 11;
+const CURRENT_DB_SCHEMA_VERSION: u32 = 12;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
+pub const MAX_LOGO_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub struct DbPaths {
@@ -31,11 +34,16 @@ impl DbPaths {
             salt_path: dir.join("sigurubk.salt"),
         }
     }
+
+    pub fn demo_db_path(dir: &Path) -> PathBuf {
+        dir.join("demo_sandbox.db")
+    }
 }
 
 #[derive(Default)]
 pub struct DbState {
     conn: Arc<Mutex<Option<Connection>>>,
+    demo_mode: Arc<AtomicBool>,
 }
 
 impl DbState {
@@ -45,6 +53,14 @@ impl DbState {
 
     pub fn shared_conn(&self) -> Arc<Mutex<Option<Connection>>> {
         Arc::clone(&self.conn)
+    }
+
+    pub fn is_demo_mode(&self) -> bool {
+        self.demo_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn set_demo_mode(&self, enabled: bool) {
+        self.demo_mode.store(enabled, Ordering::SeqCst);
     }
 
     pub fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Option<Connection>>, String> {
@@ -62,6 +78,7 @@ pub struct DbStatusResponse {
     pub unlocked: bool,
     pub needs_migration: bool,
     pub has_legacy_pin: bool,
+    pub is_demo_mode: bool,
     pub school_name: String,
     pub db_dir: String,
     pub app_version: String,
@@ -414,6 +431,17 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("bk_journals", "counselor_id", "ALTER TABLE bk_journals ADD COLUMN counselor_id TEXT;"),
         ("bk_case_documents", "counselor_id", "ALTER TABLE bk_case_documents ADD COLUMN counselor_id TEXT;"),
         ("counseling_records", "counselor_id", "ALTER TABLE counseling_records ADD COLUMN counselor_id TEXT;"),
+        ("school_settings", "institution_header_line1", "ALTER TABLE school_settings ADD COLUMN institution_header_line1 TEXT NOT NULL DEFAULT '';"),
+        ("school_settings", "institution_header_line2", "ALTER TABLE school_settings ADD COLUMN institution_header_line2 TEXT NOT NULL DEFAULT '';"),
+        ("school_settings", "school_phone", "ALTER TABLE school_settings ADD COLUMN school_phone TEXT NOT NULL DEFAULT '';"),
+        ("school_settings", "school_email", "ALTER TABLE school_settings ADD COLUMN school_email TEXT NOT NULL DEFAULT '';"),
+        ("school_settings", "school_website", "ALTER TABLE school_settings ADD COLUMN school_website TEXT NOT NULL DEFAULT '';"),
+        ("school_settings", "logo_left_data_url", "ALTER TABLE school_settings ADD COLUMN logo_left_data_url TEXT NOT NULL DEFAULT '';"),
+        ("school_settings", "logo_right_data_url", "ALTER TABLE school_settings ADD COLUMN logo_right_data_url TEXT NOT NULL DEFAULT '';"),
+        ("sociometry_sessions", "title", "ALTER TABLE sociometry_sessions ADD COLUMN title TEXT NOT NULL DEFAULT '';"),
+        ("sociometry_sessions", "criterion", "ALTER TABLE sociometry_sessions ADD COLUMN criterion TEXT NOT NULL DEFAULT '';"),
+        ("sociometry_sessions", "session_date", "ALTER TABLE sociometry_sessions ADD COLUMN session_date TEXT NOT NULL DEFAULT '';"),
+        ("sociometry_sessions", "counselor_id", "ALTER TABLE sociometry_sessions ADD COLUMN counselor_id TEXT;"),
     ];
     for (table, col, sql) in migrations {
         ensure_column(conn, table, col, sql)?;
@@ -432,7 +460,8 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_bk_case_docs_type_date ON bk_case_documents(doc_type, event_date);
          CREATE INDEX IF NOT EXISTS idx_bk_case_docs_student ON bk_case_documents(student_id, doc_type);
          CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_case_docs_number ON bk_case_documents(document_number) WHERE trim(document_number) <> '';
-         CREATE INDEX IF NOT EXISTS idx_bk_class_assignments_counselor ON bk_class_assignments(counselor_id, academic_year);",
+         CREATE INDEX IF NOT EXISTS idx_bk_class_assignments_counselor ON bk_class_assignments(counselor_id, academic_year);
+         CREATE INDEX IF NOT EXISTS idx_sociometry_choices_session ON sociometry_choices(session_id, choice_type);",
     )
     .map_err(|err| format!("Gagal membuat indeks skema database: {err}"))?;
     let current_ver: u32 = conn
@@ -449,6 +478,9 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
     }
     if current_ver < 11 {
         ensure_default_counselor_if_empty_on_conn(conn)?;
+    }
+    if current_ver < 12 {
+        backfill_tahap4_v12(conn)?;
     }
     if current_ver < CURRENT_DB_SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"))
@@ -903,6 +935,189 @@ pub fn ensure_default_counselor_if_empty_on_conn(conn: &Connection) -> Result<()
     Ok(())
 }
 
+fn backfill_tahap4_v12(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "UPDATE school_settings
+         SET institution_header_line2 = CASE
+                WHEN trim(COALESCE(institution_header_line2, '')) = '' THEN COALESCE(department_name, '')
+                ELSE institution_header_line2
+             END,
+             logo_right_data_url = CASE
+                WHEN trim(COALESCE(logo_right_data_url, '')) = '' THEN COALESCE(logo_base64, '')
+                ELSE logo_right_data_url
+             END,
+             school_phone = CASE
+                WHEN trim(COALESCE(school_phone, '')) = '' THEN COALESCE(phone_email, '')
+                ELSE school_phone
+             END
+         WHERE id = 1;",
+        [],
+    )
+    .map_err(|err| format!("Gagal memigrasikan profil kop surat v12: {err}"))?;
+
+    conn.execute(
+        "UPDATE sociometry_sessions
+         SET criterion = CASE
+                WHEN trim(COALESCE(criterion, '')) = '' THEN COALESCE(criteria_question, '')
+                ELSE criterion
+             END,
+             title = CASE
+                WHEN trim(COALESCE(title, '')) = '' THEN 'Sosiometri Kelas ' || COALESCE(class_name, '')
+                ELSE title
+             END,
+             session_date = CASE
+                WHEN trim(COALESCE(session_date, '')) = '' THEN substr(COALESCE(created_at, ''), 1, 10)
+                ELSE session_date
+             END;",
+        [],
+    )
+    .map_err(|err| format!("Gagal memigrasikan metadata sesi sosiometri v12: {err}"))?;
+
+    let existing_choices: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sociometry_choices;", [], |r| r.get(0))
+        .unwrap_or(0);
+    if existing_choices == 0 {
+        let mut stmt = conn
+            .prepare("SELECT id, choices_json FROM sociometry_sessions;")
+            .map_err(|err| format!("Gagal memindai sesi sosiometri lama: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        let mut inserts: Vec<(i64, i64, i64, i64, &'static str)> = Vec::new();
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let sid: i64 = r.get(0).unwrap_or(0);
+            let raw_json: String = r.get(1).unwrap_or_default();
+            if let Ok(JsonValue::Array(arr)) = serde_json::from_str::<JsonValue>(&raw_json) {
+                for entry in arr {
+                    let chooser_id = entry
+                        .get("studentId")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    if chooser_id <= 0 {
+                        continue;
+                    }
+                    if let Some(chosen_arr) = entry.get("chosenIds").and_then(JsonValue::as_array) {
+                        for (idx, cid_val) in chosen_arr.iter().enumerate() {
+                            if let Some(chosen_id) = cid_val.as_i64()
+                                && chosen_id > 0
+                                && chosen_id != chooser_id
+                            {
+                                inserts.push((sid, chooser_id, chosen_id, (idx + 1) as i64, "positive"));
+                            }
+                        }
+                    }
+                    if let Some(rej_arr) = entry.get("rejectedIds").and_then(JsonValue::as_array) {
+                        for (idx, cid_val) in rej_arr.iter().enumerate() {
+                            if let Some(chosen_id) = cid_val.as_i64()
+                                && chosen_id > 0
+                                && chosen_id != chooser_id
+                            {
+                                inserts.push((sid, chooser_id, chosen_id, (idx + 1) as i64, "negative"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        for (sid, chooser_id, chosen_id, rank, ctype) in inserts {
+            let exists_pair: bool = conn
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM students WHERE id = $1) > 0
+                        AND (SELECT COUNT(*) FROM students WHERE id = $2) > 0;",
+                    rightkit_db::rusqlite::params![chooser_id, chosen_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if exists_pair {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO sociometry_choices (
+                        session_id, chooser_student_id, chosen_student_id, choice_rank, choice_type
+                     ) VALUES ($1, $2, $3, $4, $5);",
+                    rightkit_db::rusqlite::params![sid, chooser_id, chosen_id, rank, ctype],
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn validate_logo_data_url(data_url: &str) -> Result<(), String> {
+    let trimmed = data_url.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let Some((header, b64_payload)) = trimmed.split_once(";base64,") else {
+        return Err("Format logo harus berupa data URL base64 PNG, JPEG, atau WebP.".to_string());
+    };
+    let mime = header.trim().to_ascii_lowercase();
+    if !matches!(
+        mime.as_str(),
+        "data:image/png" | "data:image/jpeg" | "data:image/jpg" | "data:image/webp"
+    ) {
+        return Err(
+            "Format logo tidak didukung. Hanya gambar PNG, JPEG, atau WebP yang diizinkan."
+                .to_string(),
+        );
+    }
+    let clean_b64: String = b64_payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean_b64.len() > (MAX_LOGO_BYTES * 4 / 3) + 16 {
+        return Err("Ukuran logo melebihi batas maksimal 512 KB.".to_string());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&clean_b64)
+        .map_err(|_| "Data base64 logo tidak valid atau rusak.".to_string())?;
+    if decoded.is_empty() {
+        return Err("Berkas logo kosong.".to_string());
+    }
+    if decoded.len() > MAX_LOGO_BYTES {
+        return Err(format!(
+            "Ukuran logo ({} KB) melebihi batas maksimal 512 KB.",
+            decoded.len().div_ceil(1024)
+        ));
+    }
+    let valid_magic = match mime.as_str() {
+        "data:image/png" => decoded.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "data:image/jpeg" | "data:image/jpg" => decoded.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "data:image/webp" => {
+            decoded.len() >= 12 && &decoded[..4] == b"RIFF" && &decoded[8..12] == b"WEBP"
+        }
+        _ => false,
+    };
+    if !valid_magic {
+        return Err("Isi biner logo tidak sesuai dengan format PNG, JPEG, atau WebP.".to_string());
+    }
+    Ok(())
+}
+
+pub fn open_demo_sandbox_conn(app_dir: &Path) -> Result<Connection, String> {
+    fs::create_dir_all(app_dir)
+        .map_err(|_| "Gagal menyiapkan direktori sandbox Mode Demo.".to_string())?;
+    let demo_path = DbPaths::demo_db_path(app_dir);
+    let conn = Connection::open(&demo_path)
+        .map_err(|err| format!("Gagal membuka database sandbox Mode Demo: {err}"))?;
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|err| format!("Gagal memulai skema sandbox Mode Demo: {err}"))?;
+    let schema_res = (|| -> Result<(), String> {
+        conn.execute_batch(INITIAL_SCHEMA_SQL)
+            .map_err(|err| format!("Gagal menginisialisasi skema sandbox Mode Demo: {err}"))?;
+        ensure_schema_columns(&conn)?;
+        Ok(())
+    })();
+    if let Err(err) = schema_res {
+        let _ = conn.execute_batch("ROLLBACK;");
+        return Err(err);
+    }
+    conn.execute_batch("COMMIT;").map_err(|err| {
+        let _ = conn.execute_batch("ROLLBACK;");
+        format!("Gagal menyelesaikan inisialisasi sandbox Mode Demo: {err}")
+    })?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|err| format!("Gagal mengaktifkan relasi sandbox Mode Demo: {err}"))?;
+    Ok(conn)
+}
+
 fn open_verified_encrypted_conn(db_path: &Path, hex_key: &str) -> Result<Connection, String> {
     let conn = Connection::open(db_path)
         .map_err(|err| format!("Gagal membuka berkas database terenkripsi: {err}"))?;
@@ -1073,6 +1288,7 @@ pub fn inspect_status_with_paths(conn_unlocked: bool, paths: &DbPaths) -> Result
             unlocked: false,
             needs_migration: false,
             has_legacy_pin: false,
+            is_demo_mode: false,
             school_name: String::new(),
             db_dir,
             app_version,
@@ -1088,6 +1304,7 @@ pub fn inspect_status_with_paths(conn_unlocked: bool, paths: &DbPaths) -> Result
             unlocked: false,
             needs_migration: true,
             has_legacy_pin: inspection.has_pin,
+            is_demo_mode: false,
             school_name: inspection.school_name,
             db_dir,
             app_version,
@@ -1101,6 +1318,7 @@ pub fn inspect_status_with_paths(conn_unlocked: bool, paths: &DbPaths) -> Result
         unlocked: conn_unlocked,
         needs_migration: false,
         has_legacy_pin: false,
+        is_demo_mode: false,
         school_name: String::new(),
         db_dir,
         app_version,
@@ -1471,12 +1689,14 @@ fn bind_json_params(
     Ok(())
 }
 
-const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 22] = [
+const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 25] = [
     (
         "school_settings",
         &[
             "id", "department_name", "school_name", "npsn", "education_level", "address",
-            "phone_email", "logo_base64", "principal_name", "principal_nip", "coordinator_name",
+            "phone_email", "logo_base64", "institution_header_line1", "institution_header_line2",
+            "school_phone", "school_email", "school_website", "logo_left_data_url",
+            "logo_right_data_url", "principal_name", "principal_nip", "coordinator_name",
             "counselor_name", "counselor_nip", "counselors_json", "pin_hash",
             "auto_lock_minutes", "letter_counter", "confirm_student_delete",
             "hide_sidebar_donation", "active_academic_year", "updated_at",
@@ -1510,9 +1730,16 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 22] = [
     (
         "sociometry_sessions",
         &[
-            "id", "academic_year", "class_name", "criteria_question", "max_choices",
-            "weighting_mode", "negative_enabled", "negative_criteria", "max_negative",
-            "choices_json", "synced_at", "created_at",
+            "id", "academic_year", "class_name", "title", "criterion", "criteria_question",
+            "max_choices", "session_date", "counselor_id", "weighting_mode", "negative_enabled",
+            "negative_criteria", "max_negative", "choices_json", "synced_at", "created_at",
+        ],
+    ),
+    (
+        "sociometry_choices",
+        &[
+            "id", "session_id", "chooser_student_id", "chosen_student_id",
+            "choice_rank", "choice_type",
         ],
     ),
     (
@@ -1655,6 +1882,21 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 22] = [
         "bk_class_assignments",
         &[
             "id", "counselor_id", "academic_year", "class_name", "created_at",
+        ],
+    ),
+    (
+        "alumni_tracer",
+        &[
+            "student_id", "status", "institution_name", "major_or_role",
+            "city", "relevance", "notes", "updated_at",
+        ],
+    ),
+    (
+        "spj_documents",
+        &[
+            "id", "doc_type", "doc_number", "doc_date", "school_name", "treasurer_name",
+            "treasurer_nip", "principal_name", "principal_nip", "package_description",
+            "amount_idr", "amount_words", "vendor_name", "notes", "created_at",
         ],
     ),
 ];

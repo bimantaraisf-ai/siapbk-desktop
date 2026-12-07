@@ -9,6 +9,7 @@ export interface DbStatus {
   initialized: boolean;
   encrypted: boolean;
   unlocked: boolean;
+  isDemoMode?: boolean;
   needsMigration: boolean;
   hasLegacyPin: boolean;
   schoolName: string;
@@ -18,12 +19,16 @@ export interface DbStatus {
 }
 
 const STORAGE_KEY = 'sigurubk_browser_db_v1';
+const DEMO_STORAGE_KEY = 'sigurubk_demo_sandbox_v1';
+let browserDemoActive = false;
+
 const ALL_TABLES = [
   'school_settings',
   'students',
   'akpd_questions',
   'akpd_responses',
   'sociometry_sessions',
+  'sociometry_choices',
   'other_assessments',
   'custom_instruments',
   'custom_instrument_items',
@@ -41,6 +46,8 @@ const ALL_TABLES = [
   'calendar_integrations',
   'bk_counselors',
   'bk_class_assignments',
+  'alumni_tracer',
+  'spj_documents',
 ] as const;
 
 type RowRecord = Record<string, unknown>;
@@ -180,6 +187,13 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       address: '',
       phone_email: '',
       logo_base64: '',
+      institution_header_line1: '',
+      institution_header_line2: '',
+      school_phone: '',
+      school_email: '',
+      school_website: '',
+      logo_left_data_url: '',
+      logo_right_data_url: '',
       principal_name: '',
       principal_nip: '',
       coordinator_name: '',
@@ -214,12 +228,23 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
   if (table === 'akpd_questions') return { package_key: '', grade_level: '', ...row };
   if (table === 'sociometry_sessions') {
     return {
+      title: '',
+      criterion: '',
+      session_date: ts.slice(0, 10),
+      counselor_id: null,
       created_at: ts,
       weighting_mode: 'equal',
       negative_enabled: 0,
       negative_criteria: '',
       max_negative: 1,
       synced_at: '',
+      ...row,
+    };
+  }
+  if (table === 'sociometry_choices') {
+    return {
+      choice_rank: 1,
+      choice_type: 'positive',
       ...row,
     };
   }
@@ -337,6 +362,31 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
   }
   if (table === 'bk_class_assignments') {
     return {
+      created_at: ts,
+      ...row,
+    };
+  }
+  if (table === 'alumni_tracer') {
+    return {
+      status: 'belum_terdata',
+      institution_name: '',
+      major_or_role: '',
+      city: '',
+      relevance: 'sesuai',
+      notes: '',
+      updated_at: ts,
+      ...row,
+    };
+  }
+  if (table === 'spj_documents') {
+    return {
+      doc_number: '',
+      treasurer_name: '',
+      treasurer_nip: '',
+      principal_name: '',
+      principal_nip: '',
+      vendor_name: '',
+      notes: '',
       created_at: ts,
       ...row,
     };
@@ -504,6 +554,7 @@ export function createBrowserLocalDb(storageKey = STORAGE_KEY): SqlExecutor {
           'custom_instrument_items',
           'bk_counselors',
           'bk_class_assignments',
+          'alumni_tracer',
         ]);
         let rowsAffected = 0;
         let lastInsertId = 0;
@@ -676,6 +727,10 @@ export function formatInvokeError(err: unknown, fallback: string): string {
   return fallback;
 }
 
+export function isBrowserDemoMode(): boolean {
+  return browserDemoActive;
+}
+
 export async function getDbStatus(): Promise<DbStatus> {
   if (isTauriRuntime()) {
     return invoke<DbStatus>('db_status');
@@ -684,13 +739,43 @@ export async function getDbStatus(): Promise<DbStatus> {
     initialized: true,
     encrypted: false,
     unlocked: true,
+    isDemoMode: browserDemoActive,
     needsMigration: false,
     hasLegacyPin: false,
     schoolName: '',
-    dbDir: 'Penyimpanan Peramban Web',
-    appVersion: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.1',
-    schemaVersion: 7,
+    dbDir: browserDemoActive ? 'Mode Demo Peramban Web' : 'Penyimpanan Peramban Web',
+    appVersion: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.5.3',
+    schemaVersion: 12,
   };
+}
+
+export async function enterDemoMode(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('demo_enter_mode');
+    return;
+  }
+  browserDemoActive = true;
+  dbPromise = null;
+}
+
+export async function resetDemoMode(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('demo_reset_data');
+    return;
+  }
+  if (typeof globalThis.localStorage !== 'undefined') {
+    globalThis.localStorage.removeItem(DEMO_STORAGE_KEY);
+  }
+  dbPromise = null;
+}
+
+export async function exitDemoMode(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('demo_exit_mode');
+    return;
+  }
+  browserDemoActive = false;
+  dbPromise = null;
 }
 
 export async function setupDbPin(pin: string): Promise<void> {
@@ -754,7 +839,7 @@ export async function getDb(): Promise<SqlExecutor> {
           },
         };
       }
-      return createBrowserLocalDb();
+      return createBrowserLocalDb(browserDemoActive ? DEMO_STORAGE_KEY : STORAGE_KEY);
     })();
   }
   return dbPromise;

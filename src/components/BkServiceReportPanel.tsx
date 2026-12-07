@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { FileDown, Printer } from 'lucide-react';
-import { Card, StatusBadge, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
+import { Card, Modal, StatusBadge, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
+import { PrintLetterhead } from './PrintLetterhead';
 import type { SqlExecutor } from '../db/client';
 import { getServiceActivityReport } from '../db/queries';
 import { aggregateServiceActivityReport } from '../lib/bkLogic';
@@ -41,6 +42,7 @@ export function BkServiceReportPanel({
   const [kendala, setKendala] = useState('');
   const [solusi, setSolusi] = useState('');
   const [targetOverrides, setTargetOverrides] = useState<Record<string, number>>({});
+  const [printOpen, setPrintOpen] = useState(false);
 
   const fallbackReport = useMemo(
     () =>
@@ -237,13 +239,17 @@ export function BkServiceReportPanel({
                 <option value="2027/2028">2027/2028</option>
               </select>
             )}
+            <button type="button" onClick={() => setPrintOpen(true)} className={btnSecondary}>
+              <Printer className="h-4 w-4" aria-hidden="true" />
+              <span>Pratinjau Cetak</span>
+            </button>
             <button type="button" onClick={() => void handleExport('docx')} className={btnSecondary}>
               <FileDown className="h-4 w-4" aria-hidden="true" />
               <span>.DOCX</span>
             </button>
             <button type="button" onClick={() => void handleExport('pdf')} className={btnPrimary}>
-              <Printer className="h-4 w-4" aria-hidden="true" />
-              <span>Cetak / .PDF</span>
+              <FileDown className="h-4 w-4" aria-hidden="true" />
+              <span>.PDF</span>
             </button>
           </div>
         </div>
@@ -305,6 +311,75 @@ export function BkServiceReportPanel({
           </div>
         </div>
       </Card>
+
+      <Modal
+        open={printOpen}
+        onClose={() => setPrintOpen(false)}
+        title="Pratinjau Cetak — Laporan Kegiatan Pelayanan BK"
+        maxWidthClass="max-w-4xl"
+      >
+        <div className="space-y-4">
+          <div className="flex justify-end print:hidden">
+            <button type="button" onClick={() => window.print()} className={btnPrimary}>
+              <Printer className="h-4 w-4" aria-hidden="true" />
+              <span>Cetak Langsung</span>
+            </button>
+          </div>
+          <article className="rounded-xl border border-[#CBD5E1] bg-white p-6 text-xs text-[#0F172A] print:border-0 print:p-0">
+            <PrintLetterhead settings={settings} compact />
+            <div className="mb-3 text-center">
+              <h1 className="text-sm font-bold uppercase underline">LAPORAN KEGIATAN PELAYANAN BIMBINGAN DAN KONSELING</h1>
+              <p className="text-[11px] text-[#475569]">Periode: {effectiveReport.periodLabel}</p>
+            </div>
+            <p className="mb-1.5 text-xs font-bold">A. Rekapitulasi 4 Bidang Layanan</p>
+            <table className="mb-4 w-full border-collapse border border-[#334155] text-[11px]">
+              <thead className="bg-[#F8FAFC]">
+                <tr>
+                  <th className="border border-[#334155] p-1.5 text-left">Bidang Layanan</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Target</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Realisasi</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Siswa (L/P/Total)</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Capaian</th>
+                </tr>
+              </thead>
+              <tbody>
+                {effectiveReport.byBidang.map((b) => (
+                  <tr key={b.key}>
+                    <td className="border border-[#334155] p-1.5 font-medium">{b.label}</td>
+                    <td className="border border-[#334155] p-1.5 text-right tabular-nums">{b.target}</td>
+                    <td className="border border-[#334155] p-1.5 text-right tabular-nums">{b.realisasi}</td>
+                    <td className="border border-[#334155] p-1.5 text-right tabular-nums">{b.siswaLaki}/{b.siswaPerempuan}/{b.siswaTotal}</td>
+                    <td className="border border-[#334155] p-1.5 text-right tabular-nums">{b.persentase}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="mb-1.5 text-xs font-bold">B. Rekapitulasi 4 Komponen Layanan</p>
+            <table className="w-full border-collapse border border-[#334155] text-[11px]">
+              <thead className="bg-[#F8FAFC]">
+                <tr>
+                  <th className="border border-[#334155] p-1.5 text-left">Komponen Layanan</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Target</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Realisasi</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Siswa (L/P/Total)</th>
+                  <th className="border border-[#334155] p-1.5 text-right">Capaian</th>
+                </tr>
+              </thead>
+              <tbody>
+                {effectiveReport.byKomponen.map((b) => (
+                  <tr key={b.key}>
+                    <td className="border border-[#334155] p-1.5 font-medium">{b.label}</td>
+                    <td className="border border-[#334155] p-1.5 text-right tabular-nums">{b.target}</td>
+                    <td className="border border-[#334155] p-1.5 text-right tabular-nums">{b.realisasi}</td>
+                    <td className="border border-[#334155] p-1.5 text-right tabular-nums">{b.siswaLaki}/{b.siswaPerempuan}/{b.siswaTotal}</td>
+                    <td className="border border-[#334155] p-1.5 text-right tabular-nums">{b.persentase}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </article>
+        </div>
+      </Modal>
     </div>
   );
 }

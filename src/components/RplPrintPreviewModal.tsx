@@ -1,5 +1,6 @@
 import { Printer } from 'lucide-react';
 import { Modal, btnPrimary, btnSecondary } from './ui';
+import { PrintLetterhead } from './PrintLetterhead';
 import { parseDimensiProfilLulusan } from '../lib/bkLogic';
 import { DIMENSI_PROFIL_LULUSAN, type RplDocument, type SchoolSettings } from '../types/models';
 
@@ -42,13 +43,12 @@ export function RplPrintPreviewModal({
         </div>
 
         <article className="rounded-xl border border-[#CBD5E1] bg-white p-6 text-[#0F172A] shadow-xs print:border-0 print:p-0 print:shadow-none">
+          <PrintLetterhead settings={settings} compact />
           <div className="text-center">
             <p className="text-sm font-bold uppercase tracking-wide">
               RENCANA PELAKSANAAN LAYANAN BIMBINGAN KONSELING
             </p>
-            <p className="text-xs font-bold uppercase">PENDEKATAN DEEP LEARNING</p>
-            <p className="text-xs font-bold uppercase">{satuan}</p>
-            <p className="text-xs font-bold uppercase">TAHUN PELAJARAN {rpl.academic_year}</p>
+            <p className="text-xs font-bold uppercase">PENDEKATAN DEEP LEARNING • TA {rpl.academic_year}</p>
           </div>
 
           <div className="mt-4 grid grid-cols-1 gap-1 border-b border-[#0F172A] pb-3 text-xs sm:grid-cols-2">

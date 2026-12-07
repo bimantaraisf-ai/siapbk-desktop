@@ -23,18 +23,24 @@ mod commands {
         restore_backup_archive_checked,
     };
     use crate::bk_admin::{
-        AssignClassCounselorInput, BkCaseDocument, BkClassAssignment, BkCounselor,
-        BkEvaluationEntry, BkJournalEntry, BulkPromotionInput, BulkPromotionResult,
-        ClassAssignmentMatrixRow, DapodikStudentUpsertRow, DapodikUpsertResult,
-        MarkRplRealizedInput, PrincipalDashboardFilter, PrincipalDashboardSummary,
+        AlumniTracerRow, AlumniTracerSummary, AssignClassCounselorInput, BkCaseDocument,
+        BkClassAssignment, BkCounselor, BkEvaluationEntry, BkJournalEntry, BulkPromotionInput,
+        BulkPromotionResult, ClassAssignmentMatrixRow, CreateSociometrySessionV2Input,
+        DapodikStudentUpsertRow, DapodikUpsertResult, MarkRplRealizedInput,
+        PrincipalDashboardFilter, PrincipalDashboardSummary, SaveAlumniTracerInput,
         SaveBkCaseDocumentInput, SaveBkCaseDocumentResult, SaveBkCounselorInput,
-        SaveBkEvaluationInput, ServiceActivityReport, assign_class_counselor,
-        delete_bk_case_document, get_class_assignment_matrix, get_principal_dashboard_summary,
-        get_service_activity_report, list_bk_case_documents, list_bk_class_assignments,
-        list_bk_counselors, mark_rpl_realized_and_sync_journal, next_case_document_number,
-        promote_and_graduate_students, save_bk_case_document, save_bk_counselor,
-        save_bk_evaluation, set_bk_counselor_active, smart_upsert_students_dapodik,
-        sync_counseling_to_journal,
+        SaveBkEvaluationInput, SaveSchoolLetterheadInput, SaveSociometryChoicesV2Input,
+        SaveSpjDocumentInput, ServiceActivityReport, SociometryAnalysisResult, SpjDocument,
+        assign_class_counselor, create_sociometry_session_v2, delete_bk_case_document,
+        delete_spj_document, enter_demo_mode, exit_demo_mode, get_alumni_tracer_summary,
+        get_class_assignment_matrix, get_principal_dashboard_summary,
+        get_service_activity_report, get_sociometry_analysis, list_alumni_tracer,
+        list_bk_case_documents, list_bk_class_assignments, list_bk_counselors,
+        list_spj_documents, mark_rpl_realized_and_sync_journal, next_case_document_number,
+        promote_and_graduate_students, reset_demo_mode, save_alumni_tracer,
+        save_bk_case_document, save_bk_counselor, save_bk_evaluation, save_school_letterhead,
+        save_sociometry_choices_v2, save_spj_document, set_bk_counselor_active,
+        smart_upsert_students_dapodik, sync_counseling_to_journal,
     };
     use crate::calendar::{
         CalendarIntegrationStatus, CalendarScheduleItem, CalendarState, CalendarSyncResult,
@@ -108,7 +114,13 @@ mod commands {
     pub fn db_status(app: AppHandle, state: State<'_, DbState>) -> Result<DbStatusResponse, String> {
         let paths = resolve_db_paths(&app)?;
         let guard = state.lock_conn()?;
-        inspect_status_with_paths(guard.is_some(), &paths)
+        let is_demo = state.is_demo_mode();
+        let mut resp = inspect_status_with_paths(guard.is_some(), &paths)?;
+        resp.is_demo_mode = is_demo;
+        if is_demo {
+            resp.unlocked = guard.is_some();
+        }
+        Ok(resp)
     }
 
     #[tauri::command]
@@ -117,6 +129,9 @@ mod commands {
         state: State<'_, DbState>,
         pin: String,
     ) -> Result<(), String> {
+        if state.is_demo_mode() {
+            return Err("Keluar dari Mode Demo terlebih dahulu sebelum mengatur PIN brankas asli.".to_string());
+        }
         let pin = Zeroizing::new(pin);
         let paths = resolve_db_paths(&app)?;
         let mut guard = state.lock_conn()?;
@@ -125,6 +140,9 @@ mod commands {
 
     #[tauri::command]
     pub fn db_unlock(app: AppHandle, state: State<'_, DbState>, pin: String) -> Result<(), String> {
+        if state.is_demo_mode() {
+            return Err("Keluar dari Mode Demo terlebih dahulu sebelum membuka brankas asli.".to_string());
+        }
         let pin = Zeroizing::new(pin);
         let paths = resolve_db_paths(&app)?;
         let mut guard = state.lock_conn()?;
@@ -138,6 +156,7 @@ mod commands {
     ) -> Result<(), String> {
         let mut guard = state.lock_conn()?;
         lock_slot(&mut guard);
+        state.set_demo_mode(false);
         if let Ok(app_dir) = resolve_app_data_dir(&app) {
             let _ = fs::remove_file(restore_staging_path(&app_dir));
         }
@@ -146,6 +165,9 @@ mod commands {
 
     #[tauri::command]
     pub fn db_reset_vault(app: AppHandle, state: State<'_, DbState>) -> Result<(), String> {
+        if state.is_demo_mode() {
+            return Err("Reset brankas dinonaktifkan saat Mode Demo aktif.".to_string());
+        }
         let paths = resolve_db_paths(&app)?;
         let mut guard = state.lock_conn()?;
         reset_vault_with_paths(&mut guard, &paths)
@@ -174,6 +196,9 @@ mod commands {
         current_pin: String,
         new_pin: String,
     ) -> Result<(), String> {
+        if state.is_demo_mode() {
+            return Err("Ubah PIN brankas dinonaktifkan selama Mode Demo aktif.".to_string());
+        }
         let current_pin = Zeroizing::new(current_pin);
         let new_pin = Zeroizing::new(new_pin);
         let paths = resolve_db_paths(&app)?;
@@ -219,7 +244,7 @@ mod commands {
                     || kw.eq_ignore_ascii_case("DELETE")
                     || kw.eq_ignore_ascii_case("REPLACE")
             });
-        if mutates && res.rows_affected > 0 {
+        if mutates && res.rows_affected > 0 && !state.is_demo_mode() {
             gdrive_state.mark_dirty();
         }
         Ok(res)
@@ -231,6 +256,9 @@ mod commands {
         gdrive_state: State<'_, GdriveState>,
         snapshot: JsonValue,
     ) -> Result<(), String> {
+        if state.is_demo_mode() {
+            return Err("Pemulihan snapshot dinonaktifkan selama Mode Demo aktif.".to_string());
+        }
         let guard = state.lock_conn()?;
         let conn = guard
             .as_ref()
@@ -246,6 +274,9 @@ mod commands {
         state: State<'_, DbState>,
         target_path: String,
     ) -> Result<BackupManifest, String> {
+        if state.is_demo_mode() {
+            return Err("Ekspor cadangan brankas dinonaktifkan saat Mode Demo aktif.".to_string());
+        }
         if target_path.trim().is_empty() {
             return Err("Lokasi berkas cadangan tidak valid.".to_string());
         }
@@ -275,6 +306,9 @@ mod commands {
         pin: String,
         cleanup_after: Option<bool>,
     ) -> Result<BackupManifest, String> {
+        if state.is_demo_mode() {
+            return Err("Pemulihan cadangan brankas dinonaktifkan saat Mode Demo aktif.".to_string());
+        }
         let pin = Zeroizing::new(pin);
         let trimmed = archive_path.trim();
         if trimmed.is_empty() {
@@ -362,6 +396,9 @@ mod commands {
         db_state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
     ) -> Result<GdriveStatus, String> {
+        if db_state.is_demo_mode() {
+            return Err("Mode Demo aktif: cadangan Google Drive dinonaktifkan agar data asli sekolah tidak tertimpa.".to_string());
+        }
         let paths = resolve_db_paths(&app)?;
         let app_dir = resolve_app_data_dir(&app)?;
         let status = run_google_drive_backup(
@@ -426,7 +463,7 @@ mod commands {
         let stop_cb: StopCallback = Arc::new(move || {
             let _ = app.emit("lan-server-stopped", true);
         });
-        lan_state.start_session(input, db_state.shared_conn(), Some(cb), Some(stop_cb))
+        lan_state.start_session_when_unlocked(&db_state, input, Some(cb), Some(stop_cb))
     }
 
     #[tauri::command]
@@ -463,6 +500,9 @@ mod commands {
         state: State<'_, DbState>,
     ) -> Result<Vec<DiscoveredSyncHost>, String> {
         ensure_db_unlocked(&state)?;
+        if state.is_demo_mode() {
+            return Err("Mode Demo aktif: pemindaian sinkronisasi LAN Wi-Fi dinonaktifkan sementara.".to_string());
+        }
         tauri::async_runtime::spawn_blocking(discover_sync_hosts)
             .await
             .map_err(|_| "Gagal menjalankan pemindaian perangkat Wi-Fi.".to_string())?
@@ -812,6 +852,136 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn demo_enter_mode(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        lan_state: State<'_, LanServerState>,
+    ) -> Result<(), String> {
+        let app_dir = resolve_app_data_dir(&app)?;
+        enter_demo_mode(&app_dir, &state, &lan_state)
+    }
+
+    #[tauri::command]
+    pub fn demo_reset_data(state: State<'_, DbState>) -> Result<(), String> {
+        reset_demo_mode(&state)
+    }
+
+    #[tauri::command]
+    pub fn demo_exit_mode(
+        state: State<'_, DbState>,
+        lan_state: State<'_, LanServerState>,
+    ) -> Result<(), String> {
+        exit_demo_mode(&state, &lan_state)
+    }
+
+    #[tauri::command]
+    pub fn bk_save_school_letterhead(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: SaveSchoolLetterheadInput,
+    ) -> Result<(), String> {
+        save_school_letterhead(&state, input)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn bk_create_sociometry_session_v2(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: CreateSociometrySessionV2Input,
+    ) -> Result<i64, String> {
+        let id = create_sociometry_session_v2(&state, input)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(id)
+    }
+
+    #[tauri::command]
+    pub fn bk_save_sociometry_choices_v2(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: SaveSociometryChoicesV2Input,
+    ) -> Result<(), String> {
+        save_sociometry_choices_v2(&state, input)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn bk_get_sociometry_analysis(
+        state: State<'_, DbState>,
+        session_id: i64,
+    ) -> Result<SociometryAnalysisResult, String> {
+        get_sociometry_analysis(&state, session_id)
+    }
+
+    #[tauri::command]
+    pub fn bk_list_alumni_tracer(
+        state: State<'_, DbState>,
+        graduation_year: Option<String>,
+    ) -> Result<Vec<AlumniTracerRow>, String> {
+        list_alumni_tracer(&state, graduation_year)
+    }
+
+    #[tauri::command]
+    pub fn bk_get_alumni_tracer_summary(
+        state: State<'_, DbState>,
+        graduation_year: Option<String>,
+    ) -> Result<AlumniTracerSummary, String> {
+        get_alumni_tracer_summary(&state, graduation_year)
+    }
+
+    #[tauri::command]
+    pub fn bk_save_alumni_tracer(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: SaveAlumniTracerInput,
+    ) -> Result<AlumniTracerRow, String> {
+        let res = save_alumni_tracer(&state, input)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn bk_list_spj_documents(state: State<'_, DbState>) -> Result<Vec<SpjDocument>, String> {
+        list_spj_documents(&state)
+    }
+
+    #[tauri::command]
+    pub fn bk_save_spj_document(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: SaveSpjDocumentInput,
+    ) -> Result<SpjDocument, String> {
+        let res = save_spj_document(&state, input)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn bk_delete_spj_document(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        id: i64,
+    ) -> Result<(), String> {
+        delete_spj_document(&state, id)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
     pub fn students_promote_and_graduate(
         state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
@@ -1051,8 +1221,11 @@ pub fn run() {
                     if !prefs.auto_backup_enabled || !gdrive.has_saved_token(&app_dir) {
                         continue;
                     }
-                    let db_unlocked = bg_app
-                        .state::<db::DbState>()
+                    let db_state = bg_app.state::<db::DbState>();
+                    if db_state.is_demo_mode() {
+                        continue;
+                    }
+                    let db_unlocked = db_state
                         .lock_conn()
                         .map(|g| g.is_some())
                         .unwrap_or(false);
@@ -1122,6 +1295,19 @@ pub fn run() {
             commands::bk_get_class_assignment_matrix,
             commands::bk_assign_class_counselor,
             commands::bk_get_principal_dashboard_summary,
+            commands::demo_enter_mode,
+            commands::demo_reset_data,
+            commands::demo_exit_mode,
+            commands::bk_save_school_letterhead,
+            commands::bk_create_sociometry_session_v2,
+            commands::bk_save_sociometry_choices_v2,
+            commands::bk_get_sociometry_analysis,
+            commands::bk_list_alumni_tracer,
+            commands::bk_get_alumni_tracer_summary,
+            commands::bk_save_alumni_tracer,
+            commands::bk_list_spj_documents,
+            commands::bk_save_spj_document,
+            commands::bk_delete_spj_document,
             commands::students_promote_and_graduate,
             commands::students_upsert_dapodik,
             commands::calendar_list_unified_events,
@@ -1176,8 +1362,11 @@ pub fn run() {
                 {
                     return None;
                 }
-                let unlocked = app_handle
-                    .state::<db::DbState>()
+                let db_state = app_handle.state::<db::DbState>();
+                if db_state.is_demo_mode() {
+                    return None;
+                }
+                let unlocked = db_state
                     .lock_conn()
                     .map(|g| g.is_some())
                     .unwrap_or(false);

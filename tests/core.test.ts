@@ -46,25 +46,31 @@ import {
   normalizeAkpdJenjang,
 } from '../src/data/bkInstruments.ts';
 import { createBrowserLocalDb, formatInvokeError, type SqlExecutor } from '../src/lib/db.ts';
+import { toTerbilangRupiah } from '../src/lib/terbilang.ts';
 import {
   archiveCohortStudents,
   assignClassCounselor,
   buildDapodikImportPreview,
   createGeneratedLetter,
   createSociometrySession,
+  createSociometrySessionV2,
   createStudentInboxItem,
+  deleteSpjDocument,
   deleteStudent,
   deleteBkCaseDocument,
   exportAllTables,
+  getAlumniTracerSummary,
   getClassAssignmentMatrix,
   getPrincipalDashboardSummary,
   getSchoolSettings,
   getServiceActivityReport,
+  getSociometryAnalysis,
   getStudent360Detail,
   importStudentInboxBatch,
   importStudentsBatch,
   listAkpdQuestions,
   listAkpdResponses,
+  listAlumniTracer,
   listBehaviorLogs,
   listBkCaseDocuments,
   listBkClassAssignments,
@@ -79,6 +85,7 @@ import {
   listHomeVisits,
   listRplDocuments,
   listSociometrySessions,
+  listSpjDocuments,
   listStudentInbox,
   listStudents,
   markRplRealizedAndSyncJournal,
@@ -86,6 +93,7 @@ import {
   promoteAndGraduateStudents,
   restoreAllTables,
   saveAkpdResponse,
+  saveAlumniTracer,
   saveBehaviorLog,
   saveBkCaseDocument,
   saveBkCounselor,
@@ -96,6 +104,9 @@ import {
   saveHomeVisit,
   saveOtherAssessment,
   saveRplDocument,
+  saveSchoolLetterhead,
+  saveSociometryChoicesV2,
+  saveSpjDocument,
   saveStudent,
   setBkCounselorActive,
   syncCounselingToJournal,
@@ -649,10 +660,13 @@ test('Fondasi SQLite + Modul 1-4 end-to-end verification (SQLite)', async () => 
     const tables = await db.select<{ name: string }[]>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
     );
-    assert.equal(tables.length, 22);
+    assert.equal(tables.length, 25);
     assert.ok(tables.some((t) => t.name === 'bk_case_documents'));
     assert.ok(tables.some((t) => t.name === 'bk_counselors'));
     assert.ok(tables.some((t) => t.name === 'bk_class_assignments'));
+    assert.ok(tables.some((t) => t.name === 'sociometry_choices'));
+    assert.ok(tables.some((t) => t.name === 'alumni_tracer'));
+    assert.ok(tables.some((t) => t.name === 'spj_documents'));
     await runEndToEndVerification(db);
   } finally {
     raw.close();
@@ -2919,4 +2933,181 @@ test('Multi-counselor, rombel asuh & dasbor kepala sekolah menjaga konsistensi d
   await setBkCounselorActive(db, guru2.id, false);
   const activeOnly = await listBkCounselors(db, false);
   assert.equal(activeOnly.length, 1);
+});
+
+test('Tahap 4 Komersialisasi: Terbilang, Kop Surat, Sosiometri v2, Tracer Study, & SPJ BOS', async () => {
+  assert.equal(toTerbilangRupiah(0), 'Nol Rupiah');
+  assert.equal(toTerbilangRupiah(1500000), 'Satu Juta Lima Ratus Ribu Rupiah');
+
+  const db = createBrowserLocalDb('test_tahap4_stage4_v1');
+  await seedDatabase(db);
+
+  const validPng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  await assert.rejects(
+    () =>
+      saveSchoolLetterhead(db, {
+        departmentName: 'DISDIK',
+        schoolName: 'SMA Uji',
+        npsn: '123',
+        educationLevel: 'SMA',
+        address: 'Jl Uji',
+        phoneEmail: '',
+        logoBase64: '',
+        institutionHeaderLine1: 'PEMPROV',
+        institutionHeaderLine2: 'DISDIK',
+        schoolPhone: '',
+        schoolEmail: '',
+        schoolWebsite: '',
+        logoLeftDataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+        logoRightDataUrl: '',
+        principalName: '',
+        principalNip: '',
+        coordinatorName: '',
+        counselorName: '',
+        counselorNip: '',
+      }),
+    /PNG, JPEG, atau WebP/,
+  );
+
+  await saveSchoolLetterhead(db, {
+    departmentName: 'DISDIK',
+    schoolName: 'SMA Negeri 1 Nusantara',
+    npsn: '20532100',
+    educationLevel: 'SMA',
+    address: 'Jl. Pendidikan No. 45',
+    phoneEmail: '',
+    logoBase64: '',
+    institutionHeaderLine1: 'PEMPROV JATIM',
+    institutionHeaderLine2: 'DINAS PENDIDIKAN',
+    schoolPhone: '031-555',
+    schoolEmail: 'bk@sman1.sch.id',
+    schoolWebsite: 'https://sman1.sch.id',
+    logoLeftDataUrl: validPng,
+    logoRightDataUrl: validPng,
+    principalName: 'Drs. Kepala',
+    principalNip: '1968',
+    coordinatorName: 'Dra. Koord',
+    counselorName: 'Ani S.Pd',
+    counselorNip: '1990',
+  });
+  const cfg = await getSchoolSettings(db);
+  assert.equal(cfg.institution_header_line1, 'PEMPROV JATIM');
+
+  const s1 = await saveStudent(db, {
+    nisn: '4001',
+    full_name: 'Siswa Star',
+    gender: 'P',
+    class_name: 'X-A',
+    grade_level: '10',
+    birth_place_date: '',
+    address: '',
+    parent_name: '',
+    parent_phone: '',
+    family_condition: '',
+    is_kip: 0,
+    risk_flag: 0,
+    status: 'active',
+  });
+  const s2 = await saveStudent(db, {
+    nisn: '4002',
+    full_name: 'Siswa Partner',
+    gender: 'L',
+    class_name: 'X-A',
+    grade_level: '10',
+    birth_place_date: '',
+    address: '',
+    parent_name: '',
+    parent_phone: '',
+    family_condition: '',
+    is_kip: 0,
+    risk_flag: 0,
+    status: 'active',
+  });
+  const s3 = await saveStudent(db, {
+    nisn: '4003',
+    full_name: 'Siswa Isolate',
+    gender: 'L',
+    class_name: 'X-A',
+    grade_level: '10',
+    birth_place_date: '',
+    address: '',
+    parent_name: '',
+    parent_phone: '',
+    family_condition: '',
+    is_kip: 0,
+    risk_flag: 0,
+    status: 'active',
+  });
+
+  const socId = await createSociometrySessionV2(db, {
+    academicYear: '2026/2027',
+    className: 'X-A',
+    title: 'Sosiometri Belajar',
+    criterion: 'Teman Belajar',
+    maxChoices: 2,
+  });
+  await saveSociometryChoicesV2(db, {
+    sessionId: socId,
+    entries: [
+      { chooserStudentId: s1, positiveChosenIds: [s2] },
+      { chooserStudentId: s2, positiveChosenIds: [s1] },
+    ],
+  });
+  const analysis = await getSociometryAnalysis(db, socId);
+  assert.equal(analysis.mutualPairs.length, 1);
+  assert.equal(analysis.isolates.length, 1);
+  assert.equal(analysis.isolates[0].studentId, s3);
+
+  const al1 = await saveStudent(db, {
+    nisn: '5001',
+    full_name: 'Alumni Kuliah',
+    gender: 'P',
+    class_name: 'XII-A',
+    grade_level: '12',
+    cohort_year: '2023',
+    graduation_year: '2026',
+    birth_place_date: '',
+    address: '',
+    parent_name: '',
+    parent_phone: '',
+    family_condition: '',
+    is_kip: 0,
+    risk_flag: 0,
+    status: 'alumni',
+  });
+  await saveAlumniTracer(db, {
+    studentId: String(al1),
+    status: 'kuliah',
+    institutionName: 'UGM',
+    majorOrRole: 'Psikologi',
+    city: 'Yogyakarta',
+    relevance: 'sesuai',
+    notes: '',
+  });
+  const tracerRows = await listAlumniTracer(db, '2026');
+  assert.equal(tracerRows.length, 1);
+  assert.equal(tracerRows[0].status, 'kuliah');
+  const tracerSum = await getAlumniTracerSummary(db, '2026');
+  assert.equal(tracerSum.kuliahCount, 1);
+  assert.equal(tracerSum.kuliahPct, 100);
+
+  const spj = await saveSpjDocument(db, {
+    docType: 'kuitansi',
+    docNumber: '',
+    docDate: '2026-10-12',
+    schoolName: 'SMA Negeri 1 Nusantara',
+    treasurerName: 'Bendahara',
+    treasurerNip: '1980',
+    principalName: 'Kepala',
+    principalNip: '1970',
+    packageDescription: 'Lisensi Tahunan SI Guru BK',
+    amountIdr: 1500000,
+    vendorName: 'CV Mitra',
+    notes: 'RKAS',
+  });
+  assert.equal(spj.amountWords, 'Satu Juta Lima Ratus Ribu Rupiah');
+  assert.equal((await listSpjDocuments(db)).length, 1);
+  await deleteSpjDocument(db, spj.id);
+  assert.equal((await listSpjDocuments(db)).length, 0);
 });

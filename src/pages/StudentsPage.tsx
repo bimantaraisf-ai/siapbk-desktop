@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
+  Briefcase,
   Copy,
   Download,
   Eye,
@@ -9,6 +10,7 @@ import {
   MessageCircle,
   Pencil,
   Plus,
+  Printer,
   RotateCcw,
   Search,
   Trash2,
@@ -16,6 +18,7 @@ import {
   Users,
   Wifi,
 } from 'lucide-react';
+import { PrintLetterhead } from '../components/PrintLetterhead';
 import type { LanSessionStatus } from '../components/LanQrModal';
 import {
   DapodikImportPreviewModal,
@@ -43,8 +46,11 @@ import {
   archiveCohortStudents,
   buildDapodikImportPreview,
   deleteStudent,
+  getAlumniTracerSummary,
   getStudent360Detail,
+  listAlumniTracer,
   promoteAndGraduateStudents,
+  saveAlumniTracer,
   saveStudent,
   updateConfirmStudentDeletePref,
   updateStudentInterventionStatus,
@@ -66,6 +72,9 @@ import type { DapodikParsePreviewResult } from '../lib/excel';
 import { openExternalUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import type {
   AkpdQuestionRow,
+  AlumniTracerRow,
+  AlumniTracerStatus,
+  AlumniTracerSummary,
   EarlyWarningItem,
   NavKey,
   SchoolSettings,
@@ -109,6 +118,7 @@ export function StudentsPage({
   students,
   questions,
   academicYear,
+  isDemoMode = false,
   onChangeAcademicYear,
   warnings,
   lanStatus,
@@ -124,6 +134,7 @@ export function StudentsPage({
   students: Student[];
   questions: AkpdQuestionRow[];
   academicYear: string;
+  isDemoMode?: boolean;
   onChangeAcademicYear?: (year: string) => Promise<void>;
   warnings: EarlyWarningItem[];
   lanStatus: LanSessionStatus;
@@ -208,6 +219,67 @@ export function StudentsPage({
     }
     return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
   }, [viewStudents, cohortView]);
+
+  const [tracerRows, setTracerRows] = useState<AlumniTracerRow[]>([]);
+  const [tracerSummary, setTracerSummary] = useState<AlumniTracerSummary | null>(null);
+  const [editingTracer, setEditingTracer] = useState<AlumniTracerRow | null>(null);
+  const [tracerPrintOpen, setTracerPrintOpen] = useState(false);
+  const [savingTracer, setSavingTracer] = useState(false);
+
+  const alumniYearFilter = cohortView === 'history' && cohortFilter !== 'ALL' ? cohortFilter : null;
+
+  useEffect(() => {
+    if (cohortView !== 'history') return;
+    let cancelled = false;
+    Promise.all([
+      listAlumniTracer(db, alumniYearFilter),
+      getAlumniTracerSummary(db, alumniYearFilter),
+    ])
+      .then(([rows, sum]) => {
+        if (!cancelled) {
+          setTracerRows(rows);
+          setTracerSummary(sum);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [db, cohortView, alumniYearFilter, students]);
+
+  const tracerMap = useMemo(
+    () => new Map(tracerRows.map((t) => [t.studentId, t])),
+    [tracerRows],
+  );
+
+  async function handleSaveTracerSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingTracer) return;
+    setSavingTracer(true);
+    try {
+      await saveAlumniTracer(db, {
+        studentId: editingTracer.studentId,
+        status: editingTracer.status,
+        institutionName: editingTracer.institutionName,
+        majorOrRole: editingTracer.majorOrRole,
+        city: editingTracer.city,
+        relevance: editingTracer.relevance,
+        notes: editingTracer.notes,
+      });
+      const [rows, sum] = await Promise.all([
+        listAlumniTracer(db, alumniYearFilter),
+        getAlumniTracerSummary(db, alumniYearFilter),
+      ]);
+      setTracerRows(rows);
+      setTracerSummary(sum);
+      setEditingTracer(null);
+      notify('success', `Tracer Study ${editingTracer.fullName} berhasil disimpan.`);
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal menyimpan data Tracer Study.'));
+    } finally {
+      setSavingTracer(false);
+    }
+  }
 
   const classes = useMemo(
     () =>
@@ -467,7 +539,17 @@ export function StudentsPage({
         subtitle="Modul 2 — Manajemen per Angkatan, Riwayat Alumni, Impor Dapodik/Excel, Laporan Siswa, & Sinkronisasi Wi-Fi."
         actions={
           <>
-            <button type="button" onClick={() => setWifiSyncOpen(true)} className={btnSecondary}>
+            <button
+              type="button"
+              onClick={() => {
+                if (isDemoMode) {
+                  notify('info', 'Mode Demo aktif: sinkronisasi Wi-Fi dinonaktifkan sementara.');
+                  return;
+                }
+                setWifiSyncOpen(true);
+              }}
+              className={btnSecondary}
+            >
               <Wifi className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
               <span>Sinkronisasi Wi-Fi</span>
               {lanStatus.running && lanStatus.assessmentType === 'SYNC' && (
@@ -587,25 +669,78 @@ export function StudentsPage({
         )}
       </div>
 
-      {/* Ringkasan Tahun Lulus di Tab Alumni */}
-      {cohortView === 'history' && cohortStats.length > 0 && (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          {cohortStats.map(([yr, cnt]) => (
-            <Card key={yr} className="flex items-center justify-between gap-3 p-3.5">
-              <div>
-                <p className="text-xs font-medium text-[#64748B]">Arsip Alumni</p>
-                <p className="text-base font-bold text-[#0F172A]">Tahun Lulus {yr}</p>
-                <p className="text-xs text-[#475569]">{cnt} alumni (riwayat layanan utuh)</p>
+      {/* Ringkasan Tahun Lulus & Tracer Study Lulusan di Tab Alumni */}
+      {cohortView === 'history' && (
+        <div className="space-y-4">
+          {tracerSummary && (
+            <Card className="p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A]">
+                    Rekapitulasi Tracer Study Lulusan {alumniYearFilter ? `Tahun Lulus ${alumniYearFilter}` : '(Semua Angkatan Alumni)'}
+                  </h2>
+                  <p className="text-xs text-[#64748B]">
+                    Terdata {tracerSummary.trackedCount} dari {tracerSummary.totalAlumni} alumni.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTracerPrintOpen(true)}
+                  className={btnPrimary}
+                >
+                  <Printer className="h-4 w-4" aria-hidden="true" />
+                  <span>Cetak Laporan Tracer Study</span>
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setCohortFilter((prev) => (prev === yr ? 'ALL' : yr))}
-                className={cohortFilter === yr ? btnPrimary : btnSecondary}
-              >
-                {cohortFilter === yr ? 'Semua' : 'Lihat'}
-              </button>
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-5">
+                <div className="rounded-lg border border-teal-200 bg-teal-50/70 p-2.5">
+                  <p className="text-[11px] font-medium text-[#0F766E]">Kuliah</p>
+                  <p className="text-base font-bold text-[#0F172A] tabular-nums">{tracerSummary.kuliahPct}%</p>
+                  <p className="text-[11px] text-[#475569] tabular-nums">{tracerSummary.kuliahCount} alumni</p>
+                </div>
+                <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-2.5">
+                  <p className="text-[11px] font-medium text-blue-800">Bekerja</p>
+                  <p className="text-base font-bold text-[#0F172A] tabular-nums">{tracerSummary.bekerjaPct}%</p>
+                  <p className="text-[11px] text-[#475569] tabular-nums">{tracerSummary.bekerjaCount} alumni</p>
+                </div>
+                <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-2.5">
+                  <p className="text-[11px] font-medium text-amber-800">Wirausaha</p>
+                  <p className="text-base font-bold text-[#0F172A] tabular-nums">{tracerSummary.wirausahaPct}%</p>
+                  <p className="text-[11px] text-[#475569] tabular-nums">{tracerSummary.wirausahaCount} alumni</p>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-[#F8FAFC] p-2.5">
+                  <p className="text-[11px] font-medium text-[#334155]">Kursus / Lainnya</p>
+                  <p className="text-base font-bold text-[#0F172A] tabular-nums">{tracerSummary.kursusPct}%</p>
+                  <p className="text-[11px] text-[#475569] tabular-nums">{tracerSummary.kursusCount} alumni</p>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+                  <p className="text-[11px] font-medium text-[#64748B]">Belum Terdata</p>
+                  <p className="text-base font-bold text-[#0F172A] tabular-nums">{tracerSummary.belumTerdataPct}%</p>
+                  <p className="text-[11px] text-[#475569] tabular-nums">{tracerSummary.belumTerdataCount} alumni</p>
+                </div>
+              </div>
             </Card>
-          ))}
+          )}
+          {cohortStats.length > 0 && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {cohortStats.map(([yr, cnt]) => (
+                <Card key={yr} className="flex items-center justify-between gap-3 p-3.5">
+                  <div>
+                    <p className="text-xs font-medium text-[#64748B]">Arsip Alumni</p>
+                    <p className="text-base font-bold text-[#0F172A]">Tahun Lulus {yr}</p>
+                    <p className="text-xs text-[#475569]">{cnt} alumni (riwayat layanan utuh)</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCohortFilter((prev) => (prev === yr ? 'ALL' : yr))}
+                    className={cohortFilter === yr ? btnPrimary : btnSecondary}
+                  >
+                    {cohortFilter === yr ? 'Semua' : 'Lihat'}
+                  </button>
+                </Card>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -785,6 +920,14 @@ export function StudentsPage({
                             </StatusBadge>
                           ))}
                         </div>
+                        {cohortView === 'history' && (
+                          <p className="mt-1 text-[11px] font-medium text-[#0F766E]">
+                            Tracer: {tracerMap.get(String(s.id))?.status ?? 'belum_terdata'}
+                            {tracerMap.get(String(s.id))?.institutionName
+                              ? ` — ${tracerMap.get(String(s.id))?.institutionName}`
+                              : ''}
+                          </p>
+                        )}
                         {warn && (
                           <p className="mt-1 max-w-xs text-[11px] text-[#B91C1C]">
                             {warn.reasons[0]}
@@ -793,6 +936,35 @@ export function StudentsPage({
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex justify-end gap-1.5">
+                          {cohortView === 'history' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const cur = tracerMap.get(String(s.id));
+                                setEditingTracer(
+                                  cur ?? {
+                                    studentId: String(s.id),
+                                    fullName: s.full_name,
+                                    nisn: s.nisn,
+                                    className: s.class_name,
+                                    graduationYear: resolveStudentGradYear(s),
+                                    status: 'kuliah',
+                                    institutionName: '',
+                                    majorOrRole: '',
+                                    city: '',
+                                    relevance: 'sesuai',
+                                    notes: '',
+                                    updatedAt: '',
+                                  },
+                                );
+                              }}
+                              className={`${btnSecondary} px-2.5 py-1.5 text-xs text-[#0F766E]`}
+                              title="Isi / Edit Data Tracer Study"
+                            >
+                              <Briefcase className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Tracer</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => void openProfile360(s.id)}
@@ -1251,7 +1423,7 @@ export function StudentsPage({
 
       {/* Modal Sinkronisasi Wi-Fi Antar-Perangkat */}
       <WifiSyncModal
-        open={wifiSyncOpen}
+        open={wifiSyncOpen && !isDemoMode}
         onClose={() => setWifiSyncOpen(false)}
         db={db}
         schoolName={settings.school_name}
@@ -1261,6 +1433,172 @@ export function StudentsPage({
         onReload={onReload}
         notify={notify}
       />
+
+      {/* Modal Input / Edit Tracer Study Alumni */}
+      <Modal
+        open={Boolean(editingTracer)}
+        onClose={() => setEditingTracer(null)}
+        title={`Tracer Study Lulusan — ${editingTracer?.fullName ?? ''}`}
+        maxWidthClass="max-w-lg"
+      >
+        {editingTracer && (
+          <form onSubmit={handleSaveTracerSubmit} className="space-y-3">
+            <div>
+              <label htmlFor="tr-status" className={labelCls}>Status Lulusan *</label>
+              <select
+                id="tr-status"
+                className={inputCls}
+                value={editingTracer.status}
+                onChange={(e) =>
+                  setEditingTracer({
+                    ...editingTracer,
+                    status: e.target.value as AlumniTracerStatus,
+                  })
+                }
+              >
+                <option value="kuliah">Kuliah / Perguruan Tinggi</option>
+                <option value="bekerja">Bekerja (Industri / Instansi)</option>
+                <option value="wirausaha">Wirausaha / Mandiri</option>
+                <option value="kursus">Kursus / Pelatihan Vokasi</option>
+                <option value="belum_terdata">Belum Terdata</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="tr-inst" className={labelCls}>Nama Kampus / Perusahaan / Usaha</label>
+              <input
+                id="tr-inst"
+                className={inputCls}
+                value={editingTracer.institutionName}
+                onChange={(e) => setEditingTracer({ ...editingTracer, institutionName: e.target.value })}
+                placeholder="Misal: Universitas Brawijaya / PT Nusantara"
+              />
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="tr-role" className={labelCls}>Program Studi / Jabatan / Bidang</label>
+                <input
+                  id="tr-role"
+                  className={inputCls}
+                  value={editingTracer.majorOrRole}
+                  onChange={(e) => setEditingTracer({ ...editingTracer, majorOrRole: e.target.value })}
+                />
+              </div>
+              <div>
+                <label htmlFor="tr-city" className={labelCls}>Kota / Domisili</label>
+                <input
+                  id="tr-city"
+                  className={inputCls}
+                  value={editingTracer.city}
+                  onChange={(e) => setEditingTracer({ ...editingTracer, city: e.target.value })}
+                />
+              </div>
+            </div>
+            <div>
+              <label htmlFor="tr-rel" className={labelCls}>Kesesuaian dengan Minat / Peminatan BK</label>
+              <select
+                id="tr-rel"
+                className={inputCls}
+                value={editingTracer.relevance}
+                onChange={(e) => setEditingTracer({ ...editingTracer, relevance: e.target.value })}
+              >
+                <option value="sesuai">Sesuai</option>
+                <option value="cukup">Cukup Sesuai</option>
+                <option value="tidak_sesuai">Tidak Sesuai</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="tr-notes" className={labelCls}>Catatan Pendampingan / Prestasi</label>
+              <textarea
+                id="tr-notes"
+                rows={2}
+                className={inputCls}
+                value={editingTracer.notes}
+                onChange={(e) => setEditingTracer({ ...editingTracer, notes: e.target.value })}
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditingTracer(null)} className={btnSecondary}>
+                Batal
+              </button>
+              <button type="submit" disabled={savingTracer} className={btnPrimary}>
+                <span>{savingTracer ? 'Menyimpan...' : 'Simpan Tracer Study'}</span>
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Modal Pratinjau Cetak Laporan Rekap Tracer Study */}
+      <Modal
+        open={tracerPrintOpen && Boolean(tracerSummary)}
+        onClose={() => setTracerPrintOpen(false)}
+        title="Pratinjau Cetak — Laporan Rekap Tracer Study Lulusan"
+        maxWidthClass="max-w-4xl"
+      >
+        {tracerSummary && (
+          <div className="space-y-4">
+            <div className="flex justify-end print:hidden">
+              <button type="button" onClick={() => window.print()} className={btnPrimary}>
+                <Printer className="h-4 w-4" aria-hidden="true" />
+                <span>Cetak / Simpan PDF</span>
+              </button>
+            </div>
+            <article className="rounded-xl border border-[#CBD5E1] bg-white p-6 text-xs text-[#0F172A] print:border-0 print:p-0">
+              <PrintLetterhead settings={settings} compact />
+              <div className="mb-3 text-center">
+                <h1 className="text-sm font-bold uppercase underline">LAPORAN REKAPITULASI TRACER STUDY LULUSAN</h1>
+                <p className="text-[11px] text-[#475569]">
+                  {alumniYearFilter ? `Tahun Lulus: ${alumniYearFilter}` : 'Semua Angkatan Alumni'} • Total Alumni: {tracerSummary.totalAlumni}
+                </p>
+              </div>
+              <div className="mb-4 grid grid-cols-5 gap-2 text-center text-[11px]">
+                <div className="rounded border border-[#334155] p-1.5">
+                  <p className="font-semibold">Kuliah</p>
+                  <p className="font-bold tabular-nums">{tracerSummary.kuliahPct}% ({tracerSummary.kuliahCount})</p>
+                </div>
+                <div className="rounded border border-[#334155] p-1.5">
+                  <p className="font-semibold">Bekerja</p>
+                  <p className="font-bold tabular-nums">{tracerSummary.bekerjaPct}% ({tracerSummary.bekerjaCount})</p>
+                </div>
+                <div className="rounded border border-[#334155] p-1.5">
+                  <p className="font-semibold">Wirausaha</p>
+                  <p className="font-bold tabular-nums">{tracerSummary.wirausahaPct}% ({tracerSummary.wirausahaCount})</p>
+                </div>
+                <div className="rounded border border-[#334155] p-1.5">
+                  <p className="font-semibold">Kursus</p>
+                  <p className="font-bold tabular-nums">{tracerSummary.kursusPct}% ({tracerSummary.kursusCount})</p>
+                </div>
+                <div className="rounded border border-[#334155] p-1.5">
+                  <p className="font-semibold">Belum Terdata</p>
+                  <p className="font-bold tabular-nums">{tracerSummary.belumTerdataPct}% ({tracerSummary.belumTerdataCount})</p>
+                </div>
+              </div>
+              <table className="w-full border-collapse border border-[#334155] text-[11px]">
+                <thead className="bg-[#F8FAFC]">
+                  <tr>
+                    <th className="border border-[#334155] p-1.5 text-left">Nama Alumni</th>
+                    <th className="border border-[#334155] p-1.5 text-left">Lulus</th>
+                    <th className="border border-[#334155] p-1.5 text-left">Status</th>
+                    <th className="border border-[#334155] p-1.5 text-left">Kampus / Perusahaan / Usaha</th>
+                    <th className="border border-[#334155] p-1.5 text-left">Prodi / Jabatan</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {tracerRows.map((row) => (
+                    <tr key={row.studentId}>
+                      <td className="border border-[#334155] p-1.5 font-medium">{row.fullName}</td>
+                      <td className="border border-[#334155] p-1.5 tabular-nums">{row.graduationYear || '-'}</td>
+                      <td className="border border-[#334155] p-1.5">{row.status}</td>
+                      <td className="border border-[#334155] p-1.5">{row.institutionName || '-'}</td>
+                      <td className="border border-[#334155] p-1.5">{row.majorOrRole || '-'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </article>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

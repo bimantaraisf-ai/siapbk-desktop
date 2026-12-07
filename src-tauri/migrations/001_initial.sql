@@ -9,6 +9,13 @@ CREATE TABLE IF NOT EXISTS school_settings (
   address TEXT NOT NULL DEFAULT '',
   phone_email TEXT NOT NULL DEFAULT '',
   logo_base64 TEXT NOT NULL DEFAULT '',
+  institution_header_line1 TEXT NOT NULL DEFAULT '',
+  institution_header_line2 TEXT NOT NULL DEFAULT '',
+  school_phone TEXT NOT NULL DEFAULT '',
+  school_email TEXT NOT NULL DEFAULT '',
+  school_website TEXT NOT NULL DEFAULT '',
+  logo_left_data_url TEXT NOT NULL DEFAULT '',
+  logo_right_data_url TEXT NOT NULL DEFAULT '',
   principal_name TEXT NOT NULL DEFAULT '',
   principal_nip TEXT NOT NULL DEFAULT '',
   coordinator_name TEXT NOT NULL DEFAULT '',
@@ -89,8 +96,12 @@ CREATE TABLE IF NOT EXISTS sociometry_sessions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   academic_year TEXT NOT NULL,
   class_name TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  criterion TEXT NOT NULL DEFAULT '',
   criteria_question TEXT NOT NULL,
   max_choices INTEGER NOT NULL DEFAULT 3,
+  session_date TEXT NOT NULL DEFAULT '',
+  counselor_id TEXT,
   weighting_mode TEXT NOT NULL DEFAULT 'equal',
   negative_enabled INTEGER NOT NULL DEFAULT 0,
   negative_criteria TEXT NOT NULL DEFAULT '',
@@ -102,6 +113,19 @@ CREATE TABLE IF NOT EXISTS sociometry_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sociometry_class
   ON sociometry_sessions(academic_year, class_name);
+
+CREATE TABLE IF NOT EXISTS sociometry_choices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES sociometry_sessions(id) ON DELETE CASCADE,
+  chooser_student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  chosen_student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  choice_rank INTEGER NOT NULL DEFAULT 1,
+  choice_type TEXT NOT NULL DEFAULT 'positive' CHECK (choice_type IN ('positive', 'negative')),
+  UNIQUE(session_id, chooser_student_id, chosen_student_id, choice_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sociometry_choices_session
+  ON sociometry_choices(session_id, choice_type);
 
 CREATE TABLE IF NOT EXISTS other_assessments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -426,3 +450,32 @@ CREATE TABLE IF NOT EXISTS bk_class_assignments (
 
 CREATE INDEX IF NOT EXISTS idx_bk_class_assignments_counselor
   ON bk_class_assignments(counselor_id, academic_year);
+
+CREATE TABLE IF NOT EXISTS alumni_tracer (
+  student_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'belum_terdata' CHECK (status IN ('kuliah', 'bekerja', 'wirausaha', 'kursus', 'belum_terdata')),
+  institution_name TEXT NOT NULL DEFAULT '',
+  major_or_role TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  relevance TEXT NOT NULL DEFAULT 'sesuai' CHECK (relevance IN ('sesuai', 'cukup', 'tidak_sesuai')),
+  notes TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS spj_documents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_type TEXT NOT NULL CHECK (doc_type IN ('invoice', 'kuitansi')),
+  doc_number TEXT NOT NULL,
+  doc_date TEXT NOT NULL,
+  school_name TEXT NOT NULL DEFAULT '',
+  treasurer_name TEXT NOT NULL DEFAULT '',
+  treasurer_nip TEXT NOT NULL DEFAULT '',
+  principal_name TEXT NOT NULL DEFAULT '',
+  principal_nip TEXT NOT NULL DEFAULT '',
+  package_description TEXT NOT NULL DEFAULT '',
+  amount_idr INTEGER NOT NULL DEFAULT 0,
+  amount_words TEXT NOT NULL DEFAULT '',
+  vendor_name TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);

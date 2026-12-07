@@ -475,6 +475,9 @@ impl GdriveState {
         enabled: bool,
     ) -> Result<GdriveStatus, String> {
         ensure_db_unlocked(db_state)?;
+        if db_state.is_demo_mode() {
+            return Err("Mode Demo aktif: pengaturan cadangan Google Drive dinonaktifkan agar data asli sekolah tetap aman.".to_string());
+        }
         self.set_auto_backup(app_dir, enabled)
     }
 
@@ -1116,6 +1119,9 @@ where
     F: FnOnce(&str) -> Result<(), String>,
 {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Mode Demo aktif: koneksi Google Drive dinonaktifkan agar data sekolah asli tidak tertimpa.".to_string());
+    }
     let cfg = read_google_oauth_config(app_dir).ok_or_else(|| {
         "GOOGLE_CLIENT_ID belum dikonfigurasi. Tambahkan kredensial Desktop OAuth di berkas .env terlebih dahulu."
             .to_string()
@@ -1152,6 +1158,9 @@ pub async fn disconnect_google_drive(
     app_dir: &Path,
 ) -> Result<GdriveStatus, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Mode Demo aktif: operasi Google Drive dinonaktifkan sementara.".to_string());
+    }
     let _op = state.op_lock.lock().await;
     let existing = {
         let _guard = state.prefs_lock.lock();
@@ -1280,6 +1289,9 @@ pub async fn list_google_drive_backups(
     app_dir: &Path,
 ) -> Result<Vec<DriveBackupItem>, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Mode Demo aktif: daftar cadangan Google Drive dinonaktifkan sementara.".to_string());
+    }
     let cfg = read_google_oauth_config(app_dir)
         .ok_or_else(|| "GOOGLE_CLIENT_ID belum dikonfigurasi.".to_string())?;
     let _op = state.op_lock.lock().await;
@@ -1297,6 +1309,9 @@ pub async fn prepare_restore_from_drive(
     file_name: String,
 ) -> Result<PreparedDriveRestore, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Mode Demo aktif: pemulihan Google Drive dinonaktifkan sementara.".to_string());
+    }
     if file_id.trim().is_empty() {
         return Err("ID berkas Google Drive tidak valid.".to_string());
     }

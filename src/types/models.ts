@@ -162,6 +162,13 @@ export interface SchoolSettings {
   address: string;
   phone_email: string;
   logo_base64: string;
+  institution_header_line1?: string;
+  institution_header_line2?: string;
+  school_phone?: string;
+  school_email?: string;
+  school_website?: string;
+  logo_left_data_url?: string;
+  logo_right_data_url?: string;
   principal_name: string;
   principal_nip: string;
   coordinator_name: string;
@@ -246,8 +253,12 @@ export interface SociometrySession {
   id: number;
   academic_year: string;
   class_name: string;
+  title?: string;
+  criterion?: string;
   criteria_question: string;
   max_choices: number;
+  session_date?: string;
+  counselor_id?: string | null;
   weighting_mode?: 'equal' | 'rank';
   negative_enabled?: number;
   negative_criteria?: string;
@@ -765,4 +776,175 @@ export interface Student360Detail {
   generatedLetters: GeneratedLetter[];
   guestBookEntries: GuestBookEntry[];
   sociometrySessions: SociometrySession[];
+}
+
+export interface SaveSchoolLetterheadInput {
+  departmentName: string;
+  schoolName: string;
+  npsn: string;
+  educationLevel: string;
+  address: string;
+  phoneEmail: string;
+  logoBase64: string;
+  institutionHeaderLine1: string;
+  institutionHeaderLine2: string;
+  schoolPhone: string;
+  schoolEmail: string;
+  schoolWebsite: string;
+  logoLeftDataUrl: string;
+  logoRightDataUrl: string;
+  principalName: string;
+  principalNip: string;
+  coordinatorName: string;
+  counselorName: string;
+  counselorNip: string;
+  autoLockMinutes?: number;
+  confirmStudentDelete?: number;
+  hideSidebarDonation?: number;
+  activeAcademicYear?: string;
+}
+
+export interface CreateSociometrySessionV2Input {
+  academicYear: string;
+  className: string;
+  title: string;
+  criterion: string;
+  maxChoices?: number;
+  sessionDate?: string;
+  counselorId?: string | null;
+  weightingMode?: 'equal' | 'rank';
+  negativeEnabled?: boolean;
+  negativeCriteria?: string;
+  maxNegative?: number;
+}
+
+export interface SociometryChoiceV2Input {
+  chooserStudentId: number;
+  positiveChosenIds: number[];
+  negativeChosenIds?: number[];
+  positiveReason?: string;
+  negativeReason?: string;
+}
+
+export interface SaveSociometryChoicesV2Input {
+  sessionId: number;
+  entries: SociometryChoiceV2Input[];
+}
+
+export interface SociometryStudentScore {
+  studentId: number;
+  fullName: string;
+  nisn: string;
+  className: string;
+  positiveReceived: number;
+  negativeReceived: number;
+  weightedScore: number;
+  choiceStatusIndex: number;
+  category: 'Star' | 'Isolated' | 'Rejected' | 'Neglected' | 'Average' | string;
+  outgoingPositiveIds: number[];
+}
+
+export interface SociometryMutualPair {
+  studentAId: number;
+  studentAName: string;
+  studentBId: number;
+  studentBName: string;
+}
+
+export interface SociometryAnalysisResult {
+  sessionId: number;
+  academicYear: string;
+  className: string;
+  title: string;
+  criterion: string;
+  sessionDate: string;
+  maxChoices: number;
+  totalStudents: number;
+  respondentsCount: number;
+  hasNegativeChoices: boolean;
+  stars: SociometryStudentScore[];
+  isolates: SociometryStudentScore[];
+  mutualPairs: SociometryMutualPair[];
+  studentScores: SociometryStudentScore[];
+}
+
+export type AlumniTracerStatus = 'kuliah' | 'bekerja' | 'wirausaha' | 'kursus' | 'belum_terdata';
+export type AlumniTracerRelevance = 'sesuai' | 'cukup' | 'tidak_sesuai';
+
+export interface AlumniTracerRow {
+  studentId: string;
+  fullName: string;
+  nisn: string;
+  className: string;
+  graduationYear: string;
+  status: AlumniTracerStatus | string;
+  institutionName: string;
+  majorOrRole: string;
+  city: string;
+  relevance: AlumniTracerRelevance | string;
+  notes: string;
+  updatedAt: string;
+}
+
+export interface SaveAlumniTracerInput {
+  studentId: string;
+  status: AlumniTracerStatus | string;
+  institutionName: string;
+  majorOrRole: string;
+  city: string;
+  relevance: AlumniTracerRelevance | string;
+  notes: string;
+}
+
+export interface AlumniTracerSummary {
+  graduationYear: string;
+  totalAlumni: number;
+  trackedCount: number;
+  kuliahCount: number;
+  bekerjaCount: number;
+  wirausahaCount: number;
+  kursusCount: number;
+  belumTerdataCount: number;
+  kuliahPct: number;
+  bekerjaPct: number;
+  wirausahaPct: number;
+  kursusPct: number;
+  belumTerdataPct: number;
+}
+
+export type SpjDocType = 'invoice' | 'kuitansi';
+
+export interface SpjDocument {
+  id: number;
+  docType: SpjDocType | string;
+  docNumber: string;
+  docDate: string;
+  schoolName: string;
+  treasurerName: string;
+  treasurerNip: string;
+  principalName: string;
+  principalNip: string;
+  packageDescription: string;
+  amountIdr: number;
+  amountWords: string;
+  vendorName: string;
+  notes: string;
+  createdAt: string;
+}
+
+export interface SaveSpjDocumentInput {
+  id?: number | null;
+  docType: SpjDocType | string;
+  docNumber: string;
+  docDate: string;
+  schoolName: string;
+  treasurerName: string;
+  treasurerNip: string;
+  principalName: string;
+  principalNip: string;
+  packageDescription: string;
+  amountIdr: number;
+  amountWords?: string;
+  vendorName: string;
+  notes: string;
 }

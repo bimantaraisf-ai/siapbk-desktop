@@ -1,11 +1,16 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use rightkit_db::rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 
 use crate::backup::{format_utc_iso, now_unix_secs};
-use crate::db::{DbState, ensure_default_counselor_if_empty_on_conn};
+use crate::db::{
+    DbState, ensure_default_counselor_if_empty_on_conn, lock_slot, open_demo_sandbox_conn,
+    validate_logo_data_url,
+};
+use crate::lan_server::LanServerState;
 use crate::local_ai::ensure_db_unlocked;
 
 pub const SERVICE_DOMAINS: [&str; 4] = ["Pribadi", "Sosial", "Belajar", "Karier"];
@@ -3281,6 +3286,1561 @@ pub fn get_principal_dashboard_summary(
     get_principal_dashboard_summary_on_conn(conn, filter)
 }
 
+// ==================== TAHAP 4: KOP SURAT DINAMIS, SOSIOMETRI, TRACER ALUMNI, SPJ BOS & MODE DEMO ====================
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSchoolLetterheadInput {
+    #[serde(default)]
+    pub department_name: String,
+    pub school_name: String,
+    #[serde(default)]
+    pub npsn: String,
+    #[serde(default)]
+    pub education_level: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub phone_email: String,
+    #[serde(default)]
+    pub logo_base64: String,
+    #[serde(default)]
+    pub institution_header_line1: String,
+    #[serde(default)]
+    pub institution_header_line2: String,
+    #[serde(default)]
+    pub school_phone: String,
+    #[serde(default)]
+    pub school_email: String,
+    #[serde(default)]
+    pub school_website: String,
+    #[serde(default)]
+    pub logo_left_data_url: String,
+    #[serde(default)]
+    pub logo_right_data_url: String,
+    #[serde(default)]
+    pub principal_name: String,
+    #[serde(default)]
+    pub principal_nip: String,
+    #[serde(default)]
+    pub coordinator_name: String,
+    #[serde(default)]
+    pub counselor_name: String,
+    #[serde(default)]
+    pub counselor_nip: String,
+    #[serde(default)]
+    pub auto_lock_minutes: Option<i64>,
+    #[serde(default)]
+    pub confirm_student_delete: Option<i64>,
+    #[serde(default)]
+    pub hide_sidebar_donation: Option<i64>,
+    #[serde(default)]
+    pub active_academic_year: Option<String>,
+}
+
+pub fn save_school_letterhead_on_conn(
+    conn: &Connection,
+    input: SaveSchoolLetterheadInput,
+) -> Result<(), String> {
+    let school_name = input.school_name.trim();
+    if school_name.is_empty() {
+        return Err("Nama sekolah wajib diisi.".to_string());
+    }
+    validate_logo_data_url(&input.logo_left_data_url)?;
+    validate_logo_data_url(&input.logo_right_data_url)?;
+    if !input.logo_base64.trim().is_empty() {
+        validate_logo_data_url(&input.logo_base64)?;
+    }
+
+    let line2 = if !input.institution_header_line2.trim().is_empty() {
+        input.institution_header_line2.trim()
+    } else {
+        input.department_name.trim()
+    };
+    let right_logo = if !input.logo_right_data_url.trim().is_empty() {
+        input.logo_right_data_url.trim()
+    } else {
+        input.logo_base64.trim()
+    };
+    let phone_combined = if !input.phone_email.trim().is_empty() {
+        input.phone_email.trim().to_string()
+    } else {
+        [input.school_phone.trim(), input.school_email.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" • ")
+    };
+
+    let _ = conn.execute("INSERT OR IGNORE INTO school_settings (id) VALUES (1);", []);
+    conn.execute(
+        "UPDATE school_settings
+         SET department_name = $1,
+             school_name = $2,
+             npsn = $3,
+             education_level = COALESCE(NULLIF(trim($4), ''), education_level),
+             address = $5,
+             phone_email = $6,
+             logo_base64 = $7,
+             institution_header_line1 = $8,
+             institution_header_line2 = $9,
+             school_phone = $10,
+             school_email = $11,
+             school_website = $12,
+             logo_left_data_url = $13,
+             logo_right_data_url = $14,
+             principal_name = $15,
+             principal_nip = $16,
+             coordinator_name = $17,
+             counselor_name = $18,
+             counselor_nip = $19,
+             auto_lock_minutes = COALESCE($20, auto_lock_minutes),
+             confirm_student_delete = COALESCE($21, confirm_student_delete),
+             hide_sidebar_donation = COALESCE($22, hide_sidebar_donation),
+             active_academic_year = COALESCE(NULLIF(trim($23), ''), active_academic_year),
+             updated_at = datetime('now')
+         WHERE id = 1;",
+        params![
+            line2,
+            school_name,
+            input.npsn.trim(),
+            input.education_level.trim(),
+            input.address.trim(),
+            phone_combined,
+            right_logo,
+            input.institution_header_line1.trim(),
+            line2,
+            input.school_phone.trim(),
+            input.school_email.trim(),
+            input.school_website.trim(),
+            input.logo_left_data_url.trim(),
+            right_logo,
+            input.principal_name.trim(),
+            input.principal_nip.trim(),
+            input.coordinator_name.trim(),
+            input.counselor_name.trim(),
+            input.counselor_nip.trim(),
+            input.auto_lock_minutes,
+            input.confirm_student_delete,
+            input.hide_sidebar_donation,
+            input.active_academic_year.as_deref().unwrap_or(""),
+        ],
+    )
+    .map_err(|err| format!("Gagal menyimpan profil & kop surat sekolah: {err}"))?;
+    Ok(())
+}
+
+pub fn save_school_letterhead(
+    db_state: &DbState,
+    input: SaveSchoolLetterheadInput,
+) -> Result<(), String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    save_school_letterhead_on_conn(conn, input)
+}
+
+// --- Sosiometri Kelas (sociometry_sessions + sociometry_choices) ---
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSociometrySessionV2Input {
+    pub academic_year: String,
+    pub class_name: String,
+    #[serde(default)]
+    pub title: String,
+    pub criterion: String,
+    #[serde(default = "default_max_choices")]
+    pub max_choices: i64,
+    #[serde(default)]
+    pub session_date: String,
+    #[serde(default)]
+    pub counselor_id: Option<String>,
+    #[serde(default)]
+    pub weighting_mode: Option<String>,
+    #[serde(default)]
+    pub negative_enabled: bool,
+    #[serde(default)]
+    pub negative_criteria: String,
+    #[serde(default)]
+    pub max_negative: Option<i64>,
+}
+
+fn default_max_choices() -> i64 {
+    3
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SociometryChoiceInput {
+    pub chooser_student_id: i64,
+    #[serde(default)]
+    pub positive_chosen_ids: Vec<i64>,
+    #[serde(default)]
+    pub negative_chosen_ids: Vec<i64>,
+    #[serde(default)]
+    pub positive_reason: String,
+    #[serde(default)]
+    pub negative_reason: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSociometryChoicesV2Input {
+    pub session_id: i64,
+    pub entries: Vec<SociometryChoiceInput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SociometryStudentScore {
+    pub student_id: i64,
+    pub full_name: String,
+    pub nisn: String,
+    pub class_name: String,
+    pub positive_received: usize,
+    pub negative_received: usize,
+    pub weighted_score: i64,
+    pub choice_status_index: f64,
+    pub category: String,
+    pub outgoing_positive_ids: Vec<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SociometryMutualPair {
+    pub student_a_id: i64,
+    pub student_a_name: String,
+    pub student_b_id: i64,
+    pub student_b_name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SociometryAnalysisResult {
+    pub session_id: i64,
+    pub academic_year: String,
+    pub class_name: String,
+    pub title: String,
+    pub criterion: String,
+    pub session_date: String,
+    pub max_choices: i64,
+    pub total_students: usize,
+    pub respondents_count: usize,
+    pub has_negative_choices: bool,
+    pub stars: Vec<SociometryStudentScore>,
+    pub isolates: Vec<SociometryStudentScore>,
+    pub mutual_pairs: Vec<SociometryMutualPair>,
+    pub student_scores: Vec<SociometryStudentScore>,
+}
+
+pub fn create_sociometry_session_v2_on_conn(
+    conn: &Connection,
+    input: CreateSociometrySessionV2Input,
+) -> Result<i64, String> {
+    let acad = input.academic_year.trim();
+    let cls = input.class_name.trim();
+    let crit = input.criterion.trim();
+    if acad.is_empty() || cls.is_empty() || crit.is_empty() {
+        return Err("Tahun pelajaran, rombel kelas, dan kriteria sosiometri wajib diisi.".to_string());
+    }
+    let title = if input.title.trim().is_empty() {
+        format!("Sosiometri Kelas {cls}")
+    } else {
+        input.title.trim().to_string()
+    };
+    let sdate = if input.session_date.trim().is_empty() {
+        today_ymd_utc()
+    } else {
+        input.session_date.trim().to_string()
+    };
+    let max_c = input.max_choices.clamp(1, 5);
+    let weight_mode = if input
+        .weighting_mode
+        .as_deref()
+        .is_some_and(|w| w.eq_ignore_ascii_case("rank"))
+    {
+        "rank"
+    } else {
+        "equal"
+    };
+    let neg_en = if input.negative_enabled { 1i64 } else { 0i64 };
+    let max_neg = input.max_negative.unwrap_or(1).clamp(1, 3);
+    let counselor_id = opt_trimmed(input.counselor_id);
+
+    conn.execute(
+        "INSERT INTO sociometry_sessions (
+            academic_year, class_name, title, criterion, criteria_question,
+            max_choices, session_date, counselor_id, weighting_mode,
+            negative_enabled, negative_criteria, max_negative, choices_json
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'[]');",
+        params![
+            acad,
+            cls,
+            title,
+            crit,
+            crit,
+            max_c,
+            sdate,
+            counselor_id,
+            weight_mode,
+            neg_en,
+            input.negative_criteria.trim(),
+            max_neg,
+        ],
+    )
+    .map_err(|err| format!("Gagal membuat sesi sosiometri: {err}"))?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn create_sociometry_session_v2(
+    db_state: &DbState,
+    input: CreateSociometrySessionV2Input,
+) -> Result<i64, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    create_sociometry_session_v2_on_conn(conn, input)
+}
+
+pub fn save_sociometry_choices_v2_on_conn(
+    conn: &Connection,
+    input: SaveSociometryChoicesV2Input,
+) -> Result<(), String> {
+    if input.session_id <= 0 {
+        return Err("ID sesi sosiometri tidak valid.".to_string());
+    }
+    let (max_choices, neg_enabled, max_neg): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT max_choices, negative_enabled, max_negative FROM sociometry_sessions WHERE id = $1;",
+            [input.session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| format!("Sesi sosiometri #{} tidak ditemukan.", input.session_id))?;
+
+    let mut json_entries: Vec<JsonValue> = Vec::with_capacity(input.entries.len());
+    conn.execute(
+        "DELETE FROM sociometry_choices WHERE session_id = $1;",
+        [input.session_id],
+    )
+    .map_err(|err| format!("Gagal membersihkan pilihan sosiometri sebelumnya: {err}"))?;
+
+    for entry in &input.entries {
+        if entry.chooser_student_id <= 0 {
+            continue;
+        }
+        let mut seen_pos: HashSet<i64> = HashSet::new();
+        let mut clean_pos: Vec<i64> = Vec::new();
+        for &cid in &entry.positive_chosen_ids {
+            if cid > 0 && cid != entry.chooser_student_id && seen_pos.insert(cid) {
+                clean_pos.push(cid);
+                if clean_pos.len() >= max_choices.max(1) as usize {
+                    break;
+                }
+            }
+        }
+        for (idx, &cid) in clean_pos.iter().enumerate() {
+            conn.execute(
+                "INSERT OR IGNORE INTO sociometry_choices (
+                    session_id, chooser_student_id, chosen_student_id, choice_rank, choice_type
+                 ) VALUES ($1, $2, $3, $4, 'positive');",
+                params![input.session_id, entry.chooser_student_id, cid, (idx + 1) as i64],
+            )
+            .map_err(|err| format!("Gagal menyimpan pilihan positif sosiometri: {err}"))?;
+        }
+
+        let mut clean_neg: Vec<i64> = Vec::new();
+        if neg_enabled != 0 {
+            let mut seen_neg: HashSet<i64> = HashSet::new();
+            for &cid in &entry.negative_chosen_ids {
+                if cid > 0
+                    && cid != entry.chooser_student_id
+                    && !seen_pos.contains(&cid)
+                    && seen_neg.insert(cid)
+                {
+                    clean_neg.push(cid);
+                    if clean_neg.len() >= max_neg.max(1) as usize {
+                        break;
+                    }
+                }
+            }
+            for (idx, &cid) in clean_neg.iter().enumerate() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO sociometry_choices (
+                        session_id, chooser_student_id, chosen_student_id, choice_rank, choice_type
+                     ) VALUES ($1, $2, $3, $4, 'negative');",
+                    params![input.session_id, entry.chooser_student_id, cid, (idx + 1) as i64],
+                )
+                .map_err(|err| format!("Gagal menyimpan pilihan negatif sosiometri: {err}"))?;
+            }
+        }
+
+        json_entries.push(json!({
+            "studentId": entry.chooser_student_id,
+            "chosenIds": clean_pos,
+            "rejectedIds": clean_neg,
+            "positiveReason": entry.positive_reason.trim(),
+            "negativeReason": entry.negative_reason.trim(),
+        }));
+    }
+
+    let choices_json = serde_json::to_string(&json_entries).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "UPDATE sociometry_sessions SET choices_json = $1 WHERE id = $2;",
+        params![choices_json, input.session_id],
+    )
+    .map_err(|err| format!("Gagal menyinkronkan JSON pilihan sosiometri: {err}"))?;
+    Ok(())
+}
+
+pub fn save_sociometry_choices_v2(
+    db_state: &DbState,
+    input: SaveSociometryChoicesV2Input,
+) -> Result<(), String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    save_sociometry_choices_v2_on_conn(conn, input)
+}
+
+pub fn get_sociometry_analysis_on_conn(
+    conn: &Connection,
+    session_id: i64,
+) -> Result<SociometryAnalysisResult, String> {
+    let (acad, class_name, title_raw, crit_raw, legacy_crit, max_choices, sdate, weight_mode, choices_json): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT academic_year, class_name, COALESCE(title, ''), COALESCE(criterion, ''),
+                    COALESCE(criteria_question, ''), max_choices, COALESCE(session_date, ''),
+                    COALESCE(weighting_mode, 'equal'), COALESCE(choices_json, '[]')
+             FROM sociometry_sessions
+             WHERE id = $1;",
+            [session_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .map_err(|_| format!("Sesi sosiometri #{session_id} tidak ditemukan."))?;
+
+    let criterion = if !crit_raw.trim().is_empty() {
+        crit_raw
+    } else {
+        legacy_crit
+    };
+    let title = if !title_raw.trim().is_empty() {
+        title_raw
+    } else {
+        format!("Sosiometri Kelas {class_name}")
+    };
+
+    struct ClassStudent {
+        id: i64,
+        full_name: String,
+        nisn: String,
+        class_name: String,
+    }
+    let mut class_students: Vec<ClassStudent> = Vec::new();
+    let target_key = normalize_class_key(&class_name);
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, full_name, COALESCE(nisn, ''), class_name
+                 FROM students
+                 WHERE lower(trim(status)) IN ('active', 'aktif')
+                 ORDER BY full_name ASC;",
+            )
+            .map_err(|err| format!("Gagal membaca daftar siswa kelas sosiometri: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let cls: String = r.get(3).unwrap_or_default();
+            if normalize_class_key(&cls) == target_key {
+                class_students.push(ClassStudent {
+                    id: r.get(0).map_err(|err| err.to_string())?,
+                    full_name: r.get(1).unwrap_or_default(),
+                    nisn: r.get(2).unwrap_or_default(),
+                    class_name: cls,
+                });
+            }
+        }
+    }
+
+    let mut pos_choices: Vec<(i64, i64, i64)> = Vec::new();
+    let mut neg_choices: Vec<(i64, i64)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT chooser_student_id, chosen_student_id, choice_rank, choice_type
+                 FROM sociometry_choices
+                 WHERE session_id = $1
+                 ORDER BY chooser_student_id ASC, choice_rank ASC;",
+            )
+            .map_err(|err| format!("Gagal membaca data pilihan sosiometri: {err}"))?;
+        let mut rows = stmt.query([session_id]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let chooser: i64 = r.get(0).map_err(|err| err.to_string())?;
+            let chosen: i64 = r.get(1).map_err(|err| err.to_string())?;
+            let rank: i64 = r.get(2).unwrap_or(1);
+            let ctype: String = r.get(3).unwrap_or_else(|_| "positive".to_string());
+            if ctype == "negative" {
+                neg_choices.push((chooser, chosen));
+            } else {
+                pos_choices.push((chooser, chosen, rank));
+            }
+        }
+    }
+
+    // Fallback untuk sesi lama yang belum tersinkron ke sociometry_choices
+    if pos_choices.is_empty()
+        && neg_choices.is_empty()
+        && let Ok(JsonValue::Array(arr)) = serde_json::from_str::<JsonValue>(&choices_json)
+    {
+        for entry in arr {
+            let chooser = entry.get("studentId").and_then(JsonValue::as_i64).unwrap_or(0);
+            if chooser <= 0 {
+                continue;
+            }
+            if let Some(chosen_arr) = entry.get("chosenIds").and_then(JsonValue::as_array) {
+                for (idx, val) in chosen_arr.iter().enumerate() {
+                    if let Some(chosen) = val.as_i64()
+                        && chosen > 0
+                        && chosen != chooser
+                    {
+                        pos_choices.push((chooser, chosen, (idx + 1) as i64));
+                    }
+                }
+            }
+            if let Some(rej_arr) = entry.get("rejectedIds").and_then(JsonValue::as_array) {
+                for val in rej_arr {
+                    if let Some(chosen) = val.as_i64()
+                        && chosen > 0
+                        && chosen != chooser
+                    {
+                        neg_choices.push((chooser, chosen));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut respondents: HashSet<i64> = HashSet::new();
+    let mut pos_in: HashMap<i64, usize> = HashMap::new();
+    let mut neg_in: HashMap<i64, usize> = HashMap::new();
+    let mut weight_sum: HashMap<i64, i64> = HashMap::new();
+    let mut outgoing_pos: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut directed_pos_set: HashSet<(i64, i64)> = HashSet::new();
+
+    for (chooser, chosen, rank) in &pos_choices {
+        respondents.insert(*chooser);
+        *pos_in.entry(*chosen).or_default() += 1;
+        let pts = if weight_mode.eq_ignore_ascii_case("rank") {
+            (max_choices.max(1) + 1 - *rank).max(1)
+        } else {
+            1
+        };
+        *weight_sum.entry(*chosen).or_default() += pts;
+        outgoing_pos.entry(*chooser).or_default().push(*chosen);
+        directed_pos_set.insert((*chooser, *chosen));
+    }
+    for (chooser, chosen) in &neg_choices {
+        respondents.insert(*chooser);
+        *neg_in.entry(*chosen).or_default() += 1;
+    }
+
+    let n = class_students.len();
+    let denom = n.saturating_sub(1);
+    let max_pos_received = class_students
+        .iter()
+        .map(|s| pos_in.get(&s.id).copied().unwrap_or(0))
+        .max()
+        .unwrap_or(0);
+    let star_threshold = if max_pos_received >= 2 {
+        (max_pos_received * 2).div_ceil(3).max(2)
+    } else {
+        usize::MAX
+    };
+
+    let mut student_scores: Vec<SociometryStudentScore> = class_students
+        .iter()
+        .map(|s| {
+            let pos = pos_in.get(&s.id).copied().unwrap_or(0);
+            let neg = neg_in.get(&s.id).copied().unwrap_or(0);
+            let weighted = weight_sum.get(&s.id).copied().unwrap_or(0);
+            let idx = if denom > 0 {
+                ((pos as f64 / denom as f64) * 1000.0).round() / 1000.0
+            } else {
+                0.0
+            };
+            let cat = if neg > 0 && pos == 0 {
+                "Rejected"
+            } else if pos == 0 {
+                "Isolated"
+            } else if pos >= star_threshold || (max_pos_received > 0 && pos == max_pos_received) {
+                "Star"
+            } else if pos == 1 && n >= 6 {
+                "Neglected"
+            } else {
+                "Average"
+            };
+            SociometryStudentScore {
+                student_id: s.id,
+                full_name: s.full_name.clone(),
+                nisn: s.nisn.clone(),
+                class_name: s.class_name.clone(),
+                positive_received: pos,
+                negative_received: neg,
+                weighted_score: weighted,
+                choice_status_index: idx,
+                category: cat.to_string(),
+                outgoing_positive_ids: outgoing_pos.get(&s.id).cloned().unwrap_or_default(),
+            }
+        })
+        .collect();
+    student_scores.sort_by(|a, b| {
+        b.positive_received
+            .cmp(&a.positive_received)
+            .then_with(|| b.weighted_score.cmp(&a.weighted_score))
+            .then_with(|| a.full_name.cmp(&b.full_name))
+    });
+
+    let stars: Vec<SociometryStudentScore> = student_scores
+        .iter()
+        .filter(|s| s.category == "Star")
+        .cloned()
+        .collect();
+    let isolates: Vec<SociometryStudentScore> = student_scores
+        .iter()
+        .filter(|s| s.positive_received == 0)
+        .cloned()
+        .collect();
+
+    let name_by_id: HashMap<i64, &str> = class_students
+        .iter()
+        .map(|s| (s.id, s.full_name.as_str()))
+        .collect();
+    let mut mutual_pairs: Vec<SociometryMutualPair> = Vec::new();
+    let mut seen_pairs: HashSet<(i64, i64)> = HashSet::new();
+    for &(a, b) in &directed_pos_set {
+        if a < b && directed_pos_set.contains(&(b, a)) && seen_pairs.insert((a, b)) {
+            mutual_pairs.push(SociometryMutualPair {
+                student_a_id: a,
+                student_a_name: name_by_id.get(&a).copied().unwrap_or("Siswa").to_string(),
+                student_b_id: b,
+                student_b_name: name_by_id.get(&b).copied().unwrap_or("Siswa").to_string(),
+            });
+        }
+    }
+    mutual_pairs.sort_by(|x, y| x.student_a_name.cmp(&y.student_a_name));
+
+    Ok(SociometryAnalysisResult {
+        session_id,
+        academic_year: acad,
+        class_name,
+        title,
+        criterion,
+        session_date: sdate,
+        max_choices,
+        total_students: n,
+        respondents_count: respondents.len(),
+        has_negative_choices: !neg_choices.is_empty(),
+        stars,
+        isolates,
+        mutual_pairs,
+        student_scores,
+    })
+}
+
+pub fn get_sociometry_analysis(
+    db_state: &DbState,
+    session_id: i64,
+) -> Result<SociometryAnalysisResult, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    get_sociometry_analysis_on_conn(conn, session_id)
+}
+
+// --- Tracer Study Lulusan (alumni_tracer) ---
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AlumniTracerRow {
+    pub student_id: String,
+    pub full_name: String,
+    pub nisn: String,
+    pub class_name: String,
+    pub graduation_year: String,
+    pub status: String,
+    pub institution_name: String,
+    pub major_or_role: String,
+    pub city: String,
+    pub relevance: String,
+    pub notes: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAlumniTracerInput {
+    pub student_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub institution_name: String,
+    #[serde(default)]
+    pub major_or_role: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub relevance: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlumniTracerSummary {
+    pub graduation_year: String,
+    pub total_alumni: usize,
+    pub tracked_count: usize,
+    pub kuliah_count: usize,
+    pub bekerja_count: usize,
+    pub wirausaha_count: usize,
+    pub kursus_count: usize,
+    pub belum_terdata_count: usize,
+    pub kuliah_pct: f64,
+    pub bekerja_pct: f64,
+    pub wirausaha_pct: f64,
+    pub kursus_pct: f64,
+    pub belum_terdata_pct: f64,
+}
+
+fn normalize_tracer_status(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "kuliah" => Ok("kuliah"),
+        "bekerja" => Ok("bekerja"),
+        "wirausaha" => Ok("wirausaha"),
+        "kursus" => Ok("kursus"),
+        "belum_terdata" | "" => Ok("belum_terdata"),
+        other => Err(format!("Status Tracer Study tidak valid: '{other}'.")),
+    }
+}
+
+fn normalize_tracer_relevance(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sesuai" | "" => Ok("sesuai"),
+        "cukup" => Ok("cukup"),
+        "tidak_sesuai" => Ok("tidak_sesuai"),
+        other => Err(format!("Status relevansi Tracer Study tidak valid: '{other}'.")),
+    }
+}
+
+pub fn list_alumni_tracer_on_conn(
+    conn: &Connection,
+    graduation_year: Option<&str>,
+) -> Result<Vec<AlumniTracerRow>, String> {
+    let year_filter = graduation_year
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"))
+        .unwrap_or("");
+    let mut stmt = conn
+        .prepare(
+            "SELECT CAST(s.id AS TEXT) AS sid, s.full_name, COALESCE(s.nisn, ''), s.class_name,
+                    COALESCE(NULLIF(trim(s.graduation_year), ''), NULLIF(trim(s.cohort_year), ''), ''),
+                    COALESCE(t.status, 'belum_terdata'),
+                    COALESCE(t.institution_name, ''),
+                    COALESCE(t.major_or_role, ''),
+                    COALESCE(t.city, ''),
+                    COALESCE(t.relevance, 'sesuai'),
+                    COALESCE(t.notes, ''),
+                    COALESCE(t.updated_at, '')
+             FROM students s
+             LEFT JOIN alumni_tracer t ON t.student_id = CAST(s.id AS TEXT)
+             WHERE lower(trim(s.status)) IN ('alumni', 'lulus', 'pindah')
+               AND ($1 = '' OR COALESCE(NULLIF(trim(s.graduation_year), ''), NULLIF(trim(s.cohort_year), ''), '') = $1)
+             ORDER BY COALESCE(s.graduation_year, '') DESC, s.full_name ASC;",
+        )
+        .map_err(|err| format!("Gagal menyiapkan daftar Tracer Study alumni: {err}"))?;
+    let rows = stmt
+        .query_map([year_filter], |r| {
+            Ok(AlumniTracerRow {
+                student_id: r.get(0)?,
+                full_name: r.get(1)?,
+                nisn: r.get(2)?,
+                class_name: r.get(3)?,
+                graduation_year: r.get(4)?,
+                status: r.get(5)?,
+                institution_name: r.get(6)?,
+                major_or_role: r.get(7)?,
+                city: r.get(8)?,
+                relevance: r.get(9)?,
+                notes: r.get(10)?,
+                updated_at: r.get(11)?,
+            })
+        })
+        .map_err(|err| format!("Gagal membaca daftar Tracer Study alumni: {err}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|err| format!("Gagal memindai baris Tracer Study: {err}"))?);
+    }
+    Ok(out)
+}
+
+pub fn list_alumni_tracer(
+    db_state: &DbState,
+    graduation_year: Option<String>,
+) -> Result<Vec<AlumniTracerRow>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    list_alumni_tracer_on_conn(conn, graduation_year.as_deref())
+}
+
+pub fn get_alumni_tracer_summary_on_conn(
+    conn: &Connection,
+    graduation_year: Option<&str>,
+) -> Result<AlumniTracerSummary, String> {
+    let rows = list_alumni_tracer_on_conn(conn, graduation_year)?;
+    let total = rows.len();
+    let mut kuliah = 0usize;
+    let mut bekerja = 0usize;
+    let mut wirausaha = 0usize;
+    let mut kursus = 0usize;
+    let mut belum = 0usize;
+    for r in &rows {
+        match r.status.as_str() {
+            "kuliah" => kuliah += 1,
+            "bekerja" => bekerja += 1,
+            "wirausaha" => wirausaha += 1,
+            "kursus" => kursus += 1,
+            _ => belum += 1,
+        }
+    }
+    let label_year = graduation_year
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"))
+        .unwrap_or("Semua Tahun")
+        .to_string();
+    Ok(AlumniTracerSummary {
+        graduation_year: label_year,
+        total_alumni: total,
+        tracked_count: total.saturating_sub(belum),
+        kuliah_count: kuliah,
+        bekerja_count: bekerja,
+        wirausaha_count: wirausaha,
+        kursus_count: kursus,
+        belum_terdata_count: belum,
+        kuliah_pct: round_one_decimal(kuliah, total),
+        bekerja_pct: round_one_decimal(bekerja, total),
+        wirausaha_pct: round_one_decimal(wirausaha, total),
+        kursus_pct: round_one_decimal(kursus, total),
+        belum_terdata_pct: round_one_decimal(belum, total),
+    })
+}
+
+pub fn get_alumni_tracer_summary(
+    db_state: &DbState,
+    graduation_year: Option<String>,
+) -> Result<AlumniTracerSummary, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    get_alumni_tracer_summary_on_conn(conn, graduation_year.as_deref())
+}
+
+pub fn save_alumni_tracer_on_conn(
+    conn: &Connection,
+    input: SaveAlumniTracerInput,
+) -> Result<AlumniTracerRow, String> {
+    let sid = input.student_id.trim();
+    if sid.is_empty() {
+        return Err("ID alumni wajib diisi.".to_string());
+    }
+    let exists: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM students WHERE CAST(id AS TEXT) = $1;",
+            [sid],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return Err(format!("Data siswa/alumni #{sid} tidak ditemukan."));
+    }
+    let status = normalize_tracer_status(&input.status)?;
+    let relevance = normalize_tracer_relevance(&input.relevance)?;
+
+    conn.execute(
+        "INSERT INTO alumni_tracer (
+            student_id, status, institution_name, major_or_role, city, relevance, notes, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, datetime('now'))
+         ON CONFLICT(student_id) DO UPDATE SET
+            status = excluded.status,
+            institution_name = excluded.institution_name,
+            major_or_role = excluded.major_or_role,
+            city = excluded.city,
+            relevance = excluded.relevance,
+            notes = excluded.notes,
+            updated_at = datetime('now');",
+        params![
+            sid,
+            status,
+            input.institution_name.trim(),
+            input.major_or_role.trim(),
+            input.city.trim(),
+            relevance,
+            input.notes.trim(),
+        ],
+    )
+    .map_err(|err| format!("Gagal menyimpan data Tracer Study alumni: {err}"))?;
+
+    let all = list_alumni_tracer_on_conn(conn, None)?;
+    all.into_iter()
+        .find(|r| r.student_id == sid)
+        .ok_or_else(|| "Siswa belum berstatus alumni untuk Tracer Study.".to_string())
+}
+
+pub fn save_alumni_tracer(
+    db_state: &DbState,
+    input: SaveAlumniTracerInput,
+) -> Result<AlumniTracerRow, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    save_alumni_tracer_on_conn(conn, input)
+}
+
+// --- Generator Dokumen SPJ BOS & Konversi Terbilang Bahasa Indonesia ---
+
+fn terbilang_under_thousand(n: u64) -> Vec<String> {
+    const UNITS: [&str; 12] = [
+        "", "Satu", "Dua", "Tiga", "Empat", "Lima", "Enam", "Tujuh", "Delapan", "Sembilan",
+        "Sepuluh", "Sebelas",
+    ];
+    let mut parts = Vec::new();
+    let hundreds = n / 100;
+    let rem = n % 100;
+    if hundreds > 0 {
+        if hundreds == 1 {
+            parts.push("Seratus".to_string());
+        } else {
+            parts.push(format!("{} Ratus", UNITS[hundreds as usize]));
+        }
+    }
+    if rem > 0 {
+        if rem < 12 {
+            parts.push(UNITS[rem as usize].to_string());
+        } else if rem < 20 {
+            parts.push(format!("{} Belas", UNITS[(rem - 10) as usize]));
+        } else {
+            let tens = rem / 10;
+            let ones = rem % 10;
+            parts.push(format!("{} Puluh", UNITS[tens as usize]));
+            if ones > 0 {
+                parts.push(UNITS[ones as usize].to_string());
+            }
+        }
+    }
+    parts
+}
+
+pub fn number_to_terbilang_id(amount: i64) -> String {
+    if amount <= 0 {
+        return "Nol Rupiah".to_string();
+    }
+    let n = amount as u64;
+    let scales: [(u64, &str); 5] = [
+        (1_000_000_000_000, "Triliun"),
+        (1_000_000_000, "Miliar"),
+        (1_000_000, "Juta"),
+        (1_000, "Ribu"),
+        (1, ""),
+    ];
+    let mut rem = n;
+    let mut words: Vec<String> = Vec::new();
+    for (div, label) in scales {
+        let group = rem / div;
+        rem %= div;
+        if group == 0 {
+            continue;
+        }
+        if div == 1_000 && group == 1 {
+            words.push("Seribu".to_string());
+        } else {
+            words.extend(terbilang_under_thousand(group));
+            if !label.is_empty() {
+                words.push(label.to_string());
+            }
+        }
+    }
+    words.push("Rupiah".to_string());
+    words.join(" ")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SpjDocument {
+    pub id: i64,
+    pub doc_type: String,
+    pub doc_number: String,
+    pub doc_date: String,
+    pub school_name: String,
+    pub treasurer_name: String,
+    pub treasurer_nip: String,
+    pub principal_name: String,
+    pub principal_nip: String,
+    pub package_description: String,
+    pub amount_idr: i64,
+    pub amount_words: String,
+    pub vendor_name: String,
+    pub notes: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSpjDocumentInput {
+    pub id: Option<i64>,
+    pub doc_type: String,
+    #[serde(default)]
+    pub doc_number: String,
+    pub doc_date: String,
+    pub school_name: String,
+    #[serde(default)]
+    pub treasurer_name: String,
+    #[serde(default)]
+    pub treasurer_nip: String,
+    #[serde(default)]
+    pub principal_name: String,
+    #[serde(default)]
+    pub principal_nip: String,
+    pub package_description: String,
+    pub amount_idr: i64,
+    #[serde(default)]
+    pub amount_words: String,
+    #[serde(default)]
+    pub vendor_name: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+pub fn list_spj_documents_on_conn(conn: &Connection) -> Result<Vec<SpjDocument>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, doc_type, doc_number, doc_date, school_name, treasurer_name,
+                    treasurer_nip, principal_name, principal_nip, package_description,
+                    amount_idr, amount_words, vendor_name, notes, created_at
+             FROM spj_documents
+             ORDER BY doc_date DESC, id DESC;",
+        )
+        .map_err(|err| format!("Gagal menyiapkan daftar dokumen SPJ BOS: {err}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(SpjDocument {
+                id: r.get(0)?,
+                doc_type: r.get(1)?,
+                doc_number: r.get(2)?,
+                doc_date: r.get(3)?,
+                school_name: r.get(4)?,
+                treasurer_name: r.get(5)?,
+                treasurer_nip: r.get(6)?,
+                principal_name: r.get(7)?,
+                principal_nip: r.get(8)?,
+                package_description: r.get(9)?,
+                amount_idr: r.get(10)?,
+                amount_words: r.get(11)?,
+                vendor_name: r.get(12)?,
+                notes: r.get(13)?,
+                created_at: r.get(14)?,
+            })
+        })
+        .map_err(|err| format!("Gagal membaca daftar dokumen SPJ BOS: {err}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|err| format!("Gagal memindai baris SPJ BOS: {err}"))?);
+    }
+    Ok(out)
+}
+
+pub fn list_spj_documents(db_state: &DbState) -> Result<Vec<SpjDocument>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    list_spj_documents_on_conn(conn)
+}
+
+pub fn save_spj_document_on_conn(
+    conn: &Connection,
+    input: SaveSpjDocumentInput,
+) -> Result<SpjDocument, String> {
+    let doc_type = match input.doc_type.trim().to_ascii_lowercase().as_str() {
+        "invoice" => "invoice",
+        "kuitansi" => "kuitansi",
+        other => return Err(format!("Jenis dokumen SPJ tidak dikenal: '{other}'.")),
+    };
+    if input.amount_idr <= 0 {
+        return Err("Nominal Rupiah wajib lebih dari 0.".to_string());
+    }
+    if input.package_description.trim().is_empty() || input.school_name.trim().is_empty() {
+        return Err("Nama sekolah dan deskripsi paket layanan wajib diisi.".to_string());
+    }
+    let doc_date = if input.doc_date.trim().is_empty() {
+        today_ymd_utc()
+    } else {
+        input.doc_date.trim().to_string()
+    };
+    let doc_number = if input.doc_number.trim().is_empty() {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM spj_documents WHERE doc_type = $1;",
+                [doc_type],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let code = if doc_type == "invoice" { "INV-BOS" } else { "KWT-BOS" };
+        format!("{:03}/{code}/{}", count + 1, &doc_date[..4.min(doc_date.len())])
+    } else {
+        input.doc_number.trim().to_string()
+    };
+    let amount_words = if input.amount_words.trim().is_empty() {
+        number_to_terbilang_id(input.amount_idr)
+    } else {
+        input.amount_words.trim().to_string()
+    };
+
+    let target_id = if let Some(existing_id) = input.id.filter(|&id| id > 0) {
+        conn.execute(
+            "UPDATE spj_documents
+             SET doc_type = $1, doc_number = $2, doc_date = $3, school_name = $4,
+                 treasurer_name = $5, treasurer_nip = $6, principal_name = $7, principal_nip = $8,
+                 package_description = $9, amount_idr = $10, amount_words = $11,
+                 vendor_name = $12, notes = $13
+             WHERE id = $14;",
+            params![
+                doc_type,
+                doc_number,
+                doc_date,
+                input.school_name.trim(),
+                input.treasurer_name.trim(),
+                input.treasurer_nip.trim(),
+                input.principal_name.trim(),
+                input.principal_nip.trim(),
+                input.package_description.trim(),
+                input.amount_idr,
+                amount_words,
+                input.vendor_name.trim(),
+                input.notes.trim(),
+                existing_id,
+            ],
+        )
+        .map_err(|err| format!("Gagal memperbarui dokumen SPJ BOS: {err}"))?;
+        existing_id
+    } else {
+        conn.execute(
+            "INSERT INTO spj_documents (
+                doc_type, doc_number, doc_date, school_name, treasurer_name, treasurer_nip,
+                principal_name, principal_nip, package_description, amount_idr,
+                amount_words, vendor_name, notes
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13);",
+            params![
+                doc_type,
+                doc_number,
+                doc_date,
+                input.school_name.trim(),
+                input.treasurer_name.trim(),
+                input.treasurer_nip.trim(),
+                input.principal_name.trim(),
+                input.principal_nip.trim(),
+                input.package_description.trim(),
+                input.amount_idr,
+                amount_words,
+                input.vendor_name.trim(),
+                input.notes.trim(),
+            ],
+        )
+        .map_err(|err| format!("Gagal menyimpan dokumen SPJ BOS: {err}"))?;
+        conn.last_insert_rowid()
+    };
+
+    list_spj_documents_on_conn(conn)?
+        .into_iter()
+        .find(|d| d.id == target_id)
+        .ok_or_else(|| "Gagal membaca kembali dokumen SPJ BOS.".to_string())
+}
+
+pub fn save_spj_document(
+    db_state: &DbState,
+    input: SaveSpjDocumentInput,
+) -> Result<SpjDocument, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    save_spj_document_on_conn(conn, input)
+}
+
+pub fn delete_spj_document_on_conn(conn: &Connection, id: i64) -> Result<(), String> {
+    if id <= 0 {
+        return Err("ID dokumen SPJ tidak valid.".to_string());
+    }
+    conn.execute("DELETE FROM spj_documents WHERE id = $1;", [id])
+        .map_err(|err| format!("Gagal menghapus dokumen SPJ BOS: {err}"))?;
+    Ok(())
+}
+
+pub fn delete_spj_document(db_state: &DbState, id: i64) -> Result<(), String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    delete_spj_document_on_conn(conn, id)
+}
+
+// --- Mode Data Demo Terisolasi (demo_sandbox.db) ---
+
+pub fn seed_demo_sandbox_on_conn(conn: &Connection, reset_existing: bool) -> Result<(), String> {
+    if reset_existing {
+        for tbl in [
+            "sociometry_choices",
+            "sociometry_sessions",
+            "alumni_tracer",
+            "spj_documents",
+            "bk_case_documents",
+            "bk_evaluations",
+            "bk_journals",
+            "rpl_documents",
+            "counseling_records",
+            "behavior_logs",
+            "home_visits",
+            "student_inbox",
+            "akpd_responses",
+            "bk_class_assignments",
+            "bk_counselors",
+            "students",
+        ] {
+            conn.execute(&format!("DELETE FROM {tbl};"), [])
+                .map_err(|err| format!("Gagal mengosongkan tabel demo {tbl}: {err}"))?;
+        }
+    } else {
+        let existing_students: i64 = conn
+            .query_row("SELECT COUNT(*) FROM students;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if existing_students > 0 {
+            return Ok(());
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO school_settings (
+            id, department_name, school_name, npsn, education_level, address, phone_email,
+            institution_header_line1, institution_header_line2, school_phone, school_email,
+            school_website, principal_name, principal_nip, coordinator_name,
+            counselor_name, counselor_nip, pin_hash, auto_lock_minutes, active_academic_year
+         ) VALUES (
+            1, 'DINAS PENDIDIKAN', 'SMA Negeri 1 Harapan Bangsa (Demo)', '20534567', 'SMA',
+            'Jl. Pendidikan Nusantara No. 12, Surabaya', '(031) 555-0192 • bk@sman1harapan.sch.id',
+            'PEMERINTAH PROVINSI JAWA TIMUR', 'DINAS PENDIDIKAN', '(031) 555-0192',
+            'bk@sman1harapan.sch.id', 'https://sman1harapan.sch.id',
+            'Drs. H. Ahmad Fauzi, M.Pd', '196804121994031005', 'Dra. Siti Aminah, M.Pd',
+            'Dra. Siti Aminah, M.Pd', '197805142005012004', '', 0, '2026/2027'
+         )
+         ON CONFLICT(id) DO UPDATE SET
+            department_name = excluded.department_name,
+            school_name = excluded.school_name,
+            npsn = excluded.npsn,
+            education_level = excluded.education_level,
+            address = excluded.address,
+            phone_email = excluded.phone_email,
+            institution_header_line1 = excluded.institution_header_line1,
+            institution_header_line2 = excluded.institution_header_line2,
+            school_phone = excluded.school_phone,
+            school_email = excluded.school_email,
+            school_website = excluded.school_website,
+            principal_name = excluded.principal_name,
+            principal_nip = excluded.principal_nip,
+            coordinator_name = excluded.coordinator_name,
+            counselor_name = excluded.counselor_name,
+            counselor_nip = excluded.counselor_nip,
+            active_academic_year = excluded.active_academic_year;",
+        [],
+    )
+    .map_err(|err| format!("Gagal menyetel profil sekolah demo: {err}"))?;
+
+    // 2 Guru BK + pembagian 3 rombel aktif
+    conn.execute(
+        "INSERT INTO bk_counselors (id, name, nip, role, phone, is_active)
+         VALUES
+            ('demo-cns-1', 'Dra. Siti Aminah, M.Pd', '197805142005012004', 'koordinator', '081234560001', 1),
+            ('demo-cns-2', 'Bagus Pratama, S.Pd', '199103152019031008', 'guru_bk', '081234560002', 1);",
+        [],
+    )
+    .map_err(|err| format!("Gagal mengisi tim Guru BK demo: {err}"))?;
+
+    for (id, cid, cls) in [
+        ("demo-asg-1", "demo-cns-1", "X-A"),
+        ("demo-asg-2", "demo-cns-1", "XI-IPA-1"),
+        ("demo-asg-3", "demo-cns-2", "XII-IPS-1"),
+    ] {
+        conn.execute(
+            "INSERT INTO bk_class_assignments (id, counselor_id, academic_year, class_name)
+             VALUES ($1, $2, '2026/2027', $3);",
+            params![id, cid, cls],
+        )
+        .map_err(|err| format!("Gagal memetakan rombel demo: {err}"))?;
+    }
+
+    // 10 siswa aktif (3 rombel) + 4 alumni
+    let demo_active = [
+        ("00910001", "Alya Putri Rahmawati", "P", "X-A", "X", "2026", 0),
+        ("00910002", "Bima Sakti Nugroho", "L", "X-A", "X", "2026", 0),
+        ("00910003", "Citra Kirana Dewi", "P", "X-A", "X", "2026", 0),
+        ("00910004", "Dimas Aditya Pratama", "L", "X-A", "X", "2026", 1),
+        ("00910005", "Eka Lestari Wulandari", "P", "X-A", "X", "2026", 0),
+        ("00910006", "Fajar Ramadhan", "L", "XI-IPA-1", "XI", "2025", 0),
+        ("00910007", "Gita Permata Sari", "P", "XI-IPA-1", "XI", "2025", 1),
+        ("00910008", "Hendra Wijaya", "L", "XI-IPA-1", "XI", "2025", 0),
+        ("00910009", "Indah Kusuma Wardani", "P", "XII-IPS-1", "XII", "2024", 0),
+        ("00910010", "Joko Santoso", "L", "XII-IPS-1", "XII", "2024", 0),
+    ];
+    let mut xa_ids: Vec<i64> = Vec::new();
+    for (nisn, full_name, gender, cls, grade, cohort, risk) in demo_active {
+        conn.execute(
+            "INSERT INTO students (nisn, full_name, gender, class_name, grade_level, cohort_year, risk_flag, status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'active');",
+            params![nisn, full_name, gender, cls, grade, cohort, risk],
+        )
+        .map_err(|err| format!("Gagal menambah siswa aktif demo: {err}"))?;
+        let sid = conn.last_insert_rowid();
+        if cls == "X-A" {
+            xa_ids.push(sid);
+        }
+    }
+
+    let demo_alumni = [
+        ("00710001", "Kartika Sari", "P", "XII-IPA-1", "2025", "kuliah", "Institut Teknologi Sepuluh Nopember", "Teknik Informatika", "Surabaya", "sesuai"),
+        ("00710002", "Lukman Hakim", "L", "XII-IPS-1", "2025", "bekerja", "PT Telekomunikasi Indonesia", "Staff Operasional", "Sidoarjo", "sesuai"),
+        ("00710003", "Maya Anggraini", "P", "XII-IPS-1", "2025", "wirausaha", "Kopi Nusantara Studio", "Pemilik Usaha Kuliner", "Malang", "cukup"),
+        ("00710004", "Naufal Rizky", "L", "XII-IPA-2", "2025", "kursus", "Balai Latihan Kerja Surabaya", "Desain Grafis & UI", "Surabaya", "sesuai"),
+    ];
+    for (nisn, name, gender, cls, grad_yr, st, inst, major, city, rel) in demo_alumni {
+        conn.execute(
+            "INSERT INTO students (nisn, full_name, gender, class_name, grade_level, cohort_year, graduation_year, status)
+             VALUES ($1, $2, $3, $4, 'XII', '2022', $5, 'alumni');",
+            params![nisn, name, gender, cls, grad_yr],
+        )
+        .map_err(|err| format!("Gagal menambah alumni demo: {err}"))?;
+        let sid = conn.last_insert_rowid().to_string();
+        save_alumni_tracer_on_conn(
+            conn,
+            SaveAlumniTracerInput {
+                student_id: sid,
+                status: st.to_string(),
+                institution_name: inst.to_string(),
+                major_or_role: major.to_string(),
+                city: city.to_string(),
+                relevance: rel.to_string(),
+                notes: "Data simulasi tracer study lulusan.".to_string(),
+            },
+        )?;
+    }
+
+    // 1 Sesi Sosiometri Kelas X-A dengan Star (xa_ids[0]), Mutual Pair (0 <-> 1), & Isolate (xa_ids[4])
+    let soc_id = create_sociometry_session_v2_on_conn(
+        conn,
+        CreateSociometrySessionV2Input {
+            academic_year: "2026/2027".to_string(),
+            class_name: "X-A".to_string(),
+            title: "Pemetaan Kelompok Belajar Kelas X-A".to_string(),
+            criterion: "Siapa teman sekelas yang paling nyaman diajak belajar kelompok?".to_string(),
+            max_choices: 3,
+            session_date: "2026-09-05".to_string(),
+            counselor_id: Some("demo-cns-1".to_string()),
+            weighting_mode: Some("rank".to_string()),
+            negative_enabled: false,
+            negative_criteria: String::new(),
+            max_negative: Some(1),
+        },
+    )?;
+    if xa_ids.len() >= 5 {
+        save_sociometry_choices_v2_on_conn(
+            conn,
+            SaveSociometryChoicesV2Input {
+                session_id: soc_id,
+                entries: vec![
+                    SociometryChoiceInput {
+                        chooser_student_id: xa_ids[0],
+                        positive_chosen_ids: vec![xa_ids[1], xa_ids[2]],
+                        negative_chosen_ids: vec![],
+                        positive_reason: "Kompak dan aktif berdiskusi".to_string(),
+                        negative_reason: String::new(),
+                    },
+                    SociometryChoiceInput {
+                        chooser_student_id: xa_ids[1],
+                        positive_chosen_ids: vec![xa_ids[0], xa_ids[2]],
+                        negative_chosen_ids: vec![],
+                        positive_reason: "Membantu memahami materi".to_string(),
+                        negative_reason: String::new(),
+                    },
+                    SociometryChoiceInput {
+                        chooser_student_id: xa_ids[2],
+                        positive_chosen_ids: vec![xa_ids[0], xa_ids[3]],
+                        negative_chosen_ids: vec![],
+                        positive_reason: "Ramah".to_string(),
+                        negative_reason: String::new(),
+                    },
+                    SociometryChoiceInput {
+                        chooser_student_id: xa_ids[3],
+                        positive_chosen_ids: vec![xa_ids[0], xa_ids[1]],
+                        negative_chosen_ids: vec![],
+                        positive_reason: "Sabar menjelaskan".to_string(),
+                        negative_reason: String::new(),
+                    },
+                ],
+            },
+        )?;
+    }
+
+    // 3 RPL Deep Learning + Jurnal BK + Konseling + Dokumen Kasus + SPJ
+    for (cls, comp, dom, topic, status, cid) in [
+        ("X-A", "Layanan Dasar", "Belajar", "Strategi Manajemen Waktu & Gaya Belajar", "terlaksana", "demo-cns-1"),
+        ("XI-IPA-1", "Peminatan & Perencanaan Individual", "Karier", "Eksplorasi Jurusan Kuliah & Prospek Karier", "terjadwal", "demo-cns-1"),
+        ("XII-IPS-1", "Layanan Dasar", "Sosial", "Komunikasi Asertif & Anti-Perundungan", "draft", "demo-cns-2"),
+    ] {
+        conn.execute(
+            "INSERT INTO rpl_documents (
+                academic_year, semester, target_class, service_component, komponen_pop,
+                service_domain, topic, skkpd_goal, method, media, status,
+                tanggal_rencana, tanggal_realisasi, counselor_id
+             ) VALUES ('2026/2027', 'Ganjil', $1, $2, $2, $3, $4, 'Pengembangan Diri', 'Diskusi Kelompok', 'Slide & LKPD', $5, '2026-09-12', CASE WHEN $5 = 'terlaksana' THEN '2026-09-12' ELSE NULL END, $6);",
+            params![cls, comp, dom, topic, status, cid],
+        )
+        .map_err(|err| format!("Gagal mengisi RPL demo: {err}"))?;
+    }
+
+    conn.execute(
+        "INSERT INTO bk_journals (
+            tanggal, waktu_jp, bidang_layanan, komponen_layanan, jenis_kegiatan,
+            sasaran, jumlah_peserta, jumlah_laki, jumlah_perempuan,
+            uraian_kegiatan, hasil_tindak_lanjut, source_type, counselor_id
+         ) VALUES
+            ('2026-09-12', '2 JP x @ 45 Menit', 'Belajar', 'Layanan Dasar', 'Bimbingan Klasikal: Strategi Manajemen Waktu', 'X-A', 5, 2, 3, 'Diskusi pengisian jadwal belajar harian.', 'Siswa menyusun target belajar mingguan.', 'manual', 'demo-cns-1'),
+            ('2026-09-18', '1 JP (45 Menit)', 'Karier', 'Perencanaan Individual', 'Konsultasi Peminatan Studi Lanjut', 'XII-IPS-1', 2, 1, 1, 'Pemetaan minat kampus dan jalur SNBP.', 'Terpetakan 2 pilihan prodi utama.', 'manual', 'demo-cns-2');",
+        [],
+    )
+    .map_err(|err| format!("Gagal mengisi jurnal demo: {err}"))?;
+
+    if let Some(&st_risk) = xa_ids.get(3) {
+        conn.execute(
+            "INSERT INTO counseling_records (
+                student_id, session_date, session_number, service_type,
+                referral_source, symptoms, diagnosis, counseling_approach,
+                summary, follow_up_plan, next_session_date, counselor_id
+             ) VALUES (
+                $1, '2026-09-14', 1, 'Individu', 'Wali Kelas',
+                'Kesulitan fokus saat jam pelajaran pertama', 'Kelelahan jadwal aktivitas malam',
+                'Solution-Focused Brief Counseling (SFBC)',
+                'Konseli menyepakati penjadwalan ulang waktu tidur dan istirahat.',
+                'Evaluasi rutin setelah 2 pekan.', '2026-09-28', 'demo-cns-1'
+             );",
+            [st_risk],
+        )
+        .map_err(|err| format!("Gagal mengisi konseling demo: {err}"))?;
+
+        save_bk_case_document_on_conn(
+            conn,
+            SaveBkCaseDocumentInput {
+                id: None,
+                doc_type: "home_visit".to_string(),
+                document_number: None,
+                student_id: Some(st_risk),
+                event_date: "2026-09-16".to_string(),
+                event_time: "10.00 WIB".to_string(),
+                location: "Surabaya".to_string(),
+                payload_json: r#"{"studentName":"Dimas Aditya Pratama","studentClass":"X-A","purpose":"Koordinasi pendampingan kedisiplinan belajar bersama orang tua","agreementPlan":"Pendampingan jam belajar malam di rumah"}"#.to_string(),
+                summary: "Home Visit X-A".to_string(),
+                counselor_id: Some("demo-cns-1".to_string()),
+                sync_to_journal: true,
+            },
+        )?;
+    }
+
+    conn.execute(
+        "INSERT INTO student_inbox (student_name, class_name, category, message, urgency, status)
+         VALUES ('Eka Lestari Wulandari', 'X-A', 'Sosial', 'Ingin berkonsultasi mengenai adaptasi kelompok belajar di kelas baru.', 'Sedang', 'Baru');",
+        [],
+    )
+    .map_err(|err| format!("Gagal mengisi kotak masalah demo: {err}"))?;
+
+    save_spj_document_on_conn(
+        conn,
+        SaveSpjDocumentInput {
+            id: None,
+            doc_type: "kuitansi".to_string(),
+            doc_number: "001/KWT-BOS/2026".to_string(),
+            doc_date: "2026-09-20".to_string(),
+            school_name: "SMA Negeri 1 Harapan Bangsa (Demo)".to_string(),
+            treasurer_name: "Rina Kusumawati, S.E".to_string(),
+            treasurer_nip: "198407122010012011".to_string(),
+            principal_name: "Drs. H. Ahmad Fauzi, M.Pd".to_string(),
+            principal_nip: "196804121994031005".to_string(),
+            package_description: "Lisensi & Dukungan SI Guru BK Pro Sync Sekolah — 1 Tahun".to_string(),
+            amount_idr: 1_500_000,
+            amount_words: String::new(),
+            vendor_name: "Tim Pengembang SI Guru BK".to_string(),
+            notes: "Contoh kuitansi SPJ BOS/RKAS pada Mode Demo.".to_string(),
+        },
+    )?;
+
+    Ok(())
+}
+
+pub fn enter_demo_mode(
+    app_dir: &Path,
+    db_state: &DbState,
+    lan_state: &LanServerState,
+) -> Result<(), String> {
+    lan_state.stop_sync();
+    let conn = open_demo_sandbox_conn(app_dir)?;
+    seed_demo_sandbox_on_conn(&conn, false)?;
+    let mut guard = db_state.lock_conn()?;
+    lock_slot(&mut guard);
+    *guard = Some(conn);
+    db_state.set_demo_mode(true);
+    Ok(())
+}
+
+pub fn reset_demo_mode(db_state: &DbState) -> Result<(), String> {
+    if !db_state.is_demo_mode() {
+        return Err("Reset data demo hanya dapat dilakukan saat Mode Demo aktif.".to_string());
+    }
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database Mode Demo belum terbuka.".to_string())?;
+    seed_demo_sandbox_on_conn(conn, true)
+}
+
+pub fn exit_demo_mode(db_state: &DbState, lan_state: &LanServerState) -> Result<(), String> {
+    lan_state.stop_sync();
+    let mut guard = db_state.lock_conn()?;
+    lock_slot(&mut guard);
+    db_state.set_demo_mode(false);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4409,5 +5969,386 @@ mod tests {
             .unwrap_err()
             .contains("terkunci")
         );
+    }
+
+    #[test]
+    fn validates_school_letterhead_logos_and_saves_profile() {
+        use crate::db::validate_logo_data_url;
+
+        // PNG 1x1 valid
+        let valid_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        assert!(validate_logo_data_url(valid_png).is_ok());
+        assert!(validate_logo_data_url("").is_ok());
+
+        // SVG & corrupt & >512KB rejected
+        assert!(validate_logo_data_url("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=").is_err());
+        assert!(validate_logo_data_url("data:image/png;base64,not_a_png").is_err());
+        let huge = format!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg{}",
+            "A".repeat(720_000)
+        );
+        assert!(validate_logo_data_url(&huge).is_err());
+
+        let (_dir, state) = setup_unlocked("letterhead_save");
+        save_school_letterhead(
+            &state,
+            SaveSchoolLetterheadInput {
+                department_name: "DINAS PENDIDIKAN".to_string(),
+                school_name: "SMAN 1 TEST".to_string(),
+                npsn: "20500001".to_string(),
+                education_level: "SMA".to_string(),
+                address: "Jl. Merdeka No. 1".to_string(),
+                phone_email: "031-123456".to_string(),
+                logo_base64: String::new(),
+                institution_header_line1: "PEMERINTAH PROVINSI JAWA TIMUR".to_string(),
+                institution_header_line2: "DINAS PENDIDIKAN".to_string(),
+                school_phone: "031-123456".to_string(),
+                school_email: "bk@sman1.sch.id".to_string(),
+                school_website: "https://sman1.sch.id".to_string(),
+                logo_left_data_url: valid_png.to_string(),
+                logo_right_data_url: String::new(),
+                principal_name: "Drs. Kepala".to_string(),
+                principal_nip: "196801011990011001".to_string(),
+                coordinator_name: "Dra. Koordinator".to_string(),
+                counselor_name: "Ani S.Pd".to_string(),
+                counselor_nip: "199001012015012001".to_string(),
+                auto_lock_minutes: Some(15),
+                confirm_student_delete: Some(1),
+                hide_sidebar_donation: Some(0),
+                active_academic_year: Some("2026/2027".to_string()),
+            },
+        )
+        .unwrap();
+
+        let guard = state.lock_conn().unwrap();
+        let conn = guard.as_ref().unwrap();
+        let (h1, logo_l): (String, String) = conn
+            .query_row(
+                "SELECT institution_header_line1, logo_left_data_url FROM school_settings WHERE id = 1;",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(h1, "PEMERINTAH PROVINSI JAWA TIMUR");
+        assert_eq!(logo_l, valid_png);
+    }
+
+    #[test]
+    fn analyzes_sociometry_star_isolate_and_mutual_pairs() {
+        let (_dir, state) = setup_unlocked("sociometry_v2");
+        {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            for (id, nisn, name) in [
+                (1_i64, "1001", "Aldi"),
+                (2_i64, "1002", "Bela"),
+                (3_i64, "1003", "Citra"),
+                (4_i64, "1004", "Dodi"),
+            ] {
+                conn.execute(
+                    "INSERT INTO students (id, nisn, full_name, gender, class_name, cohort_year, status)
+                     VALUES (?1, ?2, ?3, 'L', 'X-A', '2026', 'aktif');",
+                    params![id, nisn, name],
+                )
+                .unwrap();
+            }
+        }
+
+        let session_id = create_sociometry_session_v2(
+            &state,
+            CreateSociometrySessionV2Input {
+                academic_year: "2026/2027".to_string(),
+                class_name: "X-A".to_string(),
+                title: "Sosiometri Belajar".to_string(),
+                criterion: "Teman Belajar Kelompok".to_string(),
+                max_choices: 3,
+                session_date: "2026-10-01".to_string(),
+                counselor_id: None,
+                weighting_mode: None,
+                negative_enabled: true,
+                negative_criteria: "Kurang cocok diskusi".to_string(),
+                max_negative: Some(1),
+            },
+        )
+        .unwrap();
+
+        // Aldi(1) & Bela(2) saling pilih -> mutual pair; Citra(3) memilih Bela(2) & Aldi(1); Dodi(4) 0 pilihan positif -> Isolate
+        save_sociometry_choices_v2(
+            &state,
+            SaveSociometryChoicesV2Input {
+                session_id,
+                entries: vec![
+                    SociometryChoiceInput {
+                        chooser_student_id: 1,
+                        positive_chosen_ids: vec![2],
+                        negative_chosen_ids: vec![],
+                        positive_reason: "Kompak".to_string(),
+                        negative_reason: String::new(),
+                    },
+                    SociometryChoiceInput {
+                        chooser_student_id: 2,
+                        positive_chosen_ids: vec![1, 3],
+                        negative_chosen_ids: vec![],
+                        positive_reason: "Rajin".to_string(),
+                        negative_reason: String::new(),
+                    },
+                    SociometryChoiceInput {
+                        chooser_student_id: 3,
+                        positive_chosen_ids: vec![2, 1],
+                        negative_chosen_ids: vec![4],
+                        positive_reason: "Ramah".to_string(),
+                        negative_reason: "Jarang hadir".to_string(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let analysis = get_sociometry_analysis(&state, session_id).unwrap();
+        assert_eq!(analysis.total_students, 4);
+        assert_eq!(analysis.respondents_count, 3);
+        assert!(analysis.has_negative_choices);
+        // Mutual pair Aldi-Bela & Bela-Citra harus terdeteksi tanpa duplikasi
+        assert_eq!(analysis.mutual_pairs.len(), 2);
+        assert!(analysis.stars.iter().any(|s| s.student_id == 1 || s.student_id == 2));
+        assert_eq!(analysis.isolates.len(), 1);
+        assert_eq!(analysis.isolates[0].student_id, 4);
+        assert_eq!(analysis.isolates[0].positive_received, 0);
+        assert_eq!(analysis.isolates[0].negative_received, 1);
+        assert_eq!(analysis.isolates[0].category, "Rejected");
+    }
+
+    #[test]
+    fn aggregates_alumni_tracer_study_by_graduation_year() {
+        let (_dir, state) = setup_unlocked("alumni_tracer");
+        {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO students (id, nisn, full_name, gender, class_name, cohort_year, status, graduation_year)
+                 VALUES (1, '9001', 'Rina Alumni', 'P', 'XII-A', '2023', 'alumni', '2026'),
+                        (2, '9002', 'Budi Alumni', 'L', 'XII-A', '2023', 'alumni', '2026'),
+                        (3, '9003', 'Sari Lama', 'P', 'XII-B', '2022', 'alumni', '2025');",
+                [],
+            )
+            .unwrap();
+        }
+
+        save_alumni_tracer(
+            &state,
+            SaveAlumniTracerInput {
+                student_id: "1".to_string(),
+                status: "kuliah".to_string(),
+                institution_name: "ITS Surabaya".to_string(),
+                major_or_role: "Informatika".to_string(),
+                city: "Surabaya".to_string(),
+                relevance: "sesuai".to_string(),
+                notes: "Beasiswa KIP".to_string(),
+            },
+        )
+        .unwrap();
+        save_alumni_tracer(
+            &state,
+            SaveAlumniTracerInput {
+                student_id: "2".to_string(),
+                status: "bekerja".to_string(),
+                institution_name: "PT Nusantara".to_string(),
+                major_or_role: "Teknisi".to_string(),
+                city: "Sidoarjo".to_string(),
+                relevance: "cukup".to_string(),
+                notes: String::new(),
+            },
+        )
+        .unwrap();
+
+        let summary_2026 = get_alumni_tracer_summary(&state, Some("2026".to_string())).unwrap();
+        assert_eq!(summary_2026.total_alumni, 2);
+        assert_eq!(summary_2026.tracked_count, 2);
+        assert_eq!(summary_2026.kuliah_count, 1);
+        assert_eq!(summary_2026.bekerja_count, 1);
+        assert!((summary_2026.kuliah_pct - 50.0).abs() < 0.1);
+        assert!((summary_2026.bekerja_pct - 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn isolates_demo_mode_sandbox_and_blocks_drive_lan_sync() {
+        let dir = TempDirGuard::new("demo_sandbox");
+        let paths = DbPaths::from_dir(&dir.0);
+        let state = DbState::new();
+        {
+            let mut guard = state.lock_conn().unwrap();
+            setup_pin_with_paths(&mut guard, &paths, "123456".to_string()).unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO school_settings (id, school_name) VALUES (1, 'SMA BRANKAS ASLI');",
+                    [],
+                )
+                .unwrap();
+            lock_slot(&mut guard);
+        }
+
+        let lan_state = LanServerState::new();
+        enter_demo_mode(&dir.0, &state, &lan_state).unwrap();
+        assert!(state.is_demo_mode());
+        assert!(DbPaths::demo_db_path(&dir.0).exists());
+
+        // Demo sandbox terpisah dari brankas asli
+        {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            let demo_school: String = conn
+                .query_row("SELECT school_name FROM school_settings WHERE id = 1;", [], |r| r.get(0))
+                .unwrap();
+            assert_ne!(demo_school, "SMA BRANKAS ASLI");
+            let student_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM students;", [], |r| r.get(0))
+                .unwrap();
+            assert!(student_count >= 12);
+
+            // Ubah data demo lalu reset
+            conn.execute("UPDATE school_settings SET school_name = 'UBAH SEMENTARA' WHERE id = 1;", [])
+                .unwrap();
+        }
+        reset_demo_mode(&state).unwrap();
+        {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            let reset_school: String = conn
+                .query_row("SELECT school_name FROM school_settings WHERE id = 1;", [], |r| r.get(0))
+                .unwrap();
+            assert_ne!(reset_school, "UBAH SEMENTARA");
+        }
+
+        // Google Drive & LAN Sync wajib ditolak saat Mode Demo aktif
+        let gdrive = crate::gdrive::GdriveState::new();
+        assert!(
+            gdrive
+                .set_auto_backup_when_unlocked(&state, &dir.0, true)
+                .err()
+                .unwrap()
+                .contains("Mode Demo")
+        );
+        let lan_err = lan_state
+            .start_session_when_unlocked(
+                &state,
+                crate::lan_server::StartLanSessionInput {
+                    assessment_type: "akpd".to_string(),
+                    academic_year: "2026/2027".to_string(),
+                    title: "Sesi Demo".to_string(),
+                    target_class: "X-A".to_string(),
+                    school_name: "SMA Demo".to_string(),
+                    package_key: String::new(),
+                    instrument_mode: "package".to_string(),
+                    scale_mode: String::new(),
+                    open_questions: vec![],
+                    sociometry: None,
+                    questions: vec![],
+                    vak_recommendations: Default::default(),
+                    riasec_career_map: Default::default(),
+                },
+                None,
+                None,
+            )
+            .err()
+            .unwrap();
+        assert!(lan_err.contains("Mode Demo"));
+
+        exit_demo_mode(&state, &lan_state).unwrap();
+        assert!(!state.is_demo_mode());
+
+        // Buka kembali brankas asli & pastikan 100% utuh
+        {
+            let mut guard = state.lock_conn().unwrap();
+            unlock_with_paths(&mut guard, &paths, "123456".to_string()).unwrap();
+            let real_school: String = guard
+                .as_ref()
+                .unwrap()
+                .query_row("SELECT school_name FROM school_settings WHERE id = 1;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(real_school, "SMA BRANKAS ASLI");
+        }
+    }
+
+    #[test]
+    fn converts_terbilang_indonesian_correctly_and_persists_spj() {
+        assert_eq!(number_to_terbilang_id(0), "Nol Rupiah");
+        assert_eq!(number_to_terbilang_id(1000), "Seribu Rupiah");
+        assert_eq!(
+            number_to_terbilang_id(1_500_000),
+            "Satu Juta Lima Ratus Ribu Rupiah"
+        );
+        assert_eq!(
+            number_to_terbilang_id(2_750_250),
+            "Dua Juta Tujuh Ratus Lima Puluh Ribu Dua Ratus Lima Puluh Rupiah"
+        );
+
+        let (_dir, state) = setup_unlocked("spj_bos");
+        let saved = save_spj_document(
+            &state,
+            SaveSpjDocumentInput {
+                id: None,
+                doc_type: "kuitansi".to_string(),
+                doc_number: "SPJ/01/2026".to_string(),
+                doc_date: "2026-10-12".to_string(),
+                school_name: "SMA Negeri 1 Contoh".to_string(),
+                treasurer_name: "Bendahara BOS".to_string(),
+                treasurer_nip: "1980".to_string(),
+                principal_name: "Kepala Sekolah".to_string(),
+                principal_nip: "1970".to_string(),
+                package_description: "Lisensi Tahunan SI Guru BK".to_string(),
+                amount_idr: 1_500_000,
+                amount_words: String::new(),
+                vendor_name: "CV Mitra Edukasi".to_string(),
+                notes: "Lunas".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.amount_words, "Satu Juta Lima Ratus Ribu Rupiah");
+        assert_eq!(list_spj_documents(&state).unwrap().len(), 1);
+        delete_spj_document(&state, saved.id).unwrap();
+        assert_eq!(list_spj_documents(&state).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn rejects_stage4_commands_when_db_locked() {
+        let locked = DbState::new();
+        assert!(
+            save_school_letterhead(
+                &locked,
+                SaveSchoolLetterheadInput {
+                    department_name: String::new(),
+                    school_name: "Test".to_string(),
+                    npsn: String::new(),
+                    education_level: String::new(),
+                    address: String::new(),
+                    phone_email: String::new(),
+                    logo_base64: String::new(),
+                    institution_header_line1: String::new(),
+                    institution_header_line2: String::new(),
+                    school_phone: String::new(),
+                    school_email: String::new(),
+                    school_website: String::new(),
+                    logo_left_data_url: String::new(),
+                    logo_right_data_url: String::new(),
+                    principal_name: String::new(),
+                    principal_nip: String::new(),
+                    coordinator_name: String::new(),
+                    counselor_name: String::new(),
+                    counselor_nip: String::new(),
+                    auto_lock_minutes: None,
+                    confirm_student_delete: None,
+                    hide_sidebar_donation: None,
+                    active_academic_year: None,
+                },
+            )
+            .unwrap_err()
+            .contains("terkunci")
+        );
+        assert!(get_sociometry_analysis(&locked, 1).unwrap_err().contains("terkunci"));
+        assert!(list_alumni_tracer(&locked, None).unwrap_err().contains("terkunci"));
+        assert!(list_spj_documents(&locked).unwrap_err().contains("terkunci"));
+        assert!(reset_demo_mode(&locked).unwrap_err().contains("Mode Demo"));
     }
 }

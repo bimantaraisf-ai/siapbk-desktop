@@ -10,8 +10,9 @@ use url::{Host, Url};
 
 use crate::backup::{format_utc_iso, now_unix_secs};
 use crate::bk_admin::{
-    PrincipalDashboardFilter, get_class_assignment_matrix_on_conn,
-    get_principal_dashboard_summary_on_conn, list_bk_counselors_on_conn,
+    PrincipalDashboardFilter, get_alumni_tracer_summary_on_conn,
+    get_class_assignment_matrix_on_conn, get_principal_dashboard_summary_on_conn,
+    get_sociometry_analysis_on_conn, list_bk_counselors_on_conn,
 };
 use crate::calendar::{
     CalendarScheduleItem, RplTrackerFilter, RplTrackerRow, UpdateRplTrackerInput,
@@ -1859,6 +1860,34 @@ pub(crate) fn build_grounded_context_block(
             "koordinator",
         ],
     );
+    let wants_sociometry = contains_any_keyword(
+        &msg_lower,
+        &[
+            "sosiometri",
+            "terisolir",
+            "isolate",
+            "populer",
+            "star",
+            "perundungan",
+            "bully",
+            "jejaring",
+            "saling pilih",
+            "mutual",
+        ],
+    );
+    let wants_tracer = contains_any_keyword(
+        &msg_lower,
+        &[
+            "tracer",
+            "alumni",
+            "lulusan",
+            "serapan",
+            "kuliah",
+            "bekerja",
+            "wirausaha",
+            "lulus",
+        ],
+    );
     let wants_students_kw = contains_any_keyword(
         &msg_lower,
         &[
@@ -2264,12 +2293,79 @@ pub(crate) fn build_grounded_context_block(
         }
     }
 
+    if wants_sociometry {
+        let _ = writeln!(out, "\nRingkasan Sosiometri Kelas Terbaru (Asas Kerahasiaan BK):");
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, class_name, academic_year, COALESCE(NULLIF(trim(criterion), ''), criteria_question)
+             FROM sociometry_sessions
+             ORDER BY id DESC
+             LIMIT 3;",
+        ) && let Ok(mut rows) = stmt.query([]) {
+            let mut count = 0;
+            while let Ok(Some(r)) = rows.next() {
+                let sid: i64 = r.get(0).unwrap_or(0);
+                if let Ok(ana) = get_sociometry_analysis_on_conn(conn, sid) {
+                    count += 1;
+                    let star_names: Vec<String> =
+                        ana.stars.iter().take(3).map(|s| s.full_name.clone()).collect();
+                    let iso_names: Vec<String> =
+                        ana.isolates.iter().map(|s| s.full_name.clone()).collect();
+                    let _ = writeln!(
+                        out,
+                        "- Kelas {} (TA {} | Responden {}/{} | Pasangan Mutual: {}): Star ({}) [{}] | Terisolir / Isolate (0 pilihan positif, prioritas preventif): {} [{}]",
+                        ana.class_name,
+                        ana.academic_year,
+                        ana.respondents_count,
+                        ana.total_students,
+                        ana.mutual_pairs.len(),
+                        ana.stars.len(),
+                        if star_names.is_empty() { "-".to_string() } else { star_names.join(", ") },
+                        ana.isolates.len(),
+                        if iso_names.is_empty() { "Tidak ada".to_string() } else { iso_names.join(", ") }
+                    );
+                }
+            }
+            if count == 0 {
+                let _ = writeln!(out, "- Belum ada sesi sosiometri yang tercatat.");
+            }
+        }
+    }
+
+    if wants_tracer {
+        let _ = writeln!(out, "\nRingkasan Tracer Study Lulusan (Alumni):");
+        match get_alumni_tracer_summary_on_conn(conn, None) {
+            Ok(sum) if sum.total_alumni > 0 => {
+                let _ = writeln!(
+                    out,
+                    "- Total Alumni: {} ({} terdata) | Kuliah: {} ({:.1}%) | Bekerja: {} ({:.1}%) | Wirausaha: {} ({:.1}%) | Kursus: {} ({:.1}%) | Belum Terdata: {} ({:.1}%)",
+                    sum.total_alumni,
+                    sum.tracked_count,
+                    sum.kuliah_count,
+                    sum.kuliah_pct,
+                    sum.bekerja_count,
+                    sum.bekerja_pct,
+                    sum.wirausaha_count,
+                    sum.wirausaha_pct,
+                    sum.kursus_count,
+                    sum.kursus_pct,
+                    sum.belum_terdata_count,
+                    sum.belum_terdata_pct
+                );
+            }
+            _ => {
+                let _ = writeln!(out, "- Belum ada data alumni untuk Tracer Study.");
+            }
+        }
+    }
+
     if !wants_agenda
         && !wants_students
         && !wants_rpl
         && !wants_journal
         && !wants_evaluation
         && !wants_team_or_school
+        && !wants_sociometry
+        && !wants_tracer
         && let Ok(summary) = tool_get_app_summary(conn)
     {
         let st_active = summary["students"]["active"].as_i64().unwrap_or(0);
@@ -3566,6 +3662,42 @@ mod tests {
         assert!(prompt_eval.contains("Evaluasi Pelaksanaan BK (Total: 1 laporan"));
         assert!(prompt_eval.contains("Evaluasi Strategi Belajar"));
         assert!(prompt_eval.contains("Sangat Baik"));
+
+        // Tahap 4: Konteks Sosiometri (Isolate) & Tracer Study Lulusan (tanpa bocor pilihan negatif)
+        conn.execute(
+            "INSERT INTO students (id, nisn, full_name, gender, class_name, cohort_year, status, graduation_year)
+             VALUES (2, '0081112234', 'Bima Putra', 'L', 'XI-A', '2025', 'Aktif', NULL),
+                    (3, '0071112235', 'Citra Alumni', 'P', 'XII-A', '2023', 'Alumni', '2026');",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sociometry_sessions (id, academic_year, class_name, title, criterion, criteria_question, max_choices, session_date, choices_json)
+             VALUES (1, '2026/2027', 'XI-A', 'Sosiometri Belajar', 'Teman Belajar', 'Teman Belajar', 2, '2026-12-01', '[]');",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sociometry_choices (session_id, chooser_student_id, chosen_student_id, choice_rank, choice_type)
+             VALUES (1, 1, 2, 1, 'positive');",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO alumni_tracer (student_id, status, institution_name, major_or_role, city, relevance)
+             VALUES ('3', 'kuliah', 'UNAIR', 'Psikologi', 'Surabaya', 'sesuai');",
+            [],
+        )
+        .unwrap();
+
+        let prompt_soc = build_grounded_system_prompt(conn, "Siapa siswa terisolir hasil sosiometri?", today);
+        assert!(prompt_soc.contains("Ringkasan Sosiometri Kelas Terbaru"));
+        assert!(prompt_soc.contains("Alina Syifa Pramesti"));
+        assert!(prompt_soc.contains("Bima Putra"));
+
+        let prompt_tracer = build_grounded_system_prompt(conn, "Bagaimana persentase tracer study alumni?", today);
+        assert!(prompt_tracer.contains("Ringkasan Tracer Study Lulusan"));
+        assert!(prompt_tracer.contains("Kuliah: 1 (100.0%)"));
     }
 
     #[test]
