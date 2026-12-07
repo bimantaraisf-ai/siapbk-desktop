@@ -255,29 +255,35 @@ export async function updateRplTrackerStatus(
   evalObj.status = toLegacyEvalStatus(input.status);
   if (notes) evalObj.revisionNote = notes;
 
+  const statusPelaksanaan = input.status === 'terlaksana' ? 'Terlaksana' : 'Rencana';
+
   await db.execute(
     `UPDATE rpl_documents SET
       semester = $1,
       service_component = $2,
       komponen_pop = $3,
       status = $4,
-      tanggal_rencana = $5,
-      waktu_mulai = $6,
-      waktu_selesai = $7,
-      tanggal_realisasi = $8,
-      catatan_evaluasi = $9,
-      evaluation_json = $10,
+      status_pelaksanaan = $5,
+      tanggal_rencana = $6,
+      waktu_mulai = $7,
+      waktu_selesai = $8,
+      tanggal_realisasi = $9,
+      tanggal_pelaksanaan = $10,
+      catatan_evaluasi = $11,
+      evaluation_json = $12,
       last_synced_at = ''
-    WHERE id = $11;`,
+    WHERE id = $13;`,
     [
       input.semester ?? doc.semester,
       toLegacySvcComp(pop),
       pop,
       input.status,
+      statusPelaksanaan,
       planDate,
       startTime,
       endTime,
       realizedDate,
+      realizedDate || doc.tanggal_pelaksanaan || '',
       notes,
       JSON.stringify(evalObj),
       input.id,

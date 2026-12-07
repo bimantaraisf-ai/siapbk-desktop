@@ -13,8 +13,11 @@ import type {
   AkpdQuestionRow,
   AkpdResponse,
   BehaviorLog,
+  BkEvaluationCategory,
+  BkJournalEntry,
   CounselingRecord,
   CustomInstrumentItemRow,
+  DimensiProfilLulusan,
   EarlyWarningItem,
   GuestBookEntry,
   HomeVisit,
@@ -24,6 +27,8 @@ import type {
   RplEvaluation,
   RplSteps,
   SchoolSettings,
+  ServiceActivityBucket,
+  ServiceActivityReport,
   SociometryChoice,
   SociometrySession,
   Student,
@@ -1067,6 +1072,16 @@ export function generateProtaPromes(rankedTopics: AkpdTopicRank[], targetClass: 
   return entries;
 }
 
+export function parseDimensiProfilLulusan(raw?: string | null): DimensiProfilLulusan[] {
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.map(String) as DimensiProfilLulusan[] : [];
+  } catch {
+    return [];
+  }
+}
+
 export function generateRplDraft(params: {
   topic: string;
   domain: ServiceDomain;
@@ -1082,31 +1097,79 @@ export function generateRplDraft(params: {
   steps: RplSteps;
   lkpdText: string;
   evaluation: RplEvaluation;
+  jenisLayanan: string;
+  alokasiWaktu: string;
+  identifikasiLayanan: string;
+  dimensiProfilLulusan: DimensiProfilLulusan[];
+  tujuanKhusus: string;
+  praktikPedagogis: string;
+  mitraLayanan: string;
+  lingkunganRuangFisik: string;
+  lingkunganRuangVirtual: string;
+  lingkunganBudayaBelajar: string;
+  pemanfaatanDigital: string;
+  kegiatanAwal: string;
+  intiMemahami: string;
+  intiMengaplikasi: string;
+  intiMerefleksi: string;
+  kegiatanPenutup: string;
+  asesmenProses: string;
+  asesmenHasil: string;
+  catatanTindakLanjut: string;
 } {
   const isResponsif = params.component === 'Layanan Responsif';
+  const jenisLayanan = isResponsif ? 'Konseling / Layanan Responsif' : 'Bimbingan Klasikal';
+  const alokasiWaktu = '2 JP x @ 45 Menit';
   const method = isResponsif
     ? 'Konseling / Diskusi Reflektif Kelompok Kecil, Role-Play, dan Kontrak Perilaku'
-    : 'Bimbingan Klasikal Interaktif (Curah Pendapat, Diskusi Kelompok, Studi Kasus)';
-  const media = 'Salindia (Slide) Interaktif, Lembar Kerja Peserta Didik (LKPD), Kartu Kasus, Alat Tulis';
+    : 'Diskusi Kelompok, Pemodelan (Modelling), dan Analisis Kasus';
+  const media = 'Slide Presentasi, Lembar Kerja Peserta Didik (LKPD), Kartu Kasus';
   const purpose = `Peserta didik kelas ${params.targetClass} mampu memahami, merefleksikan, dan menerapkan strategi praktis terkait "${params.topic}" selaras dengan capaian ${params.skkpdGoal}.`;
+  const tujuanKhusus =
+    `1. Peserta didik mampu menganalisis situasi nyata dan kebutuhan diri terkait "${params.topic}".\n` +
+    `2. Peserta didik mampu berkolaborasi menemukan alternatif sikap dan solusi positif bersama kelompok.\n` +
+    `3. Peserta didik mampu mempraktikkan langkah aksi nyata terkait "${params.topic}" dalam kehidupan sehari-hari.`;
+
+  const identifikasiLayanan =
+    `Materi "${params.topic}" mencakup pengetahuan faktual, konseptual, dan praktik yang dirancang sesuai kebutuhan serta kesiapan peserta didik kelas ${params.targetClass} pada bidang ${params.domain}.`;
+  const dimensiProfilLulusan: DimensiProfilLulusan[] = [
+    'Penalaran Kritis',
+    'Kolaborasi',
+    'Kemandirian',
+    'Komunikasi',
+  ];
+  const praktikPedagogis = `${method}. Dengan media: ${media}.`;
+  const mitraLayanan = 'Wali Kelas, Guru Mata Pelajaran, dan Rekan Sejawat';
+  const lingkunganRuangFisik = `Ruang kelas ${params.targetClass} / Ruang Bimbingan dan Konseling`;
+  const lingkunganRuangVirtual = 'Grup WhatsApp kelas / LMS sekolah untuk diskusi lanjutan dan pengumpulan umpan balik';
+  const lingkunganBudayaBelajar = 'Aktif, Berkesadaran, Berpartisipasi, dan Kolaboratif';
+  const pemanfaatanDigital = 'Slide interaktif dan formulir digital (Google Form / QR Evaluasi) untuk asesmen akhir';
+
+  const kegiatanAwal =
+    '1. Memberikan salam/sapaan hangat, mengecek kehadiran & kesiapan peserta didik, lalu mengajak berdoa.\n' +
+    `2. Guru BK memberikan pengantar singkat tentang tujuan layanan terkait "${params.topic}".\n` +
+    '3. Membina hubungan baik dan mencairkan suasana kelas melalui ice breaking yang menggembirakan.';
+  const intiMemahami =
+    '1. Menyajikan Situasi Pemantik: Guru BK menayangkan slide/gambar situasi nyata terkait "' +
+    params.topic +
+    '" untuk diamati dan dianalisis peserta didik.\n' +
+    '2. Membentuk kelompok kecil sesuai kesiapan dan gaya belajar peserta didik.';
+  const intiMengaplikasi =
+    '3. Mengkolaborasi: Guru BK membagikan LKPD/kartu kasus; tiap kelompok menganalisis dan mengaitkan dengan konsep materi.\n' +
+    '4. Mengkomunikasikan: Setiap kelompok mempresentasikan hasil analisis, kelompok lain menanggapi/bertanya, dan Guru BK mengklarifikasi.';
+  const intiMerefleksi =
+    '5. Memodelkan: Guru BK memfasilitasi 1–2 peserta didik untuk memodelkan contoh perilaku/keterampilan positif.\n' +
+    '6. Latihan berpasangan: Peserta didik berlatih meniru model secara berpasangan dan Guru BK memberi penguatan serta apresiasi.';
+  const kegiatanPenutup =
+    '1. Guru BK mengajak peserta didik melakukan refleksi sadar atas pengalaman dan pemahaman baru yang diperoleh.\n' +
+    '2. Peserta didik menuliskan satu komitmen tindakan nyata dan mengisi evaluasi singkat.\n' +
+    '3. Guru BK menyampaikan rencana layanan berikutnya dan menutup kegiatan dengan doa serta salam.';
 
   const steps: RplSteps = {
-    durasi: '1 × 45 Menit',
-    apersepsi:
-      '1. Guru BK membuka layanan dengan salam, doa, dan membangun suasana hangat.\n' +
-      '2. Apersepsi: Mengaitkan topik "' +
-      params.topic +
-      '" dengan situasi nyata yang sering dialami peserta didik di kelas.\n' +
-      '3. Menyampaikan tujuan layanan dan kontrak kesepakatan bersama.',
-    inti:
-      '1. Guru BK menayangkan pemantik kasus terkait topik dan mengajak siswa mengidentifikasi penyebab serta dampaknya.\n' +
-      '2. Peserta didik dibagi ke dalam kelompok kecil untuk mendiskusikan studi kasus pada LKPD.\n' +
-      '3. Setiap kelompok mempresentasikan solusi konkret dan langkah pencegahan yang dapat diterapkan mulai minggu ini.\n' +
-      '4. Guru BK memberikan penguatan konsep, klarifikasi nilai, dan strategi tindak lanjut.',
-    penutup:
-      '1. Peserta didik bersama Guru BK menyimpulkan poin kunci pembelajaran layanan.\n' +
-      '2. Siswa menuliskan satu komitmen aksi pribadi pada lembar refleksi.\n' +
-      '3. Guru BK menginformasikan layanan konseling lanjutan bagi siswa yang membutuhkan pendampingan khusus, lalu menutup dengan doa.',
+    durasi: alokasiWaktu,
+    apersepsi: kegiatanAwal,
+    inti: `${intiMemahami}\n\n${intiMengaplikasi}\n\n${intiMerefleksi}`,
+    penutup: kegiatanPenutup,
   };
 
   const lkpdText =
@@ -1120,14 +1183,45 @@ export function generateRplDraft(params: {
     `   a. ......................................................................................\n` +
     `   b. ......................................................................................`;
 
+  const asesmenProses =
+    'Guru BK mengamati keterlaksanaan sintaks Deep Learning, keaktifan, kerja sama kelompok, dan respons peserta didik menggunakan lembar observasi.';
+  const asesmenHasil =
+    'Peserta didik mengisi angket evaluasi setelah layanan meliputi Pemahaman Baru (Understanding), Perasaan Positif (Comfortable), dan Rencana Tindakan (Action).';
+  const catatanTindakLanjut =
+    'Peserta didik yang menunjukkan kebutuhan pendampingan khusus ditindaklanjuti melalui layanan konseling individu atau kelompok.';
+
   const evaluation: RplEvaluation = {
-    proses:
-      'Observasi keaktifan peserta didik selama diskusi, kesesuaian pelaksanaan dengan langkah RPL, serta antusiasme dalam menjawab pertanyaan pemantik (Skala 1–4).',
-    hasil:
-      'Pemahaman baru yang diperoleh peserta didik (Understanding), perasaan positif setelah mengikuti layanan (Comfortable), dan rencana tindakan nyata yang ditulis pada LKPD (Action).',
+    proses: asesmenProses,
+    hasil: asesmenHasil,
   };
 
-  return { purpose, method, media, steps, lkpdText, evaluation };
+  return {
+    purpose,
+    method,
+    media,
+    steps,
+    lkpdText,
+    evaluation,
+    jenisLayanan,
+    alokasiWaktu,
+    identifikasiLayanan,
+    dimensiProfilLulusan,
+    tujuanKhusus,
+    praktikPedagogis,
+    mitraLayanan,
+    lingkunganRuangFisik,
+    lingkunganRuangVirtual,
+    lingkunganBudayaBelajar,
+    pemanfaatanDigital,
+    kegiatanAwal,
+    intiMemahami,
+    intiMengaplikasi,
+    intiMerefleksi,
+    kegiatanPenutup,
+    asesmenProses,
+    asesmenHasil,
+    catatanTindakLanjut,
+  };
 }
 
 // ==================== MODUL 6: TATA PERSURATAN RESMI ====================
@@ -1469,6 +1563,270 @@ export function aggregateLapelprog(input: {
     homeVisitCount: filteredVisits.length,
     behaviorCount: filteredBehavior.length,
     guestBookCount: filteredGuests.length,
+  };
+}
+
+export const SERVICE_REPORT_COMPONENTS = [
+  'Layanan Dasar',
+  'Layanan Responsif',
+  'Perencanaan Individual',
+  'Dukungan Sistem',
+] as const;
+
+export function normalizeDomain(raw: string): ServiceDomain {
+  const lower = raw.trim().toLowerCase();
+  if (lower.includes('sosial')) return 'Sosial';
+  if (lower.includes('belajar')) return 'Belajar';
+  if (lower.includes('karir') || lower.includes('karier')) return 'Karier';
+  return 'Pribadi';
+}
+
+export function normalizeComponent4(raw: string): (typeof SERVICE_REPORT_COMPONENTS)[number] {
+  const lower = raw.trim().toLowerCase();
+  if (lower.includes('perencanaan') || lower.includes('peminatan')) return 'Perencanaan Individual';
+  if (lower.includes('responsif')) return 'Layanan Responsif';
+  if (lower.includes('dukungan')) return 'Dukungan Sistem';
+  return 'Layanan Dasar';
+}
+
+export function inferDomainFromText(raw: string): ServiceDomain {
+  const lower = raw.toLowerCase();
+  if (/(karier|karir|kuliah|kerja|jurusan)/.test(lower)) return 'Karier';
+  if (/(belajar|nilai|tugas|ujian|akademik)/.test(lower)) return 'Belajar';
+  if (/(sosial|teman|bully|konflik|keluarga)/.test(lower)) return 'Sosial';
+  return 'Pribadi';
+}
+
+function matchesActivityPeriod(
+  dateStr: string,
+  mode: 'Bulanan' | 'Semester Ganjil' | 'Semester Genap' | 'Tahun Pelajaran',
+  monthKey: string,
+  academicYear: string,
+): boolean {
+  const trimmed = dateStr.trim();
+  if (mode === 'Bulanan') return Boolean(monthKey.trim()) && trimmed.startsWith(monthKey.trim());
+  const parts = academicYear.split('/').map((p) => Number(p.trim()));
+  if (parts.length !== 2 || Number.isNaN(parts[0]) || Number.isNaN(parts[1]) || trimmed.length < 7) {
+    return true;
+  }
+  const [startY, endY] = parts;
+  const y = Number(trimmed.slice(0, 4));
+  const m = Number(trimmed.slice(5, 7));
+  if (mode === 'Semester Ganjil') return y === startY && m >= 7 && m <= 12;
+  if (mode === 'Semester Genap') return y === endY && m >= 1 && m <= 6;
+  return (y === startY && m >= 7 && m <= 12) || (y === endY && m >= 1 && m <= 6);
+}
+
+export function aggregateServiceActivityReport(input: {
+  mode: 'Bulanan' | 'Semester Ganjil' | 'Semester Genap' | 'Tahun Pelajaran';
+  monthKey: string;
+  academicYear: string;
+  journals: BkJournalEntry[];
+  rplDocuments: RplDocument[];
+  counselingRecords: CounselingRecord[];
+  students: Student[];
+}): ServiceActivityReport {
+  type Acc = { target: number; realisasi: number; l: number; p: number; total: number };
+  const byDom = new Map<string, Acc>(AKPD_SERVICE_DOMAINS.map((d) => [d, { target: 0, realisasi: 0, l: 0, p: 0, total: 0 }]));
+  const byComp = new Map<string, Acc>(SERVICE_REPORT_COMPONENTS.map((c) => [c, { target: 0, realisasi: 0, l: 0, p: 0, total: 0 }]));
+
+  const seenRpl = new Set<number>();
+  const seenCounseling = new Set<number>();
+  const activeStudents = input.students.filter((s) => s.status === 'Aktif');
+  const studentById = new Map(input.students.map((s) => [s.id, s]));
+
+  const countClassGender = (targetClass: string): [number, number] => {
+    const clean = targetClass.trim().toLowerCase();
+    const list =
+      !clean || clean === 'semua kelas'
+        ? activeStudents
+        : activeStudents.filter((s) => s.class_name.trim().toLowerCase() === clean);
+    return [list.filter((s) => s.gender === 'L').length, list.filter((s) => s.gender === 'P').length];
+  };
+
+  for (const j of input.journals) {
+    if (!matchesActivityPeriod(j.tanggal, input.mode, input.monthKey, input.academicYear)) continue;
+    const dom = normalizeDomain(j.bidang_layanan);
+    const comp = normalizeComponent4(j.komponen_layanan);
+    if (j.source_id && j.source_type === 'rpl') seenRpl.add(j.source_id);
+    if (j.source_id && j.source_type === 'counseling') seenCounseling.add(j.source_id);
+    const l = Math.max(0, j.jumlah_laki || 0);
+    const p = Math.max(0, j.jumlah_perempuan || 0);
+    const tot = Math.max(l + p, j.jumlah_peserta || 0);
+    for (const [map, key] of [[byDom, dom], [byComp, comp]] as const) {
+      const a = map.get(key)!;
+      a.realisasi += 1;
+      a.l += l;
+      a.p += p;
+      a.total += tot;
+    }
+  }
+
+  for (const rpl of input.rplDocuments) {
+    const effDate =
+      (rpl.tanggal_realisasi ?? '').trim() ||
+      (rpl.tanggal_pelaksanaan ?? '').trim() ||
+      (rpl.tanggal_rencana ?? '').trim() ||
+      rpl.created_at;
+    const inPeriod =
+      input.mode === 'Bulanan'
+        ? matchesActivityPeriod(effDate, 'Bulanan', input.monthKey, input.academicYear)
+        : input.mode === 'Semester Ganjil'
+          ? rpl.academic_year === input.academicYear && rpl.semester === 'Ganjil'
+          : input.mode === 'Semester Genap'
+            ? rpl.academic_year === input.academicYear && rpl.semester === 'Genap'
+            : rpl.academic_year === input.academicYear;
+    if (!inPeriod) continue;
+    const dom = normalizeDomain(rpl.service_domain);
+    const comp = normalizeComponent4((rpl.komponen_pop ?? '').trim() || rpl.service_component);
+    byDom.get(dom)!.target += 1;
+    byComp.get(comp)!.target += 1;
+    const isDone = rpl.status === 'terlaksana' || rpl.status_pelaksanaan === 'Terlaksana';
+    if (isDone && !seenRpl.has(rpl.id)) {
+      const [l, p] = countClassGender(rpl.target_class);
+      for (const [map, key] of [[byDom, dom], [byComp, comp]] as const) {
+        const a = map.get(key)!;
+        a.realisasi += 1;
+        a.l += l;
+        a.p += p;
+        a.total += l + p;
+      }
+    }
+  }
+
+  for (const c of input.counselingRecords) {
+    if (seenCounseling.has(c.id)) continue;
+    if (!matchesActivityPeriod(c.session_date, input.mode, input.monthKey, input.academicYear)) continue;
+    const dom = inferDomainFromText(`${c.symptoms} ${c.diagnosis} ${c.summary}`);
+    const st = studentById.get(c.student_id);
+    const isP = st?.gender === 'P';
+    for (const [map, key] of [[byDom, dom], [byComp, 'Layanan Responsif']] as const) {
+      const a = map.get(key)!;
+      a.realisasi += 1;
+      a.l += isP ? 0 : 1;
+      a.p += isP ? 1 : 0;
+      a.total += 1;
+    }
+  }
+
+  const toBuckets = (keys: readonly string[], map: Map<string, Acc>): ServiceActivityBucket[] =>
+    keys.map((k) => {
+      const a = map.get(k)!;
+      const pct =
+        a.target > 0
+          ? Math.round((a.realisasi / a.target) * 1000) / 10
+          : a.realisasi > 0
+            ? 100
+            : 0;
+      return {
+        key: k,
+        label: k,
+        target: a.target,
+        realisasi: a.realisasi,
+        siswaLaki: a.l,
+        siswaPerempuan: a.p,
+        siswaTotal: a.total,
+        persentase: pct,
+      };
+    });
+
+  const byBidang = toBuckets(AKPD_SERVICE_DOMAINS, byDom);
+  const byKomponen = toBuckets(SERVICE_REPORT_COMPONENTS, byComp);
+  const totalTarget = byBidang.reduce((s, b) => s + b.target, 0);
+  const totalRealisasi = byBidang.reduce((s, b) => s + b.realisasi, 0);
+  const totalSiswaLaki = byBidang.reduce((s, b) => s + b.siswaLaki, 0);
+  const totalSiswaPerempuan = byBidang.reduce((s, b) => s + b.siswaPerempuan, 0);
+  const totalSiswa = byBidang.reduce((s, b) => s + b.siswaTotal, 0);
+  const overallPersentase =
+    totalTarget > 0
+      ? Math.round((totalRealisasi / totalTarget) * 1000) / 10
+      : totalRealisasi > 0
+        ? 100
+        : 0;
+
+  const periodLabel =
+    input.mode === 'Bulanan'
+      ? `Bulan ${input.monthKey}`
+      : input.mode === 'Tahun Pelajaran'
+        ? `Tahun Pelajaran ${input.academicYear}`
+        : `${input.mode} TA ${input.academicYear}`;
+
+  return {
+    mode: input.mode,
+    periodLabel,
+    totalTarget,
+    totalRealisasi,
+    totalSiswaLaki,
+    totalSiswaPerempuan,
+    totalSiswa,
+    overallPersentase,
+    byBidang,
+    byKomponen,
+  };
+}
+
+export function computeBkEvaluationMetrics(input: {
+  sintaksJson: string;
+  waktu: number;
+  media: number;
+  antusiasme: number;
+  understanding: number;
+  comfortable: number;
+  action: number;
+}): {
+  waktu: number;
+  media: number;
+  antusiasme: number;
+  prosesPersentase: number;
+  understanding: number;
+  comfortable: number;
+  action: number;
+  hasilKetuntasanPct: number;
+  hasilKategori: BkEvaluationCategory;
+} {
+  let syntaxPct = 100;
+  try {
+    const parsed = JSON.parse(input.sintaksJson || '{}') as Record<string, unknown>;
+    const vals = Object.values(parsed);
+    if (vals.length > 0) {
+      const done = vals.filter((v) => v === true || (typeof v === 'number' && v > 0)).length;
+      syntaxPct = (done / vals.length) * 100;
+    }
+  } catch {
+    syntaxPct = 100;
+  }
+  const clampScore = (n: number) => Math.max(1, Math.min(4, Math.round(n || 1)));
+  const clampPct = (n: number) => Math.max(0, Math.min(100, Number(n) || 0));
+
+  const waktu = clampScore(input.waktu);
+  const media = clampScore(input.media);
+  const antusiasme = clampScore(input.antusiasme);
+  const rubricPct = ((waktu + media + antusiasme) / 12) * 100;
+  const prosesPersentase = Math.round((syntaxPct * 0.5 + rubricPct * 0.5) * 10) / 10;
+
+  const understanding = clampPct(input.understanding);
+  const comfortable = clampPct(input.comfortable);
+  const action = clampPct(input.action);
+  const hasilKetuntasanPct = Math.round(((understanding + comfortable + action) / 3) * 10) / 10;
+  const hasilKategori: BkEvaluationCategory =
+    hasilKetuntasanPct >= 85
+      ? 'Sangat Baik'
+      : hasilKetuntasanPct >= 70
+        ? 'Baik'
+        : hasilKetuntasanPct >= 55
+          ? 'Cukup'
+          : 'Perlu Perbaikan';
+
+  return {
+    waktu,
+    media,
+    antusiasme,
+    prosesPersentase,
+    understanding,
+    comfortable,
+    action,
+    hasilKetuntasanPct,
+    hasilKategori,
   };
 }
 

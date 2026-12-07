@@ -593,6 +593,12 @@ fn tool_get_app_summary(conn: &Connection) -> Result<JsonValue, String> {
         .unwrap_or(0);
 
     let rpl_stats = get_rpl_tracker_stats_on_conn(conn, &RplTrackerFilter::default())?;
+    let journal_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bk_journals;", [], |r| r.get(0))
+        .unwrap_or(0);
+    let eval_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bk_evaluations;", [], |r| r.get(0))
+        .unwrap_or(0);
 
     let upcoming_agendas: Vec<JsonValue> =
         list_unified_calendar_events_on_conn(conn, Some(&today), None)?
@@ -630,6 +636,10 @@ fn tool_get_app_summary(conn: &Connection) -> Result<JsonValue, String> {
         "activeCases": {
             "openInbox": active_inbox,
             "upcomingFollowUps": pending_followups,
+        },
+        "administration": {
+            "journalCount": journal_count,
+            "evaluationCount": eval_count,
         },
         "upcomingAgendas": upcoming_agendas,
     }))
@@ -792,7 +802,8 @@ fn tool_list_rpl_documents(conn: &Connection, args: &JsonValue) -> Result<JsonVa
 
     let sql = format!(
         "SELECT id, academic_year, semester, target_class, komponen_pop, service_domain,
-                topic, status, tanggal_rencana, waktu_mulai, waktu_selesai, tanggal_realisasi
+                topic, status, tanggal_rencana, waktu_mulai, waktu_selesai, tanggal_realisasi,
+                jenis_layanan, alokasi_waktu, status_pelaksanaan, dimensi_profil_lulusan
          FROM rpl_documents
          {where_sql}
          ORDER BY id DESC
@@ -821,6 +832,10 @@ fn tool_list_rpl_documents(conn: &Connection, args: &JsonValue) -> Result<JsonVa
             "waktuMulai": r.get::<_, Option<String>>(9).ok().flatten(),
             "waktuSelesai": r.get::<_, Option<String>>(10).ok().flatten(),
             "tanggalRealisasi": r.get::<_, Option<String>>(11).ok().flatten(),
+            "jenisLayanan": r.get::<_, String>(12).unwrap_or_default(),
+            "alokasiWaktu": r.get::<_, String>(13).unwrap_or_default(),
+            "statusPelaksanaan": r.get::<_, String>(14).unwrap_or_default(),
+            "dimensiProfilLulusan": r.get::<_, String>(15).unwrap_or_default(),
         }));
     }
 
@@ -1737,7 +1752,27 @@ pub(crate) fn build_grounded_context_block(
             "kegiatan",
         ],
     );
-    let wants_rpl = contains_any_keyword(&msg_lower, &["rpl", "program", "progres", "layanan"]);
+    let wants_rpl = contains_any_keyword(
+        &msg_lower,
+        &["rpl", "program", "progres", "layanan", "deep learning", "dimensi"],
+    );
+    let wants_journal = contains_any_keyword(
+        &msg_lower,
+        &["jurnal", "kegiatan", "laporan", "rekap", "layanan", "pelayanan", "konseling"],
+    );
+    let wants_evaluation = contains_any_keyword(
+        &msg_lower,
+        &[
+            "evaluasi",
+            "tindak lanjut",
+            "understanding",
+            "comfortable",
+            "action",
+            "ketuntasan",
+            "sintaks",
+            "deep learning",
+        ],
+    );
     let wants_students_kw = contains_any_keyword(
         &msg_lower,
         &[
@@ -1877,7 +1912,7 @@ pub(crate) fn build_grounded_context_block(
 
     if wants_rpl {
         let stats = get_rpl_tracker_stats_on_conn(conn, &RplTrackerFilter::default()).ok();
-        let _ = writeln!(out, "\nProgram & RPL:");
+        let _ = writeln!(out, "\nProgram & RPL Deep Learning:");
         if let Some(st) = stats {
             let _ = writeln!(
                 out,
@@ -1891,7 +1926,8 @@ pub(crate) fn build_grounded_context_block(
             );
             if st.total > 0
                 && let Ok(mut stmt) = conn.prepare(
-                    "SELECT target_class, komponen_pop, service_domain, topic, status, tanggal_rencana
+                    "SELECT target_class, komponen_pop, service_domain, topic, status, tanggal_rencana,
+                            jenis_layanan, dimensi_profil_lulusan, praktik_pedagogis
                      FROM rpl_documents
                      ORDER BY CASE status WHEN 'tertunda' THEN 0 WHEN 'draft' THEN 1 WHEN 'terjadwal' THEN 2 ELSE 3 END, id DESC
                      LIMIT 10;",
@@ -1910,10 +1946,25 @@ pub(crate) fn build_grounded_context_block(
                         .flatten()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| "belum dijadwalkan".to_string());
+                    let jenis: String = r.get(6).unwrap_or_default();
+                    let dimensi_raw: String = r.get(7).unwrap_or_default();
+                    let dimensi_list = serde_json::from_str::<Vec<String>>(&dimensi_raw)
+                        .unwrap_or_default()
+                        .join(", ");
+                    let dim_note = if dimensi_list.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | Dimensi: {}", truncate_chars(&dimensi_list, 55))
+                    };
+                    let jenis_note = if jenis.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({jenis})")
+                    };
                     let _ = writeln!(
                         out,
-                        "  * [{status}] {} (Kelas {cls}, {pop} • {dom}, rencana: {plan})",
-                        truncate_chars(&topic, 70)
+                        "  * [{status}] {}{jenis_note} (Kelas {cls}, {pop} • {dom}, rencana: {plan}{dim_note})",
+                        truncate_chars(&topic, 65)
                     );
                 }
             }
@@ -1922,7 +1973,84 @@ pub(crate) fn build_grounded_context_block(
         }
     }
 
-    if !wants_agenda && !wants_students && !wants_rpl
+    if wants_journal {
+        let total_j: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bk_journals;", [], |r| r.get(0))
+            .unwrap_or(0);
+        let total_peserta: i64 = conn
+            .query_row("SELECT COALESCE(SUM(jumlah_peserta), 0) FROM bk_journals;", [], |r| r.get(0))
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "\nJurnal BK (Total: {total_j} kegiatan, {total_peserta} peserta terlayani):"
+        );
+        if total_j == 0 {
+            let _ = writeln!(out, "- Belum ada entri Jurnal BK.");
+        } else if let Ok(mut stmt) = conn.prepare(
+            "SELECT tanggal, bidang_layanan, komponen_layanan, jenis_kegiatan, sasaran, jumlah_peserta, hasil_tindak_lanjut
+             FROM bk_journals
+             ORDER BY tanggal DESC, id DESC
+             LIMIT 8;",
+        ) && let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let tgl: String = r.get(0).unwrap_or_default();
+                let bid: String = r.get(1).unwrap_or_default();
+                let komp: String = r.get(2).unwrap_or_default();
+                let jenis: String = r.get(3).unwrap_or_default();
+                let sas: String = r.get(4).unwrap_or_default();
+                let jml: i64 = r.get(5).unwrap_or(0);
+                let hasil: String = r.get(6).unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "- {tgl} | {} | {bid} ({komp}) | Sasaran: {sas} ({jml} siswa) | Hasil: {}",
+                    truncate_chars(&jenis, 60),
+                    truncate_chars(&hasil, 60)
+                );
+            }
+        }
+    }
+
+    if wants_evaluation {
+        let (total_ev, avg_proses, avg_hasil): (i64, f64, f64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(AVG(proses_persentase), 0), COALESCE(AVG(hasil_ketuntasan_pct), 0)
+                 FROM bk_evaluations;",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, 0.0, 0.0));
+        let _ = writeln!(
+            out,
+            "\nEvaluasi Pelaksanaan BK (Total: {total_ev} laporan | Rerata Proses: {avg_proses:.1}% | Rerata Ketuntasan Hasil UCA: {avg_hasil:.1}%):"
+        );
+        if total_ev == 0 {
+            let _ = writeln!(out, "- Belum ada laporan Evaluasi Pelaksanaan BK.");
+        } else if let Ok(mut stmt) = conn.prepare(
+            "SELECT tanggal_evaluasi, judul_program, bidang_layanan, proses_persentase,
+                    hasil_ketuntasan_pct, hasil_kategori, rekomendasi_tindak_lanjut
+             FROM bk_evaluations
+             ORDER BY tanggal_evaluasi DESC, id DESC
+             LIMIT 6;",
+        ) && let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let tgl: String = r.get(0).unwrap_or_default();
+                let judul: String = r.get(1).unwrap_or_default();
+                let bid: String = r.get(2).unwrap_or_default();
+                let pr: f64 = r.get(3).unwrap_or(0.0);
+                let hs: f64 = r.get(4).unwrap_or(0.0);
+                let kat: String = r.get(5).unwrap_or_default();
+                let rek: String = r.get(6).unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "- {tgl} | {} ({bid}) | Proses: {pr:.1}% | Hasil: {hs:.1}% ({kat}) | Rekomendasi: {}",
+                    truncate_chars(&judul, 60),
+                    truncate_chars(&rek, 70)
+                );
+            }
+        }
+    }
+
+    if !wants_agenda && !wants_students && !wants_rpl && !wants_journal && !wants_evaluation
         && let Ok(summary) = tool_get_app_summary(conn)
     {
         let st_active = summary["students"]["active"].as_i64().unwrap_or(0);
@@ -1930,9 +2058,11 @@ pub(crate) fn build_grounded_context_block(
         let rpl_total = summary["rplProgress"]["total"].as_i64().unwrap_or(0);
         let rpl_done = summary["rplProgress"]["terlaksana"].as_i64().unwrap_or(0);
         let open_inbox = summary["activeCases"]["openInbox"].as_i64().unwrap_or(0);
+        let j_cnt = summary["administration"]["journalCount"].as_i64().unwrap_or(0);
+        let e_cnt = summary["administration"]["evaluationCount"].as_i64().unwrap_or(0);
         let _ = writeln!(
             out,
-            "\nRingkasan Umum: {st_active} siswa aktif ({st_risk} tanda risiko), {rpl_done}/{rpl_total} RPL terlaksana, {open_inbox} antrean kotak masalah aktif."
+            "\nRingkasan Umum: {st_active} siswa aktif ({st_risk} tanda risiko), {rpl_done}/{rpl_total} RPL terlaksana, {j_cnt} entri Jurnal BK, {e_cnt} Evaluasi BK, {open_inbox} antrean kotak masalah aktif."
         );
     }
 
@@ -3178,6 +3308,28 @@ mod tests {
         assert!(prompt_rpl.contains("Total 1 dokumen"));
         assert!(prompt_rpl.contains("Terjadwal: 1"));
         assert!(prompt_rpl.contains("Strategi Belajar Efektif"));
+
+        conn.execute(
+            "INSERT INTO bk_journals (tanggal, bidang_layanan, komponen_layanan, jenis_kegiatan, sasaran, jumlah_peserta, hasil_tindak_lanjut)
+             VALUES ('2026-12-03', 'Belajar', 'Layanan Dasar', 'Bimbingan Klasikal: Strategi Belajar', 'XI-A', 30, 'Siswa aktif');",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bk_evaluations (judul_program, periode, tanggal_evaluasi, bidang_layanan, komponen_layanan, sasaran, proses_persentase, hasil_ketuntasan_pct, hasil_kategori, rekomendasi_tindak_lanjut)
+             VALUES ('Evaluasi Strategi Belajar', '2026-12', '2026-12-03', 'Belajar', 'Layanan Dasar', 'XI-A', 95.0, 88.0, 'Sangat Baik', 'Lanjut pendampingan');",
+            [],
+        )
+        .unwrap();
+
+        let prompt_journal = build_grounded_system_prompt(conn, "Ringkas jurnal kegiatan BK", today);
+        assert!(prompt_journal.contains("Jurnal BK (Total: 1 kegiatan, 30 peserta terlayani)"));
+        assert!(prompt_journal.contains("Bimbingan Klasikal: Strategi Belajar"));
+
+        let prompt_eval = build_grounded_system_prompt(conn, "Bagaimana evaluasi pelaksanaan BK?", today);
+        assert!(prompt_eval.contains("Evaluasi Pelaksanaan BK (Total: 1 laporan"));
+        assert!(prompt_eval.contains("Evaluasi Strategi Belajar"));
+        assert!(prompt_eval.contains("Sangat Baik"));
     }
 
     #[test]

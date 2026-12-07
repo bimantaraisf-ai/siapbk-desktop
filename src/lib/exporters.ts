@@ -15,21 +15,26 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   formatAkpdSummaryLines,
+  parseDimensiProfilLulusan,
   summarizeStudentAkpdResponse,
   type LapelprogReport,
   type ProtaPromesEntry,
   type StudentAkpdSummary,
   type Workload24JpResult,
 } from './bkLogic';
-import type {
-  AkpdQuestionRow,
-  AkpdResponse,
-  LetterContentPayload,
-  RplDocument,
-  RplEvaluation,
-  RplSteps,
-  SchoolSettings,
-  Student360Detail,
+import {
+  DIMENSI_PROFIL_LULUSAN,
+  type AkpdQuestionRow,
+  type AkpdResponse,
+  type BkEvaluationEntry,
+  type BkJournalEntry,
+  type LetterContentPayload,
+  type RplDocument,
+  type RplEvaluation,
+  type RplSteps,
+  type SchoolSettings,
+  type ServiceActivityReport,
+  type Student360Detail,
 } from '../types/models';
 
 function dataUrlToUint8Array(dataUrl: string): Uint8Array | null {
@@ -210,25 +215,92 @@ function drawKopPdf(doc: jsPDF, settings: SchoolSettings): number {
   return y + 8;
 }
 
+function extractRplDeepLearningView(rpl: RplDocument, settings: SchoolSettings) {
+  const steps = JSON.parse(rpl.steps_json || '{}') as Partial<RplSteps>;
+  const evaluation = JSON.parse(rpl.evaluation_json || '{}') as Partial<RplEvaluation>;
+  const selectedDimensi = new Set(parseDimensiProfilLulusan(rpl.dimensi_profil_lulusan));
+  const satuanPendidikan = (rpl.satuan_pendidikan ?? '').trim() || settings.school_name;
+  const kelasSemester = (rpl.kelas_semester ?? '').trim() || `${rpl.target_class} / ${rpl.semester}`;
+  const komponen = (rpl.komponen_pop ?? '').trim() || rpl.service_component;
+  const jenisLayanan = (rpl.jenis_layanan ?? '').trim() || 'Bimbingan Klasikal';
+  const alokasiWaktu = (rpl.alokasi_waktu ?? '').trim() || steps.durasi || '2 JP x @ 45 Menit';
+  const tanggalPelaksanaan =
+    (rpl.tanggal_pelaksanaan ?? '').trim() ||
+    (rpl.tanggal_realisasi ?? '').trim() ||
+    (rpl.tanggal_rencana ?? '').trim() ||
+    '-';
+  const statusPelaksanaan =
+    rpl.status_pelaksanaan === 'Terlaksana' || rpl.status === 'terlaksana' ? 'Terlaksana' : 'Rencana';
+
+  const tujuanUmum = (rpl.tujuan_umum ?? '').trim() || rpl.purpose || '-';
+  const tujuanKhusus = (rpl.tujuan_khusus ?? '').trim();
+  const praktikPedagogis =
+    (rpl.praktik_pedagogis ?? '').trim() ||
+    [rpl.method, rpl.media ? `Media: ${rpl.media}` : ''].filter(Boolean).join('. ') ||
+    '-';
+  const lingkunganLines = [
+    rpl.lingkungan_ruang_fisik ? `• Ruang Fisik: ${rpl.lingkungan_ruang_fisik}` : '',
+    rpl.lingkungan_ruang_virtual ? `• Ruang Virtual: ${rpl.lingkungan_ruang_virtual}` : '',
+    rpl.lingkungan_budaya_belajar ? `• Budaya Belajar: ${rpl.lingkungan_budaya_belajar}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  return {
+    satuanPendidikan,
+    kelasSemester,
+    komponen,
+    jenisLayanan,
+    alokasiWaktu,
+    tanggalPelaksanaan,
+    statusPelaksanaan,
+    identifikasi: (rpl.identifikasi_layanan ?? '').trim() || '-',
+    selectedDimensi,
+    capaian: (rpl.capaian_layanan ?? '').trim() || rpl.skkpd_goal || '-',
+    topik: rpl.topic || '-',
+    tujuanText: tujuanKhusus
+      ? `Tujuan Umum:\n${tujuanUmum}\n\nTujuan Khusus:\n${tujuanKhusus}`
+      : `Tujuan Umum:\n${tujuanUmum}`,
+    praktikPedagogis,
+    mitra: (rpl.mitra_layanan ?? '').trim() || '-',
+    lingkungan: lingkunganLines || '-',
+    pemanfaatanDigital: (rpl.pemanfaatan_digital ?? '').trim() || '-',
+    kegiatanAwal: (rpl.kegiatan_awal ?? '').trim() || steps.apersepsi || '-',
+    intiMemahami: (rpl.inti_memahami ?? '').trim() || steps.inti || '-',
+    intiMengaplikasi: (rpl.inti_mengaplikasi ?? '').trim() || '-',
+    intiMerefleksi: (rpl.inti_merefleksi ?? '').trim() || '-',
+    kegiatanPenutup: (rpl.kegiatan_penutup ?? '').trim() || steps.penutup || '-',
+    asesmenProses: (rpl.asesmen_proses ?? '').trim() || evaluation.proses || '-',
+    asesmenHasil: (rpl.asesmen_hasil ?? '').trim() || evaluation.hasil || '-',
+    catatanTindakLanjut:
+      (rpl.catatan_tindak_lanjut ?? '').trim() ||
+      (rpl.catatan_evaluasi ?? '').trim() ||
+      evaluation.revisionNote ||
+      '-',
+  };
+}
+
 export async function buildRplDocxBytes(
   rpl: RplDocument,
   settings: SchoolSettings,
 ): Promise<Uint8Array> {
-  const steps = JSON.parse(rpl.steps_json || '{}') as Partial<RplSteps>;
-  const evaluation = JSON.parse(rpl.evaluation_json || '{}') as Partial<RplEvaluation>;
+  const v = extractRplDeepLearningView(rpl, settings);
+  const dimensiText = DIMENSI_PROFIL_LULUSAN.map(
+    (d, i) => `${i + 1}. ${d}${v.selectedDimensi.has(d) ? ' √' : ''}`,
+  ).join('\n');
 
   const row = (label: string, value: string) =>
     new TableRow({
       children: [
         new TableCell({
           width: { size: 28, type: WidthType.PERCENTAGE },
-          children: [new Paragraph({ children: [new TextRun({ text: label, bold: true, size: 20 })] })],
+          children: [new Paragraph({ children: [new TextRun({ text: label, bold: true, size: 19 })] })],
         }),
         new TableCell({
           width: { size: 72, type: WidthType.PERCENTAGE },
           children: value
             .split('\n')
-            .map((line) => new Paragraph({ children: [new TextRun({ text: line, size: 20 })] })),
+            .map((line) => new Paragraph({ children: [new TextRun({ text: line, size: 19 })] })),
         }),
       ],
     });
@@ -240,44 +312,70 @@ export async function buildRplDocxBytes(
           ...makeKopHeaderDocx(settings),
           new Paragraph({
             alignment: AlignmentType.CENTER,
-            spacing: { after: 180 },
             children: [
               new TextRun({
-                text: 'RENCANA PELAKSANAAN LAYANAN (RPL) BIMBINGAN DAN KONSELING',
+                text: 'RENCANA PELAKSANAAN LAYANAN BIMBINGAN KONSELING',
                 bold: true,
                 size: 24,
+              }),
+            ],
+          }),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            children: [new TextRun({ text: 'PENDEKATAN DEEP LEARNING', bold: true, size: 22 })],
+          }),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 160 },
+            children: [
+              new TextRun({
+                text: `${v.satuanPendidikan.toUpperCase()} • TAHUN PELAJARAN ${rpl.academic_year}`,
+                bold: true,
+                size: 20,
               }),
             ],
           }),
           new Table({
             width: { size: 100, type: WidthType.PERCENTAGE },
             rows: [
-              row('Tahun Ajaran / Semester', `${rpl.academic_year} / ${rpl.semester}`),
-              row('Sasaran Kelas', rpl.target_class),
-              row('Komponen Layanan', rpl.service_component),
-              row('Bidang Layanan', rpl.service_domain),
-              row('Topik / Tema Layanan', rpl.topic),
-              row('Capaian Layanan (SKKPD)', rpl.skkpd_goal),
-              row('Tujuan Layanan', rpl.purpose),
-              row('Metode / Teknik', rpl.method),
-              row('Media / Alat', rpl.media),
-              row('Alokasi Waktu', steps.durasi || '1 × 45 Menit'),
-              row('A. Tahap Pendahuluan', steps.apersepsi || '-'),
-              row('B. Tahap Inti', steps.inti || '-'),
-              row('C. Tahap Penutup', steps.penutup || '-'),
-              row('Evaluasi Proses', evaluation.proses || '-'),
-              row('Evaluasi Hasil', evaluation.hasil || '-'),
+              row('Nama Satuan Pendidikan', v.satuanPendidikan),
+              row('Kelas / Semester', v.kelasSemester),
+              row('Komponen / Bidang', `${v.komponen} / Bidang ${rpl.service_domain}`),
+              row('Materi / Topik Layanan', v.topik),
+              row('Jenis Layanan', v.jenisLayanan),
+              row('Alokasi Waktu', v.alokasiWaktu),
+              row('Tanggal / Status', `${v.tanggalPelaksanaan} (${v.statusPelaksanaan})`),
+              row('Identifikasi Layanan', v.identifikasi),
+              row('Dimensi Profil Lulusan', dimensiText),
+              row('Capaian Layanan', v.capaian),
+              row('Tujuan Layanan', v.tujuanText),
+              row('Praktik Pedagogis', v.praktikPedagogis),
+              row('Mitra Layanan', v.mitra),
+              row('Lingkungan Belajar', v.lingkungan),
+              row('Pemanfaatan Digital', v.pemanfaatanDigital),
+              row('Langkah A. Awal\n(Berkesadaran, Bergembira)', v.kegiatanAwal),
+              row('Langkah B. Inti — Memahami\n(Berkesadaran, Bermakna)', v.intiMemahami),
+              row('Langkah B. Inti — Mengaplikasi\n(Bermakna, Bergembira)', v.intiMengaplikasi),
+              row('Langkah B. Inti — Merefleksi\n(Berkesadaran, Bermakna)', v.intiMerefleksi),
+              row('Langkah C. Penutup\n(Berkesadaran)', v.kegiatanPenutup),
+              row('Asesmen Proses', v.asesmenProses),
+              row('Asesmen Hasil', v.asesmenHasil),
+              row('Catatan & Tindak Lanjut', v.catatanTindakLanjut),
             ],
           }),
-          new Paragraph({ text: '', spacing: { after: 220 } }),
-          new Paragraph({
-            spacing: { after: 100 },
-            children: [new TextRun({ text: 'LAMPIRAN: LEMBAR KERJA PESERTA DIDIK (LKPD)', bold: true, size: 22 })],
-          }),
-          ...rpl.lkpd_text
-            .split('\n')
-            .map((line) => new Paragraph({ children: [new TextRun({ text: line, size: 20 })] })),
-          new Paragraph({ text: '', spacing: { after: 280 } }),
+          ...(rpl.lkpd_text.trim()
+            ? [
+                new Paragraph({ text: '', spacing: { after: 180 } }),
+                new Paragraph({
+                  spacing: { after: 80 },
+                  children: [new TextRun({ text: 'LAMPIRAN: LEMBAR KERJA PESERTA DIDIK (LKPD)', bold: true, size: 21 })],
+                }),
+                ...rpl.lkpd_text
+                  .split('\n')
+                  .map((line) => new Paragraph({ children: [new TextRun({ text: line, size: 19 })] })),
+              ]
+            : []),
+          new Paragraph({ text: '', spacing: { after: 240 } }),
           makeSignatureDocx(settings),
         ],
       },
@@ -313,38 +411,60 @@ function drawSignaturePdf(
 }
 
 export function buildRplPdfBytes(rpl: RplDocument, settings: SchoolSettings): Uint8Array {
-  const steps = JSON.parse(rpl.steps_json || '{}') as Partial<RplSteps>;
-  const evaluation = JSON.parse(rpl.evaluation_json || '{}') as Partial<RplEvaluation>;
+  const v = extractRplDeepLearningView(rpl, settings);
+  const dimensiText = DIMENSI_PROFIL_LULUSAN.map(
+    (d, i) => `${i + 1}. ${d}${v.selectedDimensi.has(d) ? ' [v]' : ''}`,
+  ).join('\n');
+
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
   let y = drawKopPdf(doc, settings);
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
-  doc.text('RENCANA PELAKSANAAN LAYANAN (RPL) BIMBINGAN DAN KONSELING', doc.internal.pageSize.getWidth() / 2, y, {
-    align: 'center',
-  });
-  y += 6;
+  doc.text('RENCANA PELAKSANAAN LAYANAN BIMBINGAN KONSELING', pageWidth / 2, y, { align: 'center' });
+  y += 4.5;
+  doc.setFontSize(10);
+  doc.text('PENDEKATAN DEEP LEARNING', pageWidth / 2, y, { align: 'center' });
+  y += 4.5;
+  doc.setFontSize(9.5);
+  doc.text(
+    `${v.satuanPendidikan.toUpperCase()} • TAHUN PELAJARAN ${rpl.academic_year}`,
+    pageWidth / 2,
+    y,
+    { align: 'center' },
+  );
+  y += 5;
 
   autoTable(doc, {
     startY: y,
+    margin: { left: 14, right: 14 },
     theme: 'grid',
-    styles: { fontSize: 9, cellPadding: 2.5, textColor: [15, 23, 42] },
-    columnStyles: { 0: { cellWidth: 46, fontStyle: 'bold', fillColor: [241, 245, 249] } },
+    styles: { fontSize: 8.5, cellPadding: 2.2, textColor: [15, 23, 42], overflow: 'linebreak', valign: 'top' },
+    columnStyles: { 0: { cellWidth: 48, fontStyle: 'bold', fillColor: [241, 245, 249] } },
     body: [
-      ['Tahun / Semester', `${rpl.academic_year} / ${rpl.semester}`],
-      ['Kelas Sasaran', rpl.target_class],
-      ['Komponen Layanan', rpl.service_component],
-      ['Bidang Layanan', rpl.service_domain],
-      ['Topik Layanan', rpl.topic],
-      ['Aspek SKKPD', rpl.skkpd_goal],
-      ['Tujuan Layanan', rpl.purpose],
-      ['Metode & Media', `${rpl.method} | ${rpl.media}`],
-      ['Tahap Pendahuluan', steps.apersepsi || '-'],
-      ['Tahap Inti', steps.inti || '-'],
-      ['Tahap Penutup', steps.penutup || '-'],
-      ['Evaluasi Proses', evaluation.proses || '-'],
-      ['Evaluasi Hasil', evaluation.hasil || '-'],
-      ['Draf LKPD Siswa', rpl.lkpd_text || '-'],
+      ['Nama Satuan Pendidikan', v.satuanPendidikan],
+      ['Kelas / Semester', v.kelasSemester],
+      ['Komponen / Bidang', `${v.komponen} / Bidang ${rpl.service_domain}`],
+      ['Topik / Jenis Layanan', `${v.topik} (${v.jenisLayanan})`],
+      ['Alokasi Waktu / Tanggal', `${v.alokasiWaktu} | ${v.tanggalPelaksanaan} (${v.statusPelaksanaan})`],
+      ['Identifikasi Layanan', v.identifikasi],
+      ['Dimensi Profil Lulusan', dimensiText],
+      ['Capaian Layanan', v.capaian],
+      ['Tujuan Layanan', v.tujuanText],
+      ['Praktik Pedagogis', v.praktikPedagogis],
+      ['Mitra Layanan', v.mitra],
+      ['Lingkungan Belajar', v.lingkungan],
+      ['Pemanfaatan Digital', v.pemanfaatanDigital],
+      ['A. Awal\n(Berkesadaran, Bergembira)', v.kegiatanAwal],
+      ['B. Inti — Memahami\n(Berkesadaran, Bermakna)', v.intiMemahami],
+      ['B. Inti — Mengaplikasi\n(Bermakna, Bergembira)', v.intiMengaplikasi],
+      ['B. Inti — Merefleksi\n(Berkesadaran, Bermakna)', v.intiMerefleksi],
+      ['C. Penutup\n(Berkesadaran)', v.kegiatanPenutup],
+      ['Asesmen Proses', v.asesmenProses],
+      ['Asesmen Hasil', v.asesmenHasil],
+      ['Catatan & Tindak Lanjut', v.catatanTindakLanjut],
+      ...(rpl.lkpd_text.trim() ? [['Lampiran LKPD', rpl.lkpd_text]] : []),
     ],
   });
 
@@ -962,5 +1082,361 @@ export function buildStudentReportPdfBytes(
     rightLabel: 'Guru BK / Konselor Sekolah',
   });
 
+  return new Uint8Array(doc.output('arraybuffer'));
+}
+
+// ==================== JURNAL BK, LAPORAN KEGIATAN & EVALUASI BK ====================
+
+export async function buildJournalDocxBytes(
+  entries: BkJournalEntry[],
+  periodLabel: string,
+  settings: SchoolSettings,
+): Promise<Uint8Array> {
+  const headers = ['No', 'Tanggal / JP', 'Bidang & Komponen', 'Jenis Kegiatan & Sasaran', 'Peserta', 'Uraian & Tindak Lanjut'].map(
+    (h) =>
+      new TableCell({
+        children: [new Paragraph({ children: [new TextRun({ text: h, bold: true, size: 18 })] })],
+      }),
+  );
+  const rows = entries.map(
+    (item, idx) =>
+      new TableRow({
+        children: [
+          String(idx + 1),
+          `${item.tanggal}\n${item.waktu_jp || '-'}`,
+          `${item.bidang_layanan}\n(${item.komponen_layanan})`,
+          `${item.jenis_kegiatan}\nSasaran: ${item.sasaran || '-'}`,
+          `${item.jumlah_peserta} (L:${item.jumlah_laki}, P:${item.jumlah_perempuan})`,
+          `${item.uraian_kegiatan || '-'}\nTindak lanjut: ${item.hasil_tindak_lanjut || '-'}`,
+        ].map(
+          (txt) =>
+            new TableCell({
+              children: txt
+                .split('\n')
+                .map((l) => new Paragraph({ children: [new TextRun({ text: l, size: 17 })] })),
+            }),
+        ),
+      }),
+  );
+
+  const doc = new Document({
+    sections: [
+      {
+        children: [
+          ...makeKopHeaderDocx(settings),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            children: [new TextRun({ text: 'LAPORAN JURNAL KEGIATAN BIMBINGAN DAN KONSELING', bold: true, size: 23 })],
+          }),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 140 },
+            children: [new TextRun({ text: `Periode: ${periodLabel} • Total: ${entries.length} kegiatan`, size: 19 })],
+          }),
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: [new TableRow({ children: headers }), ...rows],
+          }),
+          new Paragraph({ text: '', spacing: { after: 220 } }),
+          makeSignatureDocx(settings),
+        ],
+      },
+    ],
+  });
+  return new Uint8Array(await Packer.toArrayBuffer(doc));
+}
+
+export function buildJournalPdfBytes(
+  entries: BkJournalEntry[],
+  periodLabel: string,
+  settings: SchoolSettings,
+): Uint8Array {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  let y = drawKopPdf(doc, settings);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.text('LAPORAN JURNAL KEGIATAN BIMBINGAN DAN KONSELING', pageWidth / 2, y, { align: 'center' });
+  y += 5;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text(`Periode: ${periodLabel} | Total Kegiatan: ${entries.length}`, pageWidth / 2, y, { align: 'center' });
+  y += 6;
+
+  autoTable(doc, {
+    startY: y,
+    theme: 'grid',
+    headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 8.5 },
+    styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak', valign: 'top' },
+    head: [['No', 'Tanggal & JP', 'Bidang / Komponen', 'Jenis Kegiatan & Sasaran', 'Peserta (L/P)', 'Uraian & Tindak Lanjut']],
+    body: entries.map((e, i) => [
+      String(i + 1),
+      `${e.tanggal}\n${e.waktu_jp || '-'}`,
+      `${e.bidang_layanan}\n${e.komponen_layanan}`,
+      `${e.jenis_kegiatan}\nSasaran: ${e.sasaran || '-'}`,
+      `${e.jumlah_peserta} (${e.jumlah_laki}/${e.jumlah_perempuan})`,
+      `${e.uraian_kegiatan || '-'}\nHasil: ${e.hasil_tindak_lanjut || '-'}`,
+    ]),
+  });
+
+  const lastY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 150;
+  drawSignaturePdf(doc, lastY, settings);
+  return new Uint8Array(doc.output('arraybuffer'));
+}
+
+export async function buildServiceReportDocxBytes(
+  report: ServiceActivityReport,
+  opts: { kendala: string; solusi: string },
+  settings: SchoolSettings,
+): Promise<Uint8Array> {
+  const makeTable = (title: string, rows: ServiceActivityReport['byBidang']) => {
+    const hdr = [title, 'Target', 'Realisasi', 'Siswa L', 'Siswa P', 'Total Siswa', 'Ketercapaian'].map(
+      (h) =>
+        new TableCell({
+          children: [new Paragraph({ children: [new TextRun({ text: h, bold: true, size: 18 })] })],
+        }),
+    );
+    const body = rows.map(
+      (b) =>
+        new TableRow({
+          children: [
+            b.label,
+            String(b.target),
+            String(b.realisasi),
+            String(b.siswaLaki),
+            String(b.siswaPerempuan),
+            String(b.siswaTotal),
+            `${b.persentase}%`,
+          ].map(
+            (v) =>
+              new TableCell({
+                children: [new Paragraph({ children: [new TextRun({ text: v, size: 18 })] })],
+              }),
+          ),
+        }),
+    );
+    return new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      rows: [new TableRow({ children: hdr }), ...body],
+    });
+  };
+
+  const doc = new Document({
+    sections: [
+      {
+        children: [
+          ...makeKopHeaderDocx(settings),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            children: [new TextRun({ text: 'LAPORAN KEGIATAN PELAYANAN BIMBINGAN DAN KONSELING', bold: true, size: 23 })],
+          }),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 140 },
+            children: [
+              new TextRun({
+                text: `Periode: ${report.periodLabel} • Total Layanan: ${report.totalRealisasi}/${report.totalTarget} (${report.overallPersentase}%) • Siswa Terlayani: ${report.totalSiswa} (L:${report.totalSiswaLaki}, P:${report.totalSiswaPerempuan})`,
+                size: 19,
+              }),
+            ],
+          }),
+          new Paragraph({
+            spacing: { after: 60 },
+            children: [new TextRun({ text: 'A. Rekapitulasi per Bidang Layanan', bold: true, size: 20 })],
+          }),
+          makeTable('Bidang Layanan', report.byBidang),
+          new Paragraph({
+            spacing: { before: 140, after: 60 },
+            children: [new TextRun({ text: 'B. Rekapitulasi per Komponen Layanan', bold: true, size: 20 })],
+          }),
+          makeTable('Komponen Layanan', report.byKomponen),
+          new Paragraph({
+            spacing: { before: 140, after: 40 },
+            children: [new TextRun({ text: `Kendala Pelaksanaan: ${opts.kendala || '-'}`, size: 19 })],
+          }),
+          new Paragraph({
+            spacing: { after: 200 },
+            children: [new TextRun({ text: `Solusi / Tindak Lanjut: ${opts.solusi || '-'}`, size: 19 })],
+          }),
+          makeSignatureDocx(settings),
+        ],
+      },
+    ],
+  });
+  return new Uint8Array(await Packer.toArrayBuffer(doc));
+}
+
+export function buildServiceReportPdfBytes(
+  report: ServiceActivityReport,
+  opts: { kendala: string; solusi: string },
+  settings: SchoolSettings,
+): Uint8Array {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  let y = drawKopPdf(doc, settings);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.text('LAPORAN KEGIATAN PELAYANAN BIMBINGAN DAN KONSELING', pageWidth / 2, y, { align: 'center' });
+  y += 5;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text(
+    `Periode: ${report.periodLabel} | Ketercapaian: ${report.totalRealisasi}/${report.totalTarget} (${report.overallPersentase}%) | Terlayani: ${report.totalSiswa} (L:${report.totalSiswaLaki}, P:${report.totalSiswaPerempuan})`,
+    pageWidth / 2,
+    y,
+    { align: 'center' },
+  );
+  y += 6;
+
+  autoTable(doc, {
+    startY: y,
+    theme: 'grid',
+    headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 8.5 },
+    styles: { fontSize: 8.5, cellPadding: 2.2 },
+    head: [['Bidang Layanan', 'Target', 'Realisasi', 'L', 'P', 'Total Siswa', 'Capaian']],
+    body: report.byBidang.map((b) => [
+      b.label,
+      String(b.target),
+      String(b.realisasi),
+      String(b.siswaLaki),
+      String(b.siswaPerempuan),
+      String(b.siswaTotal),
+      `${b.persentase}%`,
+    ]),
+  });
+
+  let nextY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 30) + 6;
+
+  autoTable(doc, {
+    startY: nextY,
+    theme: 'grid',
+    headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 8.5 },
+    styles: { fontSize: 8.5, cellPadding: 2.2 },
+    head: [['Komponen Layanan', 'Target', 'Realisasi', 'L', 'P', 'Total Siswa', 'Capaian']],
+    body: report.byKomponen.map((b) => [
+      b.label,
+      String(b.target),
+      String(b.realisasi),
+      String(b.siswaLaki),
+      String(b.siswaPerempuan),
+      String(b.siswaTotal),
+      `${b.persentase}%`,
+    ]),
+  });
+
+  nextY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? nextY + 30) + 6;
+  autoTable(doc, {
+    startY: nextY,
+    theme: 'grid',
+    styles: { fontSize: 8.5, cellPadding: 2.3 },
+    columnStyles: { 0: { cellWidth: 46, fontStyle: 'bold', fillColor: [241, 245, 249] } },
+    body: [
+      ['Kendala Pelaksanaan', opts.kendala || '-'],
+      ['Solusi & Tindak Lanjut', opts.solusi || '-'],
+    ],
+  });
+
+  const lastY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 220;
+  drawSignaturePdf(doc, lastY, settings);
+  return new Uint8Array(doc.output('arraybuffer'));
+}
+
+export async function buildEvaluationDocxBytes(
+  evaluations: BkEvaluationEntry[],
+  periodLabel: string,
+  settings: SchoolSettings,
+): Promise<Uint8Array> {
+  const headers = ['No', 'Tanggal / Program', 'Bidang / Komponen', 'Evaluasi Proses', 'Evaluasi Hasil (UCA)', 'Analisis & Rekomendasi'].map(
+    (h) =>
+      new TableCell({
+        children: [new Paragraph({ children: [new TextRun({ text: h, bold: true, size: 18 })] })],
+      }),
+  );
+  const rows = evaluations.map(
+    (ev, idx) =>
+      new TableRow({
+        children: [
+          String(idx + 1),
+          `${ev.tanggal_evaluasi}\n${ev.judul_program}\nSasaran: ${ev.sasaran || '-'}`,
+          `${ev.bidang_layanan}\n${ev.komponen_layanan}`,
+          `Capaian Proses: ${ev.proses_persentase}%\nWaktu: ${ev.proses_kesesuaian_waktu}/4 | Media: ${ev.proses_kesesuaian_media}/4 | Antusiasme: ${ev.proses_antusiasme_siswa}/4\n${ev.proses_catatan || ''}`,
+          `Ketuntasan: ${ev.hasil_ketuntasan_pct}% (${ev.hasil_kategori})\nU:${ev.hasil_understanding_pct}% C:${ev.hasil_comfortable_pct}% A:${ev.hasil_action_pct}%\n${ev.hasil_catatan || ''}`,
+          `Analisis: ${ev.analisis_hasil || '-'}\nRekomendasi: ${ev.rekomendasi_tindak_lanjut || '-'}`,
+        ].map(
+          (txt) =>
+            new TableCell({
+              children: txt
+                .split('\n')
+                .map((l) => new Paragraph({ children: [new TextRun({ text: l, size: 17 })] })),
+            }),
+        ),
+      }),
+  );
+
+  const doc = new Document({
+    sections: [
+      {
+        children: [
+          ...makeKopHeaderDocx(settings),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            children: [new TextRun({ text: 'LAPORAN EVALUASI PELAKSANAAN BIMBINGAN DAN KONSELING', bold: true, size: 23 })],
+          }),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 140 },
+            children: [new TextRun({ text: `Periode: ${periodLabel} • Total Evaluasi: ${evaluations.length}`, size: 19 })],
+          }),
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: [new TableRow({ children: headers }), ...rows],
+          }),
+          new Paragraph({ text: '', spacing: { after: 220 } }),
+          makeSignatureDocx(settings),
+        ],
+      },
+    ],
+  });
+  return new Uint8Array(await Packer.toArrayBuffer(doc));
+}
+
+export function buildEvaluationPdfBytes(
+  evaluations: BkEvaluationEntry[],
+  periodLabel: string,
+  settings: SchoolSettings,
+): Uint8Array {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  let y = drawKopPdf(doc, settings);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.text('LAPORAN EVALUASI PELAKSANAAN BIMBINGAN DAN KONSELING', pageWidth / 2, y, { align: 'center' });
+  y += 5;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text(`Periode: ${periodLabel} | Total Laporan Evaluasi: ${evaluations.length}`, pageWidth / 2, y, { align: 'center' });
+  y += 6;
+
+  autoTable(doc, {
+    startY: y,
+    theme: 'grid',
+    headStyles: { fillColor: [15, 118, 110], textColor: 255, fontSize: 8.5 },
+    styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak', valign: 'top' },
+    head: [['No', 'Program & Tanggal', 'Bidang / Komponen', 'Evaluasi Proses', 'Evaluasi Hasil (UCA)', 'Analisis & Rekomendasi']],
+    body: evaluations.map((ev, i) => [
+      String(i + 1),
+      `${ev.judul_program}\n${ev.tanggal_evaluasi} (${ev.sasaran || '-'})`,
+      `${ev.bidang_layanan}\n${ev.komponen_layanan}`,
+      `Proses: ${ev.proses_persentase}%\nW:${ev.proses_kesesuaian_waktu}/4 M:${ev.proses_kesesuaian_media}/4 A:${ev.proses_antusiasme_siswa}/4\n${ev.proses_catatan || ''}`,
+      `${ev.hasil_ketuntasan_pct}% (${ev.hasil_kategori})\nU:${ev.hasil_understanding_pct}% C:${ev.hasil_comfortable_pct}% A:${ev.hasil_action_pct}%`,
+      `Analisis: ${ev.analisis_hasil || '-'}\nTindak Lanjut: ${ev.rekomendasi_tindak_lanjut || '-'}`,
+    ]),
+  });
+
+  const lastY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 150;
+  drawSignaturePdf(doc, lastY, settings);
   return new Uint8Array(doc.output('arraybuffer'));
 }

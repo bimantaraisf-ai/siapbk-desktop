@@ -63,6 +63,8 @@ import {
   listAkpdQuestions,
   listAkpdResponses,
   listBehaviorLogs,
+  listBkEvaluations,
+  listBkJournals,
   listCounselingRecords,
   listCustomInstrumentItems,
   listCustomInstruments,
@@ -113,6 +115,8 @@ import type {
   AkpdQuestionRow,
   AkpdResponse,
   BehaviorLog,
+  BkEvaluationEntry,
+  BkJournalEntry,
   CounselingRecord,
   CustomInstrumentItemRow,
   CustomInstrumentRow,
@@ -127,6 +131,7 @@ import type {
   Student,
   StudentInboxItem,
 } from './types/models';
+import type { ReportsSubTab } from './pages/ReportsPage';
 
 const SIDEBAR_ITEMS: Array<{
   key: NavKey;
@@ -140,7 +145,7 @@ const SIDEBAR_ITEMS: Array<{
   { key: 'kalender', label: 'Kalender & Agenda', icon: CalendarDays },
   { key: 'layanan', label: 'Layanan & Kasus', icon: MessageSquareHeart },
   { key: 'persuratan', label: 'Persuratan', icon: Mail },
-  { key: 'laporan', label: 'Laporan & e-Kinerja', icon: BarChart3 },
+  { key: 'laporan', label: 'Jurnal, Laporan & Evaluasi', icon: BarChart3 },
   { key: 'pengaturan', label: 'Pengaturan & Keamanan', icon: Settings },
   { key: 'tentang', label: 'Tentang Aplikasi', icon: Info },
 ];
@@ -177,6 +182,10 @@ export function App() {
   const [customInstruments, setCustomInstruments] = useState<CustomInstrumentRow[]>([]);
   const [customInstrumentItems, setCustomInstrumentItems] = useState<CustomInstrumentItemRow[]>([]);
   const [rplDocuments, setRplDocuments] = useState<RplDocument[]>([]);
+  const [bkJournals, setBkJournals] = useState<BkJournalEntry[]>([]);
+  const [bkEvaluations, setBkEvaluations] = useState<BkEvaluationEntry[]>([]);
+  const [reportsSubTab, setReportsSubTab] = useState<ReportsSubTab | undefined>(undefined);
+  const [prefillEvalRplId, setPrefillEvalRplId] = useState<number | null>(null);
   const [counselingRecords, setCounselingRecords] = useState<CounselingRecord[]>([]);
   const [studentInbox, setStudentInbox] = useState<StudentInboxItem[]>([]);
   const [behaviorLogs, setBehaviorLogs] = useState<BehaviorLog[]>([]);
@@ -230,6 +239,8 @@ export function App() {
       customInstList,
       customItemList,
       rplList,
+      journalList,
+      evalList,
       counList,
       inboxList,
       behList,
@@ -246,6 +257,8 @@ export function App() {
       listCustomInstruments(executor),
       listCustomInstrumentItems(executor),
       listRplDocuments(executor),
+      listBkJournals(executor),
+      listBkEvaluations(executor),
       listCounselingRecords(executor),
       listStudentInbox(executor),
       listBehaviorLogs(executor),
@@ -263,6 +276,8 @@ export function App() {
     setCustomInstruments(customInstList);
     setCustomInstrumentItems(customItemList);
     setRplDocuments(rplList);
+    setBkJournals(journalList);
+    setBkEvaluations(evalList);
     setCounselingRecords(counList);
     setStudentInbox(inboxList);
     setBehaviorLogs(behList);
@@ -896,6 +911,15 @@ export function App() {
               prefillRpl={prefillRpl}
               onClearPrefill={() => setPrefillRpl(null)}
               onOpenCalendar={() => setActiveTab('kalender')}
+              onOpenJournals={() => {
+                setReportsSubTab('jurnal');
+                setActiveTab('laporan');
+              }}
+              onOpenEvaluation={(rplId) => {
+                setPrefillEvalRplId(rplId);
+                setReportsSubTab('evaluasi');
+                setActiveTab('laporan');
+              }}
               onReload={reloadAll}
               notify={notify}
             />
@@ -945,15 +969,22 @@ export function App() {
 
           {activeTab === 'laporan' && (
             <ReportsPage
+              db={db}
               settings={settings}
               students={students}
               rplDocuments={rplDocuments}
+              bkJournals={bkJournals}
+              bkEvaluations={bkEvaluations}
               counselingRecords={counselingRecords}
               homeVisits={homeVisits}
               behaviorLogs={behaviorLogs}
               guestBook={guestBook}
               academicYear={academicYear}
               onChangeAcademicYear={setAcademicYear}
+              initialSubTab={reportsSubTab}
+              prefillEvalRplId={prefillEvalRplId}
+              onClearPrefillEvalRplId={() => setPrefillEvalRplId(null)}
+              onReload={reloadAll}
               notify={notify}
             />
           )}

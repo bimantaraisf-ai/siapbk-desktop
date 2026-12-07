@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod bk_admin;
 pub mod calendar;
 pub mod db;
 pub mod gdrive;
@@ -20,6 +21,11 @@ mod commands {
     use crate::backup::{
         BackupManifest, create_backup_archive, inspect_backup_archive_when_unlocked,
         restore_backup_archive_checked,
+    };
+    use crate::bk_admin::{
+        BkEvaluationEntry, BkJournalEntry, MarkRplRealizedInput, SaveBkEvaluationInput,
+        ServiceActivityReport, get_service_activity_report, mark_rpl_realized_and_sync_journal,
+        save_bk_evaluation, sync_counseling_to_journal,
     };
     use crate::calendar::{
         CalendarIntegrationStatus, CalendarScheduleItem, CalendarState, CalendarSyncResult,
@@ -641,6 +647,56 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn rpl_mark_realized_and_sync_journal(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: MarkRplRealizedInput,
+    ) -> Result<BkJournalEntry, String> {
+        let entry = mark_rpl_realized_and_sync_journal(&state, input)?;
+        gdrive_state.mark_dirty();
+        Ok(entry)
+    }
+
+    #[tauri::command]
+    pub fn bk_sync_counseling_to_journal(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        counseling_id: i64,
+    ) -> Result<BkJournalEntry, String> {
+        let entry = sync_counseling_to_journal(&state, counseling_id)?;
+        gdrive_state.mark_dirty();
+        Ok(entry)
+    }
+
+    #[tauri::command]
+    pub fn bk_get_service_activity_report(
+        state: State<'_, DbState>,
+        mode: String,
+        month_key: Option<String>,
+        academic_year: Option<String>,
+        semester: Option<String>,
+    ) -> Result<ServiceActivityReport, String> {
+        get_service_activity_report(
+            &state,
+            &mode,
+            month_key.as_deref(),
+            academic_year.as_deref(),
+            semester.as_deref(),
+        )
+    }
+
+    #[tauri::command]
+    pub fn bk_save_evaluation(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: SaveBkEvaluationInput,
+    ) -> Result<BkEvaluationEntry, String> {
+        let entry = save_bk_evaluation(&state, input)?;
+        gdrive_state.mark_dirty();
+        Ok(entry)
+    }
+
+    #[tauri::command]
     pub async fn ai_detect_local_servers(
         state: State<'_, DbState>,
         proc_state: State<'_, AiManagedProcessState>,
@@ -914,6 +970,10 @@ pub fn run() {
             commands::lan_discover_sync_hosts,
             commands::rpl_get_tracker_stats,
             commands::rpl_update_tracker_status,
+            commands::rpl_mark_realized_and_sync_journal,
+            commands::bk_sync_counseling_to_journal,
+            commands::bk_get_service_activity_report,
+            commands::bk_save_evaluation,
             commands::calendar_list_unified_events,
             commands::calendar_upsert_event,
             commands::calendar_delete_event,

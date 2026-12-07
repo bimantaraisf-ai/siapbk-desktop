@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -11,11 +11,17 @@ import {
 import {
   Award,
   BarChart3,
+  BookOpen,
+  ClipboardCheck,
   Clock,
   FileDown,
+  FileSpreadsheet,
   Printer,
   Users,
 } from 'lucide-react';
+import { BkEvaluationPanel } from '../components/BkEvaluationPanel';
+import { BkJournalPanel } from '../components/BkJournalPanel';
+import { BkServiceReportPanel } from '../components/BkServiceReportPanel';
 import {
   Card,
   SectionHeader,
@@ -25,11 +31,14 @@ import {
   inputCls,
   labelCls,
 } from '../components/ui';
+import type { SqlExecutor } from '../db/client';
 import { aggregateLapelprog, calculateWorkload24Jp } from '../lib/bkLogic';
 import { formatPercentId, getEffectiveRplStatus } from '../lib/calendar';
 import { saveBinaryFile } from '../lib/files';
 import type {
   BehaviorLog,
+  BkEvaluationEntry,
+  BkJournalEntry,
   CounselingRecord,
   GuestBookEntry,
   HomeVisit,
@@ -38,29 +47,54 @@ import type {
   Student,
 } from '../types/models';
 
+export type ReportsSubTab = 'jurnal' | 'kegiatan' | 'evaluasi' | 'ekinerja';
+
 export function ReportsPage({
+  db,
   settings,
   students,
   rplDocuments,
+  bkJournals,
+  bkEvaluations,
   counselingRecords,
   homeVisits,
   behaviorLogs,
   guestBook,
   academicYear,
   onChangeAcademicYear,
+  initialSubTab,
+  prefillEvalRplId,
+  onClearPrefillEvalRplId,
+  onReload,
   notify,
 }: {
+  db: SqlExecutor;
   settings: SchoolSettings;
   students: Student[];
   rplDocuments: RplDocument[];
+  bkJournals: BkJournalEntry[];
+  bkEvaluations: BkEvaluationEntry[];
   counselingRecords: CounselingRecord[];
   homeVisits: HomeVisit[];
   behaviorLogs: BehaviorLog[];
   guestBook: GuestBookEntry[];
   academicYear: string;
   onChangeAcademicYear: (year: string) => void;
+  initialSubTab?: ReportsSubTab;
+  prefillEvalRplId?: number | null;
+  onClearPrefillEvalRplId?: () => void;
+  onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
+  const [subTab, setSubTab] = useState<ReportsSubTab>(initialSubTab ?? 'jurnal');
+
+  useEffect(() => {
+    if (initialSubTab) setSubTab(initialSubTab);
+  }, [initialSubTab]);
+
+  useEffect(() => {
+    if (prefillEvalRplId) setSubTab('evaluasi');
+  }, [prefillEvalRplId]);
   const activeStudentsCount = useMemo(
     () => students.filter((s) => s.status === 'Aktif').length,
     [students],
@@ -164,21 +198,93 @@ export function ReportsPage({
   return (
     <div className="space-y-6">
       <SectionHeader
-        title="Pelaporan, Statistik & Bukti Dukung e-Kinerja BKN"
-        subtitle="Modul 7 — Kalkulator ekuivalensi beban kerja 24 JP (rasio 150 siswa) dan Lapelprog siap pengesahan Kepala Sekolah."
+        title="Administrasi Jurnal, Pelaporan & Evaluasi BK"
+        subtitle="Modul 7 — Jurnal Harian BK, Rekapitulasi Kegiatan Pelayanan, Evaluasi Proses & Hasil, serta Bukti Dukung e-Kinerja 24 JP."
         actions={
-          <>
-            <button type="button" onClick={() => handleExport('docx')} className={btnSecondary}>
-              <FileDown className="h-4 w-4" aria-hidden="true" />
-              <span>Ekspor Lapelprog .DOCX</span>
-            </button>
-            <button type="button" onClick={() => handleExport('pdf')} className={btnPrimary}>
-              <Printer className="h-4 w-4" aria-hidden="true" />
-              <span>Ekspor Lapelprog .PDF</span>
-            </button>
-          </>
+          subTab === 'ekinerja' ? (
+            <>
+              <button type="button" onClick={() => handleExport('docx')} className={btnSecondary}>
+                <FileDown className="h-4 w-4" aria-hidden="true" />
+                <span>Ekspor Lapelprog .DOCX</span>
+              </button>
+              <button type="button" onClick={() => handleExport('pdf')} className={btnPrimary}>
+                <Printer className="h-4 w-4" aria-hidden="true" />
+                <span>Ekspor Lapelprog .PDF</span>
+              </button>
+            </>
+          ) : undefined
         }
       />
+
+      <nav aria-label="Submenu Laporan dan Evaluasi BK" className="flex flex-wrap gap-2">
+        {[
+          { key: 'jurnal' as const, label: `7.1 Jurnal BK (${bkJournals.length})`, icon: BookOpen },
+          { key: 'kegiatan' as const, label: '7.2 Laporan Kegiatan Pelayanan', icon: FileSpreadsheet },
+          { key: 'evaluasi' as const, label: `7.3 Evaluasi Pelaksanaan BK (${bkEvaluations.length})`, icon: ClipboardCheck },
+          { key: 'ekinerja' as const, label: '7.4 e-Kinerja 24 JP & Lapelprog', icon: BarChart3 },
+        ].map((item) => {
+          const Icon = item.icon;
+          const active = subTab === item.key;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setSubTab(item.key)}
+              aria-current={active ? 'page' : undefined}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                active
+                  ? 'bg-[#0F766E] text-white shadow-xs'
+                  : 'border border-[#E2E8F0] bg-white text-[#334155] hover:bg-slate-50'
+              }`}
+            >
+              <Icon className="h-4 w-4" aria-hidden="true" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {subTab === 'jurnal' && (
+        <BkJournalPanel
+          db={db}
+          settings={settings}
+          journals={bkJournals}
+          rplDocuments={rplDocuments}
+          counselingRecords={counselingRecords}
+          onReload={onReload}
+          notify={notify}
+        />
+      )}
+
+      {subTab === 'kegiatan' && (
+        <BkServiceReportPanel
+          db={db}
+          settings={settings}
+          journals={bkJournals}
+          rplDocuments={rplDocuments}
+          counselingRecords={counselingRecords}
+          students={students}
+          academicYear={academicYear}
+          onChangeAcademicYear={onChangeAcademicYear}
+          notify={notify}
+        />
+      )}
+
+      {subTab === 'evaluasi' && (
+        <BkEvaluationPanel
+          db={db}
+          settings={settings}
+          evaluations={bkEvaluations}
+          rplDocuments={rplDocuments}
+          prefillRplId={prefillEvalRplId}
+          onClearPrefillRplId={onClearPrefillEvalRplId}
+          onReload={onReload}
+          notify={notify}
+        />
+      )}
+
+      {subTab === 'ekinerja' && (
+        <>
 
       {/* 7.1 Kalkulator Ekuivalensi 24 JP */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
@@ -410,6 +516,8 @@ export function ReportsPage({
           </div>
         </div>
       </Card>
+        </>
+      )}
     </div>
   );
 }

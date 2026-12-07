@@ -2,7 +2,10 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
   CalendarRange,
+  CheckCircle2,
+  ClipboardCheck,
   Clock,
+  Eye,
   FileDown,
   FilePlus2,
   FileText,
@@ -21,6 +24,7 @@ import {
   type ServiceComponent,
   type ServiceDomain,
 } from '../data/bkInstruments';
+import { RplPrintPreviewModal } from '../components/RplPrintPreviewModal';
 import { RplTrackerDialogs } from '../components/RplTrackerDialogs';
 import {
   Card,
@@ -33,13 +37,19 @@ import {
   inputCls,
   labelCls,
 } from '../components/ui';
-import type { SqlExecutor } from '../db/client';
-import { deleteRplDocument, saveRplDocument, toPopBkComponent } from '../db/queries';
+import { isTauriRuntime, type SqlExecutor } from '../db/client';
+import {
+  deleteRplDocument,
+  markRplRealizedAndSyncJournal,
+  saveRplDocument,
+  toPopBkComponent,
+} from '../db/queries';
 import {
   analyzeAkpdClass,
   generateProtaPromes,
   generateRplDraft,
   inferCohortYear,
+  parseDimensiProfilLulusan,
   type ProtaPromesEntry,
 } from '../lib/bkLogic';
 import {
@@ -53,16 +63,18 @@ import {
   updateRplTrackerStatus,
 } from '../lib/calendar';
 import { saveBinaryFile } from '../lib/files';
-import type {
-  AkpdQuestionRow,
-  AkpdResponse,
-  PopBkComponent,
-  RplDocument,
-  RplEvaluation,
-  RplSteps,
-  RplTrackerStatus,
-  SchoolSettings,
-  Student,
+import {
+  DIMENSI_PROFIL_LULUSAN,
+  type AkpdQuestionRow,
+  type AkpdResponse,
+  type DimensiProfilLulusan,
+  type PopBkComponent,
+  type RplDocument,
+  type RplEvaluation,
+  type RplSteps,
+  type RplTrackerStatus,
+  type SchoolSettings,
+  type Student,
 } from '../types/models';
 
 export interface PrefillRplRequest {
@@ -109,6 +121,8 @@ export function ProgramRplPage({
   prefillRpl,
   onClearPrefill,
   onOpenCalendar,
+  onOpenJournals,
+  onOpenEvaluation,
   onReload,
   notify,
 }: {
@@ -122,6 +136,8 @@ export function ProgramRplPage({
   prefillRpl: PrefillRplRequest | null;
   onClearPrefill: () => void;
   onOpenCalendar?: () => void;
+  onOpenJournals?: () => void;
+  onOpenEvaluation?: (rplId: number) => void;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
@@ -146,23 +162,39 @@ export function ProgramRplPage({
   const [scheduleDialogDoc, setScheduleDialogDoc] = useState<RplDocument | null>(null);
   const [realizeDialogDoc, setRealizeDialogDoc] = useState<RplDocument | null>(null);
 
-  // Editor RPL
+  // Editor RPL Deep Learning
   const [editingId, setEditingId] = useState<number | undefined>(undefined);
+  const [satuanPendidikan, setSatuanPendidikan] = useState(settings.school_name);
   const [semester, setSemester] = useState<'Ganjil' | 'Genap'>('Ganjil');
   const [targetClass, setTargetClass] = useState('X-A');
   const [component, setComponent] = useState<PopBkComponent>('Layanan Dasar');
   const [domain, setDomain] = useState<ServiceDomain>('Pribadi');
+  const [jenisLayanan, setJenisLayanan] = useState('Bimbingan Klasikal');
+  const [alokasiWaktu, setAlokasiWaktu] = useState('2 JP x @ 45 Menit');
   const [topic, setTopic] = useState('');
   const [skkpdGoal, setSkkpdGoal] = useState<string>(SKKPD_ASPECTS[2]);
+  const [identifikasiLayanan, setIdentifikasiLayanan] = useState('');
+  const [dimensiProfil, setDimensiProfil] = useState<DimensiProfilLulusan[]>([
+    'Penalaran Kritis',
+    'Kolaborasi',
+    'Kemandirian',
+    'Komunikasi',
+  ]);
   const [purpose, setPurpose] = useState('');
+  const [tujuanKhusus, setTujuanKhusus] = useState('');
   const [method, setMethod] = useState('');
   const [media, setMedia] = useState('');
-  const [steps, setSteps] = useState<RplSteps>({
-    durasi: '1 × 45 Menit',
-    apersepsi: '',
-    inti: '',
-    penutup: '',
-  });
+  const [praktikPedagogis, setPraktikPedagogis] = useState('');
+  const [mitraLayanan, setMitraLayanan] = useState('');
+  const [lingkunganFisik, setLingkunganFisik] = useState('');
+  const [lingkunganVirtual, setLingkunganVirtual] = useState('');
+  const [lingkunganBudaya, setLingkunganBudaya] = useState('');
+  const [pemanfaatanDigital, setPemanfaatanDigital] = useState('');
+  const [kegiatanAwal, setKegiatanAwal] = useState('');
+  const [intiMemahami, setIntiMemahami] = useState('');
+  const [intiMengaplikasi, setIntiMengaplikasi] = useState('');
+  const [intiMerefleksi, setIntiMerefleksi] = useState('');
+  const [kegiatanPenutup, setKegiatanPenutup] = useState('');
   const [lkpdText, setLkpdText] = useState('');
   const [evaluation, setEvaluation] = useState<RplEvaluation>({
     proses: '',
@@ -177,6 +209,8 @@ export function ProgramRplPage({
   const [realizationDate, setRealizationDate] = useState('');
   const [evaluationNote, setEvaluationNote] = useState('');
   const [savingRpl, setSavingRpl] = useState(false);
+  const [syncingJournal, setSyncingJournal] = useState(false);
+  const [previewDoc, setPreviewDoc] = useState<RplDocument | null>(null);
 
   const activeStudents = useMemo(() => students.filter((s) => s.status === 'Aktif'), [students]);
 
@@ -335,28 +369,44 @@ export function ProgramRplPage({
       semester,
     });
     setEditingId(undefined);
+    setSatuanPendidikan(settings.school_name);
     setTargetClass(req.targetClass);
     setComponent(toPopBkComponent(req.component));
     setDomain(req.domain);
+    setJenisLayanan(draft.jenisLayanan);
+    setAlokasiWaktu(draft.alokasiWaktu);
     setTopic(req.topic);
     setSkkpdGoal(req.skkpdAspect);
+    setIdentifikasiLayanan(draft.identifikasiLayanan);
+    setDimensiProfil(draft.dimensiProfilLulusan);
     setPurpose(draft.purpose);
+    setTujuanKhusus(draft.tujuanKhusus);
     setMethod(draft.method);
     setMedia(draft.media);
-    setSteps(draft.steps);
+    setPraktikPedagogis(draft.praktikPedagogis);
+    setMitraLayanan(draft.mitraLayanan);
+    setLingkunganFisik(draft.lingkunganRuangFisik);
+    setLingkunganVirtual(draft.lingkunganRuangVirtual);
+    setLingkunganBudaya(draft.lingkunganBudayaBelajar);
+    setPemanfaatanDigital(draft.pemanfaatanDigital);
+    setKegiatanAwal(draft.kegiatanAwal);
+    setIntiMemahami(draft.intiMemahami);
+    setIntiMengaplikasi(draft.intiMengaplikasi);
+    setIntiMerefleksi(draft.intiMerefleksi);
+    setKegiatanPenutup(draft.kegiatanPenutup);
     setLkpdText(draft.lkpdText);
     setEvaluation({
-      proses: draft.evaluation.proses,
-      hasil: draft.evaluation.hasil,
+      proses: draft.asesmenProses,
+      hasil: draft.asesmenHasil,
       status: 'Direncanakan',
-      revisionNote: '',
+      revisionNote: draft.catatanTindakLanjut,
     });
     setTrackerStatus('draft');
     setPlanDate('');
     setStartTime('');
     setEndTime('');
     setRealizationDate('');
-    setEvaluationNote('');
+    setEvaluationNote(draft.catatanTindakLanjut);
     setTab('rpl');
   }
 
@@ -379,50 +429,94 @@ export function ProgramRplPage({
         academicYear,
         semester,
       });
+      setSatuanPendidikan(settings.school_name);
       setTargetClass(classes[0] ?? 'Semua Kelas');
       setComponent(toPopBkComponent(top.recommendedComponent));
       setDomain(top.domain);
+      setJenisLayanan(draft.jenisLayanan);
+      setAlokasiWaktu(draft.alokasiWaktu);
       setTopic(top.topic);
       setSkkpdGoal(top.skkpdAspect);
+      setIdentifikasiLayanan(draft.identifikasiLayanan);
+      setDimensiProfil(draft.dimensiProfilLulusan);
       setPurpose(draft.purpose);
+      setTujuanKhusus(draft.tujuanKhusus);
       setMethod(draft.method);
       setMedia(draft.media);
-      setSteps(draft.steps);
+      setPraktikPedagogis(draft.praktikPedagogis);
+      setMitraLayanan(draft.mitraLayanan);
+      setLingkunganFisik(draft.lingkunganRuangFisik);
+      setLingkunganVirtual(draft.lingkunganRuangVirtual);
+      setLingkunganBudaya(draft.lingkunganBudayaBelajar);
+      setPemanfaatanDigital(draft.pemanfaatanDigital);
+      setKegiatanAwal(draft.kegiatanAwal);
+      setIntiMemahami(draft.intiMemahami);
+      setIntiMengaplikasi(draft.intiMengaplikasi);
+      setIntiMerefleksi(draft.intiMerefleksi);
+      setKegiatanPenutup(draft.kegiatanPenutup);
       setLkpdText(draft.lkpdText);
       setEvaluation({
-        proses: draft.evaluation.proses,
-        hasil: draft.evaluation.hasil,
+        proses: draft.asesmenProses,
+        hasil: draft.asesmenHasil,
         status: 'Direncanakan',
-        revisionNote: '',
+        revisionNote: draft.catatanTindakLanjut,
       });
+      setEvaluationNote(draft.catatanTindakLanjut);
     }
   }, [akpdAnalysis.rankedTopics, classes]);
 
   function loadSavedRpl(doc: RplDocument) {
     setEditingId(doc.id);
+    setSatuanPendidikan((doc.satuan_pendidikan ?? '').trim() || settings.school_name);
     setSemester(doc.semester);
     setTargetClass(doc.target_class);
     setComponent(getEffectivePopComponent(doc));
     setDomain(doc.service_domain);
+    setJenisLayanan((doc.jenis_layanan ?? '').trim() || 'Bimbingan Klasikal');
+    setAlokasiWaktu((doc.alokasi_waktu ?? '').trim() || '2 JP x @ 45 Menit');
     setTopic(doc.topic);
-    setSkkpdGoal(doc.skkpd_goal);
-    setPurpose(doc.purpose);
+    setSkkpdGoal((doc.capaian_layanan ?? '').trim() || doc.skkpd_goal);
+    setIdentifikasiLayanan((doc.identifikasi_layanan ?? '').trim());
+    setDimensiProfil(parseDimensiProfilLulusan(doc.dimensi_profil_lulusan));
+    setPurpose((doc.tujuan_umum ?? '').trim() || doc.purpose);
+    setTujuanKhusus((doc.tujuan_khusus ?? '').trim());
     setMethod(doc.method);
     setMedia(doc.media);
+    setPraktikPedagogis(
+      (doc.praktik_pedagogis ?? '').trim() ||
+        [doc.method, doc.media ? `Media: ${doc.media}` : ''].filter(Boolean).join('. '),
+    );
+    setMitraLayanan((doc.mitra_layanan ?? '').trim());
+    setLingkunganFisik((doc.lingkungan_ruang_fisik ?? '').trim());
+    setLingkunganVirtual((doc.lingkungan_ruang_virtual ?? '').trim());
+    setLingkunganBudaya((doc.lingkungan_budaya_belajar ?? '').trim());
+    setPemanfaatanDigital((doc.pemanfaatan_digital ?? '').trim());
+    let parsedSteps: RplSteps = { durasi: '2 JP x @ 45 Menit', apersepsi: '', inti: '', penutup: '' };
     try {
-      setSteps(JSON.parse(doc.steps_json) as RplSteps);
+      parsedSteps = JSON.parse(doc.steps_json) as RplSteps;
     } catch {
-      setSteps({ durasi: '1 × 45 Menit', apersepsi: '', inti: '', penutup: '' });
+      // Gunakan nilai bawaan.
     }
+    setKegiatanAwal((doc.kegiatan_awal ?? '').trim() || parsedSteps.apersepsi || '');
+    setIntiMemahami((doc.inti_memahami ?? '').trim() || parsedSteps.inti || '');
+    setIntiMengaplikasi((doc.inti_mengaplikasi ?? '').trim());
+    setIntiMerefleksi((doc.inti_merefleksi ?? '').trim());
+    setKegiatanPenutup((doc.kegiatan_penutup ?? '').trim() || parsedSteps.penutup || '');
     const parsedEval = parseRplEval(doc.evaluation_json);
-    setEvaluation(parsedEval);
+    setEvaluation({
+      ...parsedEval,
+      proses: (doc.asesmen_proses ?? '').trim() || parsedEval.proses,
+      hasil: (doc.asesmen_hasil ?? '').trim() || parsedEval.hasil,
+    });
     setLkpdText(doc.lkpd_text);
     setTrackerStatus(getEffectiveRplStatus(doc));
     setPlanDate((doc.tanggal_rencana ?? '').trim());
     setStartTime((doc.waktu_mulai ?? '').trim());
     setEndTime((doc.waktu_selesai ?? '').trim());
-    setRealizationDate((doc.tanggal_realisasi ?? '').trim());
-    setEvaluationNote((doc.catatan_evaluasi ?? parsedEval.revisionNote ?? '').trim());
+    setRealizationDate((doc.tanggal_realisasi ?? '').trim() || (doc.tanggal_pelaksanaan ?? '').trim());
+    setEvaluationNote(
+      (doc.catatan_tindak_lanjut ?? doc.catatan_evaluasi ?? parsedEval.revisionNote ?? '').trim(),
+    );
     setTab('rpl');
   }
 
@@ -440,7 +534,12 @@ export function ProgramRplPage({
       purpose,
       method,
       media,
-      steps_json: JSON.stringify(steps),
+      steps_json: JSON.stringify({
+        durasi: alokasiWaktu,
+        apersepsi: kegiatanAwal,
+        inti: [intiMemahami, intiMengaplikasi, intiMerefleksi].filter(Boolean).join('\n\n'),
+        penutup: kegiatanPenutup,
+      }),
       lkpd_text: lkpdText,
       evaluation_json: JSON.stringify(evaluation),
       status: trackerStatus,
@@ -449,8 +548,101 @@ export function ProgramRplPage({
       waktu_selesai: endTime || null,
       tanggal_realisasi: realizationDate || null,
       catatan_evaluasi: evaluationNote || null,
+      satuan_pendidikan: satuanPendidikan,
+      kelas_semester: `${targetClass} / ${semester}`,
+      jenis_layanan: jenisLayanan,
+      alokasi_waktu: alokasiWaktu,
+      tanggal_pelaksanaan: realizationDate || planDate || '',
+      status_pelaksanaan: trackerStatus === 'terlaksana' ? 'Terlaksana' : 'Rencana',
+      identifikasi_layanan: identifikasiLayanan,
+      dimensi_profil_lulusan: JSON.stringify(dimensiProfil),
+      capaian_layanan: skkpdGoal,
+      tujuan_umum: purpose,
+      tujuan_khusus: tujuanKhusus,
+      praktik_pedagogis: praktikPedagogis,
+      mitra_layanan: mitraLayanan,
+      lingkungan_ruang_fisik: lingkunganFisik,
+      lingkungan_ruang_virtual: lingkunganVirtual,
+      lingkungan_budaya_belajar: lingkunganBudaya,
+      pemanfaatan_digital: pemanfaatanDigital,
+      kegiatan_awal: kegiatanAwal,
+      inti_memahami: intiMemahami,
+      inti_mengaplikasi: intiMengaplikasi,
+      inti_merefleksi: intiMerefleksi,
+      kegiatan_penutup: kegiatanPenutup,
+      asesmen_proses: evaluation.proses,
+      asesmen_hasil: evaluation.hasil,
+      catatan_tindak_lanjut: evaluationNote,
       created_at: new Date().toISOString(),
     };
+  }
+
+  async function saveCurrentRpl(overrideStatus?: RplTrackerStatus): Promise<number> {
+    const baseStatus = overrideStatus ?? trackerStatus;
+    const effectiveStatus: RplTrackerStatus =
+      baseStatus === 'draft' && planDate.trim() ? 'terjadwal' : baseStatus;
+    const effectiveRealization =
+      effectiveStatus === 'terlaksana'
+        ? realizationDate.trim() || todayIsoDate()
+        : realizationDate.trim() || null;
+
+    const savedId = await saveRplDocument(db, {
+      id: editingId,
+      academic_year: academicYear,
+      semester,
+      target_class: targetClass.trim() || 'Semua Kelas',
+      service_component: toLegacyServiceComp(component),
+      komponen_pop: component,
+      service_domain: domain,
+      topic: topic.trim(),
+      skkpd_goal: skkpdGoal,
+      purpose,
+      method,
+      media,
+      steps: {
+        durasi: alokasiWaktu,
+        apersepsi: kegiatanAwal,
+        inti: intiMemahami,
+        penutup: kegiatanPenutup,
+      },
+      lkpd_text: lkpdText,
+      evaluation,
+      status: effectiveStatus,
+      tanggal_rencana: planDate.trim() || null,
+      waktu_mulai: startTime.trim() || null,
+      waktu_selesai: endTime.trim() || null,
+      tanggal_realisasi: effectiveRealization,
+      catatan_evaluasi: evaluationNote.trim() || null,
+      satuan_pendidikan: satuanPendidikan.trim() || settings.school_name,
+      kelas_semester: `${targetClass.trim() || 'Semua Kelas'} / ${semester}`,
+      jenis_layanan: jenisLayanan,
+      alokasi_waktu: alokasiWaktu,
+      tanggal_pelaksanaan: effectiveRealization || planDate.trim() || '',
+      status_pelaksanaan: effectiveStatus === 'terlaksana' ? 'Terlaksana' : 'Rencana',
+      identifikasi_layanan: identifikasiLayanan,
+      dimensi_profil_lulusan: dimensiProfil,
+      capaian_layanan: skkpdGoal,
+      tujuan_umum: purpose,
+      tujuan_khusus: tujuanKhusus,
+      praktik_pedagogis: praktikPedagogis,
+      mitra_layanan: mitraLayanan,
+      lingkungan_ruang_fisik: lingkunganFisik,
+      lingkungan_ruang_virtual: lingkunganVirtual,
+      lingkungan_budaya_belajar: lingkunganBudaya,
+      pemanfaatan_digital: pemanfaatanDigital,
+      kegiatan_awal: kegiatanAwal,
+      inti_memahami: intiMemahami,
+      inti_mengaplikasi: intiMengaplikasi,
+      inti_merefleksi: intiMerefleksi,
+      kegiatan_penutup: kegiatanPenutup,
+      asesmen_proses: evaluation.proses,
+      asesmen_hasil: evaluation.hasil,
+      catatan_tindak_lanjut: evaluationNote,
+    });
+    setEditingId(savedId);
+    setTrackerStatus(effectiveStatus);
+    if (effectiveRealization) setRealizationDate(effectiveRealization);
+    return savedId;
   }
 
   async function handleSaveRpl(e: React.FormEvent) {
@@ -459,50 +651,47 @@ export function ProgramRplPage({
       notify('error', 'Topik layanan RPL wajib diisi.');
       return;
     }
-    const effectiveStatus: RplTrackerStatus =
-      trackerStatus === 'draft' && planDate.trim() ? 'terjadwal' : trackerStatus;
-    const effectiveRealization =
-      effectiveStatus === 'terlaksana'
-        ? realizationDate.trim() || todayIsoDate()
-        : realizationDate.trim() || null;
-
     setSavingRpl(true);
     try {
-      const savedId = await saveRplDocument(db, {
-        id: editingId,
-        academic_year: academicYear,
-        semester,
-        target_class: targetClass.trim() || 'Semua Kelas',
-        service_component: toLegacyServiceComp(component),
-        komponen_pop: component,
-        service_domain: domain,
-        topic: topic.trim(),
-        skkpd_goal: skkpdGoal,
-        purpose,
-        method,
-        media,
-        steps,
-        lkpd_text: lkpdText,
-        evaluation,
-        status: effectiveStatus,
-        tanggal_rencana: planDate.trim() || null,
-        waktu_mulai: startTime.trim() || null,
-        waktu_selesai: endTime.trim() || null,
-        tanggal_realisasi: effectiveRealization,
-        catatan_evaluasi: evaluationNote.trim() || null,
-      });
-      setEditingId(savedId);
-      setTrackerStatus(effectiveStatus);
-      if (effectiveRealization) setRealizationDate(effectiveRealization);
+      const savedId = await saveCurrentRpl();
+      if (trackerStatus === 'terlaksana') {
+        await markRplRealizedAndSyncJournal(db, { rplId: savedId });
+      }
       await onReload();
       notify(
         'success',
         planDate.trim()
-          ? 'RPL disimpan & jadwal otomatis disinkronkan ke Kalender Internal.'
-          : 'RPL, LKPD, status & catatan evaluasi berhasil disimpan.',
+          ? 'RPL Deep Learning disimpan & jadwal otomatis disinkronkan ke Kalender.'
+          : 'RPL Deep Learning berhasil disimpan.',
       );
     } finally {
       setSavingRpl(false);
+    }
+  }
+
+  async function handleMarkRealizedAndSyncJournal() {
+    if (!topic.trim()) {
+      notify('error', 'Topik layanan RPL wajib diisi sebelum ditandai terlaksana.');
+      return;
+    }
+    setSyncingJournal(true);
+    try {
+      const savedId = await saveCurrentRpl('terlaksana');
+      const entry = await markRplRealizedAndSyncJournal(db, {
+        rplId: savedId,
+        tanggalRealisasi: realizationDate.trim() || todayIsoDate(),
+        waktuJp: alokasiWaktu,
+        hasilTindakLanjut: evaluationNote.trim() || null,
+      });
+      await onReload();
+      notify(
+        'success',
+        `RPL "${topic}" ditandai Terlaksana & dicatat ke Jurnal BK (${entry.jumlah_peserta} siswa, anti-duplikat).`,
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal mencatat ke Jurnal BK.');
+    } finally {
+      setSyncingJournal(false);
     }
   }
 
@@ -539,6 +728,13 @@ export function ProgramRplPage({
       catatanEvaluasi: patch.catatanEvaluasi,
       komponenPop: getEffectivePopComponent(doc),
     });
+    if (patch.status === 'terlaksana' && !isTauriRuntime()) {
+      await markRplRealizedAndSyncJournal(db, {
+        rplId: doc.id,
+        tanggalRealisasi: patch.tanggalRealisasi ?? null,
+        hasilTindakLanjut: patch.catatanEvaluasi ?? null,
+      });
+    }
     if (editingId === doc.id) {
       setTrackerStatus(patch.status);
       if (patch.tanggalRencana !== undefined) setPlanDate(patch.tanggalRencana ?? '');
@@ -557,7 +753,7 @@ export function ProgramRplPage({
     } else if (patch.status === 'terlaksana') {
       notify(
         'success',
-        `RPL "${doc.topic}" ditandai Terlaksana dan siap ditarik ke Laporan & e-Kinerja.`,
+        `RPL "${doc.topic}" ditandai Terlaksana & otomatis tercatat ke Jurnal BK.`,
       );
     } else {
       notify('success', `Status RPL "${doc.topic}" diubah menjadi ${label}.`);
@@ -1280,6 +1476,22 @@ export function ProgramRplPage({
                                   <div className="flex gap-1">
                                     <button
                                       type="button"
+                                      onClick={() => setPreviewDoc(doc)}
+                                      className={`${btnSecondary} px-2 py-0.5 text-[11px]`}
+                                    >
+                                      Cetak
+                                    </button>
+                                    {onOpenEvaluation && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenEvaluation(doc.id)}
+                                        className={`${btnSecondary} px-2 py-0.5 text-[11px]`}
+                                      >
+                                        Evaluasi
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
                                       onClick={() => handleExportRplDocx(doc)}
                                       className={`${btnSecondary} px-2 py-0.5 text-[11px]`}
                                     >
@@ -1305,21 +1517,34 @@ export function ProgramRplPage({
               )}
             </Card>
 
-            {/* Editor Generator RPL */}
+            {/* Editor Generator RPL Deep Learning */}
             <form onSubmit={handleSaveRpl} className="space-y-4 xl:col-span-2 xl:order-1">
               <Card className="p-5">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-base font-semibold text-[#0F172A]">
-                    {editingId ? 'Edit & Evaluasi Dokumen RPL Tersimpan' : 'Generator RPL 1-Klik (Kurikulum Merdeka)'}
-                  </h2>
+                  <div>
+                    <h2 className="text-base font-semibold text-[#0F172A]">
+                      {editingId ? 'Edit RPL Pendekatan Deep Learning' : 'Generator RPL Deep Learning'}
+                    </h2>
+                    <p className="text-xs text-[#475569]">
+                      Format resmi 8 Dimensi Profil Lulusan & Sintaks Deep Learning (Memahami, Mengaplikasi, Merefleksi).
+                    </p>
+                  </div>
                   <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewDoc(currentRplAsModel())}
+                      className={btnSecondary}
+                    >
+                      <Eye className="h-4 w-4" aria-hidden="true" />
+                      <span>Pratinjau Cetak</span>
+                    </button>
                     <button type="button" onClick={() => handleExportRplDocx()} className={btnSecondary}>
                       <FileDown className="h-4 w-4" aria-hidden="true" />
-                      <span>Word (.docx)</span>
+                      <span>.DOCX</span>
                     </button>
                     <button type="button" onClick={() => handleExportRplPdf()} className={btnSecondary}>
                       <Printer className="h-4 w-4" aria-hidden="true" />
-                      <span>PDF</span>
+                      <span>.PDF</span>
                     </button>
                   </div>
                 </div>
@@ -1343,7 +1568,7 @@ export function ProgramRplPage({
                           skkpdAspect: hit.skkpdAspect,
                           targetClass: targetClass || classes[0] || 'Semua Kelas',
                         });
-                        notify('info', 'Struktur RPL, LKPD & Evaluasi terisi otomatis.');
+                        notify('info', 'Struktur RPL Deep Learning, LKPD & Asesmen terisi otomatis.');
                       }}
                     >
                       <option value="">-- Pilih topik hasil analisis AKPD --</option>
@@ -1356,16 +1581,33 @@ export function ProgramRplPage({
                   </div>
                 </div>
 
+                {/* IDENTITAS */}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="sm:col-span-2">
-                    <label htmlFor="rpl-topic" className={labelCls}>Topik / Tema Layanan *</label>
+                  <div>
+                    <label htmlFor="rpl-satuan" className={labelCls}>Nama Satuan Pendidikan</label>
                     <input
-                      id="rpl-topic"
-                      required
+                      id="rpl-satuan"
                       className={inputCls}
-                      value={topic}
-                      onChange={(e) => setTopic(e.target.value)}
+                      value={satuanPendidikan}
+                      onChange={(e) => setSatuanPendidikan(e.target.value)}
                     />
+                  </div>
+                  <div>
+                    <label htmlFor="rpl-jenis" className={labelCls}>Jenis Layanan</label>
+                    <select
+                      id="rpl-jenis"
+                      className={inputCls}
+                      value={jenisLayanan}
+                      onChange={(e) => setJenisLayanan(e.target.value)}
+                    >
+                      <option value="Bimbingan Klasikal">Bimbingan Klasikal</option>
+                      <option value="Bimbingan Kelompok">Bimbingan Kelompok</option>
+                      <option value="Konseling Individu">Konseling Individu</option>
+                      <option value="Konseling Kelompok">Konseling Kelompok</option>
+                      <option value="Konseling / Layanan Responsif">Konseling / Layanan Responsif</option>
+                      <option value="Layanan Konsultasi">Layanan Konsultasi</option>
+                      <option value="Layanan Mediasi">Layanan Mediasi</option>
+                    </select>
                   </div>
                   <div>
                     <label htmlFor="rpl-class" className={labelCls}>Sasaran Kelas</label>
@@ -1383,17 +1625,29 @@ export function ProgramRplPage({
                       ))}
                     </datalist>
                   </div>
-                  <div>
-                    <label htmlFor="rpl-semester" className={labelCls}>Semester ({academicYear})</label>
-                    <select
-                      id="rpl-semester"
-                      className={inputCls}
-                      value={semester}
-                      onChange={(e) => setSemester(e.target.value as 'Ganjil' | 'Genap')}
-                    >
-                      <option value="Ganjil">Ganjil</option>
-                      <option value="Genap">Genap</option>
-                    </select>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label htmlFor="rpl-semester" className={labelCls}>Semester ({academicYear})</label>
+                      <select
+                        id="rpl-semester"
+                        className={inputCls}
+                        value={semester}
+                        onChange={(e) => setSemester(e.target.value as 'Ganjil' | 'Genap')}
+                      >
+                        <option value="Ganjil">Ganjil</option>
+                        <option value="Genap">Genap</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-alokasi" className={labelCls}>Alokasi Waktu</label>
+                      <input
+                        id="rpl-alokasi"
+                        className={inputCls}
+                        value={alokasiWaktu}
+                        onChange={(e) => setAlokasiWaktu(e.target.value)}
+                        placeholder="2 JP x @ 45 Menit"
+                      />
+                    </div>
                   </div>
                   <div>
                     <label htmlFor="rpl-comp" className={labelCls}>Komponen Layanan (POP BK)</label>
@@ -1424,212 +1678,400 @@ export function ProgramRplPage({
                       <option value="Karier">Karier</option>
                     </select>
                   </div>
-                  <div className="sm:col-span-2">
+                </div>
+
+                {/* A. IDENTIFIKASI */}
+                <div className="mt-5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 space-y-3">
+                  <h3 className="text-xs font-bold uppercase tracking-wide text-[#0F766E]">
+                    A. Identifikasi
+                  </h3>
+                  <div>
+                    <label htmlFor="rpl-topic" className={labelCls}>Topik / Materi Layanan *</label>
+                    <input
+                      id="rpl-topic"
+                      required
+                      className={inputCls}
+                      value={topic}
+                      onChange={(e) => setTopic(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="rpl-identifikasi" className={labelCls}>Identifikasi Layanan (Kebutuhan & Kesiapan Peserta Didik)</label>
+                    <textarea
+                      id="rpl-identifikasi"
+                      rows={2}
+                      className={inputCls}
+                      value={identifikasiLayanan}
+                      onChange={(e) => setIdentifikasiLayanan(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <span className={labelCls}>Dimensi Profil Lulusan (Pilih Multi-Dimensi)</span>
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      {DIMENSI_PROFIL_LULUSAN.map((dim) => {
+                        const checked = dimensiProfil.includes(dim);
+                        return (
+                          <label
+                            key={dim}
+                            className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                              checked
+                                ? 'border-[#0F766E] bg-[#F0FDFA] font-medium text-[#0F172A]'
+                                : 'border-[#E2E8F0] bg-white text-[#475569]'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setDimensiProfil((prev) =>
+                                  e.target.checked ? [...prev, dim] : prev.filter((x) => x !== dim),
+                                )
+                              }
+                            />
+                            <span>{dim}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div>
                     <label htmlFor="rpl-skkpd" className={labelCls}>Capaian Layanan / Aspek SKKPD</label>
-                    <select
+                    <input
                       id="rpl-skkpd"
+                      list="rpl-skkpd-list"
                       className={inputCls}
                       value={skkpdGoal}
                       onChange={(e) => setSkkpdGoal(e.target.value)}
-                    >
+                    />
+                    <datalist id="rpl-skkpd-list">
                       {SKKPD_ASPECTS.map((asp) => (
-                        <option key={asp} value={asp}>
-                          {asp}
-                        </option>
+                        <option key={asp} value={asp} />
                       ))}
-                    </select>
+                    </datalist>
                   </div>
-                  <div className="sm:col-span-2">
-                    <label htmlFor="rpl-purpose" className={labelCls}>Tujuan Layanan</label>
-                    <textarea
-                      id="rpl-purpose"
-                      rows={2}
-                      className={inputCls}
-                      value={purpose}
-                      onChange={(e) => setPurpose(e.target.value)}
-                    />
+                </div>
+
+                {/* B. DESAIN LAYANAN */}
+                <div className="mt-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 space-y-3">
+                  <h3 className="text-xs font-bold uppercase tracking-wide text-[#0F766E]">
+                    B. Desain Layanan
+                  </h3>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label htmlFor="rpl-purpose" className={labelCls}>Tujuan Umum</label>
+                      <textarea
+                        id="rpl-purpose"
+                        rows={2}
+                        className={inputCls}
+                        value={purpose}
+                        onChange={(e) => setPurpose(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-tujuan-khusus" className={labelCls}>Tujuan Khusus</label>
+                      <textarea
+                        id="rpl-tujuan-khusus"
+                        rows={2}
+                        className={inputCls}
+                        value={tujuanKhusus}
+                        onChange={(e) => setTujuanKhusus(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-praktik" className={labelCls}>Praktik Pedagogis (Model & Media)</label>
+                      <input
+                        id="rpl-praktik"
+                        className={inputCls}
+                        value={praktikPedagogis}
+                        onChange={(e) => setPraktikPedagogis(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-mitra" className={labelCls}>Mitra Layanan</label>
+                      <input
+                        id="rpl-mitra"
+                        className={inputCls}
+                        value={mitraLayanan}
+                        onChange={(e) => setMitraLayanan(e.target.value)}
+                        placeholder="Guru produktif, wali kelas, rekan sejawat"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-ling-fisik" className={labelCls}>Lingkungan — Ruang Fisik</label>
+                      <input
+                        id="rpl-ling-fisik"
+                        className={inputCls}
+                        value={lingkunganFisik}
+                        onChange={(e) => setLingkunganFisik(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-ling-virtual" className={labelCls}>Lingkungan — Ruang Virtual</label>
+                      <input
+                        id="rpl-ling-virtual"
+                        className={inputCls}
+                        value={lingkunganVirtual}
+                        onChange={(e) => setLingkunganVirtual(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-ling-budaya" className={labelCls}>Lingkungan — Budaya Belajar</label>
+                      <input
+                        id="rpl-ling-budaya"
+                        className={inputCls}
+                        value={lingkunganBudaya}
+                        onChange={(e) => setLingkunganBudaya(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-digital" className={labelCls}>Pemanfaatan Digital</label>
+                      <input
+                        id="rpl-digital"
+                        className={inputCls}
+                        value={pemanfaatanDigital}
+                        onChange={(e) => setPemanfaatanDigital(e.target.value)}
+                      />
+                    </div>
                   </div>
+                </div>
+
+                {/* C. LANGKAH LAYANAN (SINTAKS DEEP LEARNING) */}
+                <div className="mt-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 space-y-3">
+                  <h3 className="text-xs font-bold uppercase tracking-wide text-[#0F766E]">
+                    C. Langkah Layanan (Sintaks Deep Learning)
+                  </h3>
                   <div>
-                    <label htmlFor="rpl-method" className={labelCls}>Metode / Teknik</label>
-                    <input
-                      id="rpl-method"
-                      className={inputCls}
-                      value={method}
-                      onChange={(e) => setMethod(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rpl-media" className={labelCls}>Media / Alat</label>
-                    <input
-                      id="rpl-media"
-                      className={inputCls}
-                      value={media}
-                      onChange={(e) => setMedia(e.target.value)}
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label htmlFor="rpl-aper" className={labelCls}>Langkah Kegiatan — Pendahuluan</label>
+                    <label htmlFor="rpl-aper" className={labelCls}>1. Kegiatan Awal (Berkesadaran, Bergembira)</label>
                     <textarea
                       id="rpl-aper"
                       rows={3}
                       className={inputCls}
-                      value={steps.apersepsi}
-                      onChange={(e) => setSteps({ ...steps, apersepsi: e.target.value })}
+                      value={kegiatanAwal}
+                      onChange={(e) => setKegiatanAwal(e.target.value)}
                     />
                   </div>
-                  <div className="sm:col-span-2">
-                    <label htmlFor="rpl-inti" className={labelCls}>Langkah Kegiatan — Inti</label>
+                  <div>
+                    <label htmlFor="rpl-inti-memahami" className={labelCls}>2. Inti — Tahap Memahami (Berkesadaran, Bermakna)</label>
                     <textarea
-                      id="rpl-inti"
-                      rows={4}
+                      id="rpl-inti-memahami"
+                      rows={3}
                       className={inputCls}
-                      value={steps.inti}
-                      onChange={(e) => setSteps({ ...steps, inti: e.target.value })}
+                      value={intiMemahami}
+                      onChange={(e) => setIntiMemahami(e.target.value)}
                     />
                   </div>
-                  <div className="sm:col-span-2">
-                    <label htmlFor="rpl-tutup" className={labelCls}>Langkah Kegiatan — Penutup</label>
+                  <div>
+                    <label htmlFor="rpl-inti-mengaplikasi" className={labelCls}>3. Inti — Tahap Mengaplikasi (Bermakna, Bergembira: Mengkolaborasi & Mengkomunikasikan)</label>
+                    <textarea
+                      id="rpl-inti-mengaplikasi"
+                      rows={3}
+                      className={inputCls}
+                      value={intiMengaplikasi}
+                      onChange={(e) => setIntiMengaplikasi(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="rpl-inti-merefleksi" className={labelCls}>4. Inti — Tahap Merefleksi (Berkesadaran, Bermakna: Pemodelan & Latihan)</label>
+                    <textarea
+                      id="rpl-inti-merefleksi"
+                      rows={3}
+                      className={inputCls}
+                      value={intiMerefleksi}
+                      onChange={(e) => setIntiMerefleksi(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="rpl-tutup" className={labelCls}>5. Kegiatan Penutup (Berkesadaran)</label>
                     <textarea
                       id="rpl-tutup"
                       rows={3}
                       className={inputCls}
-                      value={steps.penutup}
-                      onChange={(e) => setSteps({ ...steps, penutup: e.target.value })}
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label htmlFor="rpl-lkpd" className={labelCls}>Draf LKPD (Lembar Kerja Peserta Didik)</label>
-                    <textarea
-                      id="rpl-lkpd"
-                      rows={5}
-                      className={inputCls}
-                      value={lkpdText}
-                      onChange={(e) => setLkpdText(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rpl-ev-p" className={labelCls}>Evaluasi Proses</label>
-                    <textarea
-                      id="rpl-ev-p"
-                      rows={3}
-                      className={inputCls}
-                      value={evaluation.proses}
-                      onChange={(e) => setEvaluation({ ...evaluation, proses: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rpl-ev-h" className={labelCls}>Evaluasi Hasil</label>
-                    <textarea
-                      id="rpl-ev-h"
-                      rows={3}
-                      className={inputCls}
-                      value={evaluation.hasil}
-                      onChange={(e) => setEvaluation({ ...evaluation, hasil: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rpl-status" className={labelCls}>Status Progres RPL</label>
-                    <select
-                      id="rpl-status"
-                      className={inputCls}
-                      value={trackerStatus}
-                      onChange={(e) => {
-                        const next = e.target.value as RplTrackerStatus;
-                        setTrackerStatus(next);
-                        if (next === 'terjadwal' && !planDate) setPlanDate(todayIsoDate());
-                        if (next === 'terlaksana' && !realizationDate) {
-                          setRealizationDate(todayIsoDate());
-                        }
-                      }}
-                    >
-                      {RPL_STATUS_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label htmlFor="rpl-plan-date" className={labelCls}>
-                      Tanggal Rencana (Sinkron Otomatis ke Kalender)
-                    </label>
-                    <input
-                      id="rpl-plan-date"
-                      type="date"
-                      className={inputCls}
-                      value={planDate}
-                      onChange={(e) => {
-                        setPlanDate(e.target.value);
-                        if (e.target.value && trackerStatus === 'draft') {
-                          setTrackerStatus('terjadwal');
-                        }
-                      }}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rpl-start-time" className={labelCls}>Jam Mulai (Opsional)</label>
-                    <input
-                      id="rpl-start-time"
-                      type="time"
-                      className={inputCls}
-                      value={startTime}
-                      onChange={(e) => setStartTime(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rpl-end-time" className={labelCls}>Jam Selesai (Opsional)</label>
-                    <input
-                      id="rpl-end-time"
-                      type="time"
-                      className={inputCls}
-                      value={endTime}
-                      onChange={(e) => setEndTime(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rpl-realize-date" className={labelCls}>
-                      Tanggal Realisasi (Untuk Laporan & e-Kinerja)
-                    </label>
-                    <input
-                      id="rpl-realize-date"
-                      type="date"
-                      className={inputCls}
-                      value={realizationDate}
-                      onChange={(e) => setRealizationDate(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rpl-rev" className={labelCls}>Catatan Evaluasi Singkat (Proses & Hasil)</label>
-                    <input
-                      id="rpl-rev"
-                      className={inputCls}
-                      placeholder="Misal: Siswa aktif berdiskusi, perlu sesi tindak lanjut kelompok"
-                      value={evaluationNote}
-                      onChange={(e) => setEvaluationNote(e.target.value)}
+                      value={kegiatanPenutup}
+                      onChange={(e) => setKegiatanPenutup(e.target.value)}
                     />
                   </div>
                 </div>
 
-                <div className="mt-5 flex justify-end gap-2">
-                  {editingId && (
+                {/* D. ASESMEN & TINDAK LANJUT */}
+                <div className="mt-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 space-y-3">
+                  <h3 className="text-xs font-bold uppercase tracking-wide text-[#0F766E]">
+                    D. Asesmen, Jadwal & Tindak Lanjut
+                  </h3>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label htmlFor="rpl-ev-p" className={labelCls}>Asesmen Proses</label>
+                      <textarea
+                        id="rpl-ev-p"
+                        rows={2}
+                        className={inputCls}
+                        value={evaluation.proses}
+                        onChange={(e) => setEvaluation({ ...evaluation, proses: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-ev-h" className={labelCls}>Asesmen Hasil</label>
+                      <textarea
+                        id="rpl-ev-h"
+                        rows={2}
+                        className={inputCls}
+                        value={evaluation.hasil}
+                        onChange={(e) => setEvaluation({ ...evaluation, hasil: e.target.value })}
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label htmlFor="rpl-lkpd" className={labelCls}>Draf LKPD (Lampiran)</label>
+                      <textarea
+                        id="rpl-lkpd"
+                        rows={3}
+                        className={inputCls}
+                        value={lkpdText}
+                        onChange={(e) => setLkpdText(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-status" className={labelCls}>Status Pelaksanaan</label>
+                      <select
+                        id="rpl-status"
+                        className={inputCls}
+                        value={trackerStatus}
+                        onChange={(e) => {
+                          const next = e.target.value as RplTrackerStatus;
+                          setTrackerStatus(next);
+                          if (next === 'terjadwal' && !planDate) setPlanDate(todayIsoDate());
+                          if (next === 'terlaksana' && !realizationDate) {
+                            setRealizationDate(todayIsoDate());
+                          }
+                        }}
+                      >
+                        {RPL_STATUS_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-plan-date" className={labelCls}>
+                        Tanggal Rencana (Sinkron Kalender)
+                      </label>
+                      <input
+                        id="rpl-plan-date"
+                        type="date"
+                        className={inputCls}
+                        value={planDate}
+                        onChange={(e) => {
+                          setPlanDate(e.target.value);
+                          if (e.target.value && trackerStatus === 'draft') {
+                            setTrackerStatus('terjadwal');
+                          }
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-start-time" className={labelCls}>Jam Mulai (Opsional)</label>
+                      <input
+                        id="rpl-start-time"
+                        type="time"
+                        className={inputCls}
+                        value={startTime}
+                        onChange={(e) => setStartTime(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-end-time" className={labelCls}>Jam Selesai (Opsional)</label>
+                      <input
+                        id="rpl-end-time"
+                        type="time"
+                        className={inputCls}
+                        value={endTime}
+                        onChange={(e) => setEndTime(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-realize-date" className={labelCls}>
+                        Tanggal Pelaksanaan / Realisasi
+                      </label>
+                      <input
+                        id="rpl-realize-date"
+                        type="date"
+                        className={inputCls}
+                        value={realizationDate}
+                        onChange={(e) => setRealizationDate(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpl-rev" className={labelCls}>Catatan Tindak Lanjut</label>
+                      <input
+                        id="rpl-rev"
+                        className={inputCls}
+                        placeholder="Misal: Siswa aktif, 2 siswa lanjut konseling individu"
+                        value={evaluationNote}
+                        onChange={(e) => setEvaluationNote(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
-                      onClick={() => setEditingId(undefined)}
-                      className={btnSecondary}
+                      disabled={syncingJournal || savingRpl}
+                      onClick={() => void handleMarkRealizedAndSyncJournal()}
+                      className="inline-flex items-center gap-2 rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] px-3.5 py-2 text-sm font-semibold text-[#047857] transition hover:bg-emerald-100 disabled:opacity-50"
                     >
-                      Simpan Sebagai Salinan Baru
+                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                      <span>
+                        {syncingJournal ? 'Mencatat...' : 'Tandai Terlaksana & Catat ke Jurnal BK'}
+                      </span>
                     </button>
-                  )}
-                  <button type="submit" disabled={savingRpl} className={btnPrimary}>
-                    <Save className="h-4 w-4" aria-hidden="true" />
-                    <span>{savingRpl ? 'Menyimpan...' : 'Simpan RPL'}</span>
-                  </button>
+                    {editingId && onOpenEvaluation && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenEvaluation(editingId)}
+                        className={btnSecondary}
+                      >
+                        <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
+                        <span>Evaluasi Layanan Ini</span>
+                      </button>
+                    )}
+                    {onOpenJournals && (
+                      <button type="button" onClick={onOpenJournals} className={btnSecondary}>
+                        <span>Lihat Jurnal BK</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {editingId && (
+                      <button
+                        type="button"
+                        onClick={() => setEditingId(undefined)}
+                        className={btnSecondary}
+                      >
+                        Simpan Sebagai Salinan Baru
+                      </button>
+                    )}
+                    <button type="submit" disabled={savingRpl} className={btnPrimary}>
+                      <Save className="h-4 w-4" aria-hidden="true" />
+                      <span>{savingRpl ? 'Menyimpan...' : 'Simpan RPL'}</span>
+                    </button>
+                  </div>
                 </div>
               </Card>
             </form>
           </div>
         </div>
       )}
+
+      <RplPrintPreviewModal
+        open={Boolean(previewDoc)}
+        rpl={previewDoc}
+        settings={settings}
+        onClose={() => setPreviewDoc(null)}
+        onExportPdf={() => {
+          if (previewDoc) void handleExportRplPdf(previewDoc);
+        }}
+      />
 
       <RplTrackerDialogs
         scheduleDialogDoc={scheduleDialogDoc}

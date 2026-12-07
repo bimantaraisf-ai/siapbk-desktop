@@ -28,6 +28,8 @@ const ALL_TABLES = [
   'custom_instruments',
   'custom_instrument_items',
   'rpl_documents',
+  'bk_journals',
+  'bk_evaluations',
   'counseling_records',
   'student_inbox',
   'behavior_logs',
@@ -149,6 +151,12 @@ function matchesWhere(row: RowRecord, whereClause: string | undefined, bindValue
     return row[c1] === lit1 || row[c2] === v2;
   }
 
+  const andEqMatch = w.match(/^(\w+)\s*=\s*(\$\d+|'[^']*'|\d+)\s+AND\s+(\w+)\s*=\s*(\$\d+|'[^']*'|\d+)$/i);
+  if (andEqMatch) {
+    const [, c1, rhs1, c2, rhs2] = andEqMatch;
+    return row[c1] === resolveExpr(rhs1, bindValues) && row[c2] === resolveExpr(rhs2, bindValues);
+  }
+
   const simpleEq = w.match(/^(\w+)\s*=\s*(\$\d+|'[^']*'|\d+)$/i);
   if (simpleEq) {
     const [, col, rhs] = simpleEq;
@@ -220,7 +228,77 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
       catatan_evaluasi: null,
       google_event_id: null,
       last_synced_at: null,
+      satuan_pendidikan: '',
+      kelas_semester: '',
+      jenis_layanan: 'Bimbingan Klasikal',
+      alokasi_waktu: '2 JP x @ 45 Menit',
+      tanggal_pelaksanaan: '',
+      status_pelaksanaan: 'Rencana',
+      identifikasi_layanan: '',
+      dimensi_profil_lulusan: '[]',
+      capaian_layanan: '',
+      tujuan_umum: '',
+      tujuan_khusus: '',
+      praktik_pedagogis: '',
+      mitra_layanan: '',
+      lingkungan_ruang_fisik: '',
+      lingkungan_ruang_virtual: '',
+      lingkungan_budaya_belajar: '',
+      pemanfaatan_digital: '',
+      kegiatan_awal: '',
+      inti_memahami: '',
+      inti_mengaplikasi: '',
+      inti_merefleksi: '',
+      kegiatan_penutup: '',
+      asesmen_proses: '',
+      asesmen_hasil: '',
+      catatan_tindak_lanjut: '',
       created_at: ts,
+      ...row,
+    };
+  }
+  if (table === 'bk_journals') {
+    return {
+      waktu_jp: '',
+      bidang_layanan: 'Pribadi',
+      komponen_layanan: 'Layanan Dasar',
+      sasaran: '',
+      jumlah_peserta: 0,
+      jumlah_laki: 0,
+      jumlah_perempuan: 0,
+      uraian_kegiatan: '',
+      hasil_tindak_lanjut: '',
+      source_type: 'manual',
+      source_id: null,
+      created_at: ts,
+      ...row,
+    };
+  }
+  if (table === 'bk_evaluations') {
+    return {
+      rpl_id: null,
+      judul_program: '',
+      periode: '',
+      tanggal_evaluasi: '',
+      bidang_layanan: 'Pribadi',
+      komponen_layanan: 'Layanan Dasar',
+      sasaran: '',
+      proses_sintaks_json: '{}',
+      proses_kesesuaian_waktu: 3,
+      proses_kesesuaian_media: 3,
+      proses_antusiasme_siswa: 3,
+      proses_persentase: 0,
+      proses_catatan: '',
+      hasil_understanding_pct: 0,
+      hasil_comfortable_pct: 0,
+      hasil_action_pct: 0,
+      hasil_ketuntasan_pct: 0,
+      hasil_kategori: 'Cukup',
+      hasil_catatan: '',
+      analisis_hasil: '',
+      rekomendasi_tindak_lanjut: '',
+      created_at: ts,
+      updated_at: ts,
       ...row,
     };
   }

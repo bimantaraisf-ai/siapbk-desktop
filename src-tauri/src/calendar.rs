@@ -504,6 +504,12 @@ pub fn update_rpl_tracker_on_conn(
         plan_date.as_deref().is_none_or(|d| d.is_empty()) || status == "draft";
     let clear_google_event_immediately = should_clear_remote && !integration_oauth_active(conn);
 
+    let status_pelaksanaan = if status == "terlaksana" {
+        "Terlaksana"
+    } else {
+        "Rencana"
+    };
+
     // Kosongkan last_synced_at agar perubahan jadwal/pembatalan lokal ikut terdorong saat sinkronisasi Google Calendar berikutnya.
     // Jika integrasi Google Calendar sedang tidak aktif, langsung bersihkan google_event_id lokal.
     conn.execute(
@@ -512,20 +518,23 @@ pub fn update_rpl_tracker_on_conn(
              service_component = $2,
              komponen_pop = $3,
              status = $4,
-             tanggal_rencana = $5,
-             waktu_mulai = $6,
-             waktu_selesai = $7,
-             tanggal_realisasi = $8,
-             catatan_evaluasi = COALESCE($9, catatan_evaluasi),
-             evaluation_json = $10,
-             google_event_id = CASE WHEN $11 <> 0 THEN NULL ELSE google_event_id END,
+             status_pelaksanaan = $5,
+             tanggal_rencana = $6,
+             waktu_mulai = $7,
+             waktu_selesai = $8,
+             tanggal_realisasi = $9,
+             tanggal_pelaksanaan = COALESCE($9, tanggal_pelaksanaan),
+             catatan_evaluasi = COALESCE($10, catatan_evaluasi),
+             evaluation_json = $11,
+             google_event_id = CASE WHEN $12 <> 0 THEN NULL ELSE google_event_id END,
              last_synced_at = ''
-         WHERE id = $12;",
+         WHERE id = $13;",
         params![
             next_semester,
             next_svc_comp,
             next_pop,
             status,
+            status_pelaksanaan,
             plan_date,
             start_time,
             end_time,
@@ -537,6 +546,10 @@ pub fn update_rpl_tracker_on_conn(
         ],
     )
     .map_err(|err| format!("Gagal memperbarui progres RPL: {err}"))?;
+
+    if status == "terlaksana" {
+        crate::bk_admin::sync_rpl_to_journal_if_realized_on_conn(conn, input.id)?;
+    }
 
     conn.query_row(
         "SELECT id, academic_year, semester, target_class, service_component, komponen_pop,

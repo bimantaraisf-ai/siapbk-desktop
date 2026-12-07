@@ -54,12 +54,15 @@ import {
   deleteStudent,
   exportAllTables,
   getSchoolSettings,
+  getServiceActivityReport,
   getStudent360Detail,
   importStudentInboxBatch,
   importStudentsBatch,
   listAkpdQuestions,
   listAkpdResponses,
   listBehaviorLogs,
+  listBkEvaluations,
+  listBkJournals,
   listCounselingRecords,
   listCustomInstrumentItems,
   listCustomInstruments,
@@ -70,9 +73,11 @@ import {
   listSociometrySessions,
   listStudentInbox,
   listStudents,
+  markRplRealizedAndSyncJournal,
   restoreAllTables,
   saveAkpdResponse,
   saveBehaviorLog,
+  saveBkEvaluation,
   saveCounselingRecord,
   saveCustomInstrumentWithItems,
   saveGuestBookEntry,
@@ -80,6 +85,7 @@ import {
   saveOtherAssessment,
   saveRplDocument,
   saveStudent,
+  syncCounselingToJournal,
   updateConfirmStudentDeletePref,
   updateHideDonationPref,
   updateSchoolSettings,
@@ -146,6 +152,10 @@ import {
 } from '../src/lib/excel.ts';
 import { applyAppTheme, getStoredTheme } from '../src/lib/theme.ts';
 import {
+  buildEvaluationDocxBytes,
+  buildEvaluationPdfBytes,
+  buildJournalDocxBytes,
+  buildJournalPdfBytes,
   buildLapelprogDocxBytes,
   buildLapelprogPdfBytes,
   buildLetterDocxBytes,
@@ -154,6 +164,8 @@ import {
   buildProtaPdfBytes,
   buildRplDocxBytes,
   buildRplPdfBytes,
+  buildServiceReportDocxBytes,
+  buildServiceReportPdfBytes,
   buildStudentReportPdfBytes,
 } from '../src/lib/exporters.ts';
 import {
@@ -617,7 +629,7 @@ test('Fondasi SQLite + Modul 1-4 end-to-end verification (SQLite)', async () => 
     const tables = await db.select<{ name: string }[]>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
     );
-    assert.equal(tables.length, 17);
+    assert.equal(tables.length, 19);
     await runEndToEndVerification(db);
   } finally {
     raw.close();
@@ -2362,4 +2374,173 @@ test('dukungan jenjang MA memetakan paket AKPD SMA dan tersimpan di pengaturan',
   const maQuestions = await listAkpdQuestions(db, 'MA');
   assert.equal(maQuestions.length, 150);
   assert.ok(maQuestions.every((q) => q.level === 'SMA'));
+});
+
+test('RPL Deep Learning, auto-sync Jurnal BK anti-duplikat, Laporan Kegiatan Pelayanan, Evaluasi BK & ekspor', async () => {
+  const { db } = createSqliteTestExecutor();
+  await seedDatabase(db);
+
+  await saveStudent(db, {
+    nisn: '0081111001',
+    full_name: 'Raka Putra',
+    gender: 'L',
+    class_name: 'XII-A',
+    grade_level: 'XII',
+    birth_place_date: 'Majalengka, 1 Mei 2009',
+    address: 'Talaga',
+    parent_name: 'Pak Raka',
+    parent_phone: '081234',
+    family_condition: 'Lengkap',
+    is_kip: 0,
+    risk_flag: 0,
+    status: 'Aktif',
+  });
+  const siswa2Id = await saveStudent(db, {
+    nisn: '0081111002',
+    full_name: 'Sinta Dewi',
+    gender: 'P',
+    class_name: 'XII-A',
+    grade_level: 'XII',
+    birth_place_date: 'Majalengka, 2 Mei 2009',
+    address: 'Talaga',
+    parent_name: 'Ibu Sinta',
+    parent_phone: '081235',
+    family_condition: 'Lengkap',
+    is_kip: 0,
+    risk_flag: 0,
+    status: 'Aktif',
+  });
+
+  const draft = generateRplDraft({
+    topic: 'Self Leadership',
+    domain: 'Pribadi',
+    component: 'Layanan Dasar',
+    skkpdGoal: '3. Kematangan Emosi',
+    targetClass: 'XII-A',
+    academicYear: '2026/2027',
+    semester: 'Ganjil',
+  });
+  assert.ok(draft.dimensiProfilLulusan.includes('Kemandirian'));
+
+  const rplId = await saveRplDocument(db, {
+    academic_year: '2026/2027',
+    semester: 'Ganjil',
+    target_class: 'XII-A',
+    service_component: 'Layanan Dasar',
+    service_domain: 'Pribadi',
+    topic: 'Self Leadership',
+    skkpd_goal: '3. Kematangan Emosi',
+    purpose: draft.purpose,
+    method: draft.method,
+    media: draft.media,
+    steps: draft.steps,
+    lkpd_text: draft.lkpdText,
+    evaluation: draft.evaluation,
+    satuan_pendidikan: 'SMK Negeri 1 Talaga',
+    jenis_layanan: 'Bimbingan Klasikal',
+    alokasi_waktu: '2 JP x @ 45 Menit',
+    identifikasi_layanan: draft.identifikasiLayanan,
+    dimensi_profil_lulusan: ['Penalaran Kritis', 'Kolaborasi', 'Kemandirian', 'Komunikasi'],
+    tujuan_khusus: draft.tujuanKhusus,
+    praktik_pedagogis: draft.praktikPedagogis,
+    mitra_layanan: draft.mitraLayanan,
+    lingkungan_ruang_fisik: draft.lingkunganRuangFisik,
+    lingkungan_ruang_virtual: draft.lingkunganRuangVirtual,
+    lingkungan_budaya_belajar: draft.lingkunganBudayaBelajar,
+    pemanfaatan_digital: draft.pemanfaatanDigital,
+    kegiatan_awal: draft.kegiatanAwal,
+    inti_memahami: draft.intiMemahami,
+    inti_mengaplikasi: draft.intiMengaplikasi,
+    inti_merefleksi: draft.intiMerefleksi,
+    kegiatan_penutup: draft.kegiatanPenutup,
+  });
+
+  const rpls = await listRplDocuments(db);
+  assert.equal(rpls.length, 1);
+  assert.equal(rpls[0].satuan_pendidikan, 'SMK Negeri 1 Talaga');
+
+  const j1 = await markRplRealizedAndSyncJournal(db, {
+    rplId,
+    tanggalRealisasi: '2026-12-07',
+  });
+  const j2 = await markRplRealizedAndSyncJournal(db, {
+    rplId,
+    tanggalRealisasi: '2026-12-08',
+    hasilTindakLanjut: 'Revisi catatan jurnal',
+  });
+  assert.equal(j1.id, j2.id);
+  assert.equal(j2.jumlah_laki, 1);
+  assert.equal(j2.jumlah_perempuan, 1);
+  assert.equal(j2.jumlah_peserta, 2);
+
+  const cId = await saveCounselingRecord(db, {
+    student_id: siswa2Id,
+    session_date: '2026-12-08',
+    session_number: 1,
+    service_type: 'Individu',
+    referral_source: 'Datang Sendiri',
+    symptoms: 'Kesulitan fokus belajar',
+    diagnosis: 'Manajemen waktu belajar',
+    counseling_approach: 'CBT',
+    summary: 'Menyusun jadwal belajar harian',
+    follow_up_plan: 'Pantau pekan depan',
+    next_session_date: '',
+  });
+  await syncCounselingToJournal(db, cId);
+
+  const journals = await listBkJournals(db);
+  assert.equal(journals.length, 2);
+
+  const report = await getServiceActivityReport(db, {
+    mode: 'Bulanan',
+    monthKey: '2026-12',
+    academicYear: '2026/2027',
+  });
+  assert.equal(report.totalRealisasi, 2);
+  assert.equal(report.totalSiswaLaki, 1);
+  assert.equal(report.totalSiswaPerempuan, 2);
+  assert.equal(report.totalSiswa, 3);
+
+  const ev = await saveBkEvaluation(db, {
+    rpl_id: rplId,
+    judul_program: 'Evaluasi Self Leadership',
+    periode: '2026-12',
+    tanggal_evaluasi: '2026-12-08',
+    bidang_layanan: 'Pribadi',
+    komponen_layanan: 'Layanan Dasar',
+    sasaran: 'XII-A',
+    proses_sintaks_json: JSON.stringify({
+      kegiatan_awal: true,
+      inti_memahami: true,
+      inti_mengaplikasi: true,
+      inti_merefleksi: true,
+      kegiatan_penutup: true,
+    }),
+    proses_kesesuaian_waktu: 4,
+    proses_kesesuaian_media: 4,
+    proses_antusiasme_siswa: 4,
+    proses_catatan: 'Sintaks Deep Learning terlaksana penuh',
+    hasil_understanding_pct: 90,
+    hasil_comfortable_pct: 88,
+    hasil_action_pct: 85,
+    hasil_catatan: 'Siswa siap mempraktikkan self leadership',
+    analisis_hasil: 'Ketuntasan melampaui target',
+    rekomendasi_tindak_lanjut: 'Lanjutkan ke topik perencanaan karier',
+  });
+  assert.equal(ev.hasil_kategori, 'Sangat Baik');
+  assert.equal((await listBkEvaluations(db)).length, 1);
+
+  const settings = await getSchoolSettings(db);
+  const rplPdf = buildRplPdfBytes(rpls[0], settings);
+  const rplDocx = await buildRplDocxBytes(rpls[0], settings);
+  const journalPdf = buildJournalPdfBytes(journals, 'Desember 2026', settings);
+  const journalDocx = await buildJournalDocxBytes(journals, 'Desember 2026', settings);
+  const svcPdf = buildServiceReportPdfBytes(report, { kendala: '-', solusi: '-' }, settings);
+  const svcDocx = await buildServiceReportDocxBytes(report, { kendala: '-', solusi: '-' }, settings);
+  const evalPdf = buildEvaluationPdfBytes([ev], 'Desember 2026', settings);
+  const evalDocx = await buildEvaluationDocxBytes([ev], 'Desember 2026', settings);
+
+  for (const bytes of [rplPdf, rplDocx, journalPdf, journalDocx, svcPdf, svcDocx, evalPdf, evalDocx]) {
+    assert.ok(bytes.length > 100);
+  }
 });

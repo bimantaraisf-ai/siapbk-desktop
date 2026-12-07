@@ -11,6 +11,8 @@ import type {
   AkpdQuestionRow,
   AkpdResponse,
   BehaviorLog,
+  BkEvaluationEntry,
+  BkJournalEntry,
   CounselingRecord,
   CustomInstrumentItemRow,
   CustomInstrumentRow,
@@ -25,6 +27,7 @@ import type {
   RplSteps,
   RplTrackerStatus,
   SchoolSettings,
+  ServiceActivityReport,
   SociometryChoice,
   SociometrySession,
   Student,
@@ -33,6 +36,13 @@ import type {
   StudentInboxStatus,
   StudentInterventionStatus,
 } from '../types/models';
+import {
+  aggregateServiceActivityReport,
+  computeBkEvaluationMetrics,
+  inferDomainFromText,
+  normalizeComponent4,
+  normalizeDomain,
+} from '../lib/bkLogic';
 import {
   normalizeAkpdJenjang,
   type ByoiInstrumentType,
@@ -707,6 +717,31 @@ export async function saveRplDocument(
     waktu_selesai?: string | null;
     tanggal_realisasi?: string | null;
     catatan_evaluasi?: string | null;
+    satuan_pendidikan?: string;
+    kelas_semester?: string;
+    jenis_layanan?: string;
+    alokasi_waktu?: string;
+    tanggal_pelaksanaan?: string;
+    status_pelaksanaan?: 'Rencana' | 'Terlaksana' | string;
+    identifikasi_layanan?: string;
+    dimensi_profil_lulusan?: string[] | string;
+    capaian_layanan?: string;
+    tujuan_umum?: string;
+    tujuan_khusus?: string;
+    praktik_pedagogis?: string;
+    mitra_layanan?: string;
+    lingkungan_ruang_fisik?: string;
+    lingkungan_ruang_virtual?: string;
+    lingkungan_budaya_belajar?: string;
+    pemanfaatan_digital?: string;
+    kegiatan_awal?: string;
+    inti_memahami?: string;
+    inti_mengaplikasi?: string;
+    inti_merefleksi?: string;
+    kegiatan_penutup?: string;
+    asesmen_proses?: string;
+    asesmen_hasil?: string;
+    catatan_tindak_lanjut?: string;
   },
 ): Promise<number> {
   const komponenPop = toPopBkComponent(input.komponen_pop || input.service_component);
@@ -716,21 +751,60 @@ export async function saveRplDocument(
   const realizedDate = (input.tanggal_realisasi ?? '').trim() || null;
   const status: RplTrackerStatus =
     input.status ??
-    (input.evaluation.status === 'Terlaksana'
+    (input.status_pelaksanaan === 'Terlaksana' || input.evaluation.status === 'Terlaksana'
       ? 'terlaksana'
       : input.evaluation.status === 'Perlu Perbaikan'
         ? 'tertunda'
         : planDate
           ? 'terjadwal'
           : 'draft');
-  const catatanEvaluasi =
+  const statusPelaksanaan =
+    status === 'terlaksana' || input.status_pelaksanaan === 'Terlaksana' ? 'Terlaksana' : 'Rencana';
+  const catatanTindakLanjut =
+    (input.catatan_tindak_lanjut ?? '').trim() ||
     (input.catatan_evaluasi ?? '').trim() ||
-    (input.evaluation.revisionNote ?? '').trim() ||
-    null;
+    (input.evaluation.revisionNote ?? '').trim();
+  const catatanEvaluasi = catatanTindakLanjut || null;
+
+  const tujuanUmum = (input.tujuan_umum ?? '').trim() || (input.purpose ?? '').trim();
+  const capaianLayanan = (input.capaian_layanan ?? '').trim() || (input.skkpd_goal ?? '').trim();
+  const kegiatanAwal = (input.kegiatan_awal ?? '').trim() || (input.steps?.apersepsi ?? '').trim();
+  const intiMemahami = (input.inti_memahami ?? '').trim() || (input.steps?.inti ?? '').trim();
+  const kegiatanPenutup = (input.kegiatan_penutup ?? '').trim() || (input.steps?.penutup ?? '').trim();
+  const asesmenProses = (input.asesmen_proses ?? '').trim() || (input.evaluation?.proses ?? '').trim();
+  const asesmenHasil = (input.asesmen_hasil ?? '').trim() || (input.evaluation?.hasil ?? '').trim();
+  const cleanMethod = (input.method ?? '').trim();
+  const cleanMedia = (input.media ?? '').trim();
+  const praktikPedagogis =
+    (input.praktik_pedagogis ?? '').trim() ||
+    [cleanMethod, cleanMedia ? `Media: ${cleanMedia}` : '']
+      .filter(Boolean)
+      .join('. ');
+  const kelasSemester =
+    (input.kelas_semester ?? '').trim() || `${(input.target_class ?? '').trim()} / ${input.semester}`;
+  const alokasiWaktu =
+    (input.alokasi_waktu ?? '').trim() || (input.steps?.durasi ?? '').trim() || '2 JP x @ 45 Menit';
+  const tanggalPelaksanaan =
+    (input.tanggal_pelaksanaan ?? '').trim() || realizedDate || planDate || '';
+  const dimensiJson = Array.isArray(input.dimensi_profil_lulusan)
+    ? JSON.stringify(input.dimensi_profil_lulusan)
+    : typeof input.dimensi_profil_lulusan === 'string' && input.dimensi_profil_lulusan.trim().startsWith('[')
+      ? input.dimensi_profil_lulusan
+      : '[]';
+
+  const syncedSteps: RplSteps = {
+    durasi: alokasiWaktu,
+    apersepsi: kegiatanAwal,
+    inti: [intiMemahami, (input.inti_mengaplikasi ?? '').trim(), (input.inti_merefleksi ?? '').trim()]
+      .filter(Boolean)
+      .join('\n\n'),
+    penutup: kegiatanPenutup,
+  };
   const syncedEval: RplEvaluation = {
-    ...input.evaluation,
+    proses: asesmenProses,
+    hasil: asesmenHasil,
     status: toLegacyEvalStatus(status),
-    revisionNote: catatanEvaluasi ?? input.evaluation.revisionNote ?? '',
+    revisionNote: catatanTindakLanjut,
   };
 
   if (input.id) {
@@ -740,8 +814,15 @@ export async function saveRplDocument(
         komponen_pop = $5, service_domain = $6, topic = $7, skkpd_goal = $8, purpose = $9,
         method = $10, media = $11, steps_json = $12, lkpd_text = $13, evaluation_json = $14,
         status = $15, tanggal_rencana = $16, waktu_mulai = $17, waktu_selesai = $18,
-        tanggal_realisasi = $19, catatan_evaluasi = $20, last_synced_at = ''
-      WHERE id = $21;`,
+        tanggal_realisasi = $19, catatan_evaluasi = $20, last_synced_at = '',
+        satuan_pendidikan = $21, kelas_semester = $22, jenis_layanan = $23, alokasi_waktu = $24,
+        tanggal_pelaksanaan = $25, status_pelaksanaan = $26, identifikasi_layanan = $27,
+        dimensi_profil_lulusan = $28, capaian_layanan = $29, tujuan_umum = $30, tujuan_khusus = $31,
+        praktik_pedagogis = $32, mitra_layanan = $33, lingkungan_ruang_fisik = $34,
+        lingkungan_ruang_virtual = $35, lingkungan_budaya_belajar = $36, pemanfaatan_digital = $37,
+        kegiatan_awal = $38, inti_memahami = $39, inti_mengaplikasi = $40, inti_merefleksi = $41,
+        kegiatan_penutup = $42, asesmen_proses = $43, asesmen_hasil = $44, catatan_tindak_lanjut = $45
+      WHERE id = $46;`,
       [
         input.academic_year,
         input.semester,
@@ -750,12 +831,12 @@ export async function saveRplDocument(
         komponenPop,
         input.service_domain,
         input.topic,
-        input.skkpd_goal,
-        input.purpose,
-        input.method,
-        input.media,
-        JSON.stringify(input.steps),
-        input.lkpd_text,
+        capaianLayanan,
+        tujuanUmum,
+        cleanMethod,
+        cleanMedia,
+        JSON.stringify(syncedSteps),
+        input.lkpd_text ?? '',
         JSON.stringify(syncedEval),
         status,
         planDate,
@@ -763,6 +844,31 @@ export async function saveRplDocument(
         endTime,
         realizedDate,
         catatanEvaluasi,
+        (input.satuan_pendidikan ?? '').trim(),
+        kelasSemester,
+        (input.jenis_layanan ?? '').trim() || 'Bimbingan Klasikal',
+        alokasiWaktu,
+        tanggalPelaksanaan,
+        statusPelaksanaan,
+        (input.identifikasi_layanan ?? '').trim(),
+        dimensiJson,
+        capaianLayanan,
+        tujuanUmum,
+        (input.tujuan_khusus ?? '').trim(),
+        praktikPedagogis,
+        (input.mitra_layanan ?? '').trim(),
+        (input.lingkungan_ruang_fisik ?? '').trim(),
+        (input.lingkungan_ruang_virtual ?? '').trim(),
+        (input.lingkungan_budaya_belajar ?? '').trim(),
+        (input.pemanfaatan_digital ?? '').trim(),
+        kegiatanAwal,
+        intiMemahami,
+        (input.inti_mengaplikasi ?? '').trim(),
+        (input.inti_merefleksi ?? '').trim(),
+        kegiatanPenutup,
+        asesmenProses,
+        asesmenHasil,
+        catatanTindakLanjut,
         input.id,
       ],
     );
@@ -773,8 +879,14 @@ export async function saveRplDocument(
     `INSERT INTO rpl_documents (
       academic_year, semester, target_class, service_component, komponen_pop, service_domain,
       topic, skkpd_goal, purpose, method, media, steps_json, lkpd_text, evaluation_json,
-      status, tanggal_rencana, waktu_mulai, waktu_selesai, tanggal_realisasi, catatan_evaluasi
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20);`,
+      status, tanggal_rencana, waktu_mulai, waktu_selesai, tanggal_realisasi, catatan_evaluasi,
+      satuan_pendidikan, kelas_semester, jenis_layanan, alokasi_waktu, tanggal_pelaksanaan,
+      status_pelaksanaan, identifikasi_layanan, dimensi_profil_lulusan, capaian_layanan,
+      tujuan_umum, tujuan_khusus, praktik_pedagogis, mitra_layanan, lingkungan_ruang_fisik,
+      lingkungan_ruang_virtual, lingkungan_budaya_belajar, pemanfaatan_digital,
+      kegiatan_awal, inti_memahami, inti_mengaplikasi, inti_merefleksi, kegiatan_penutup,
+      asesmen_proses, asesmen_hasil, catatan_tindak_lanjut
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45);`,
     [
       input.academic_year,
       input.semester,
@@ -783,12 +895,12 @@ export async function saveRplDocument(
       komponenPop,
       input.service_domain,
       input.topic,
-      input.skkpd_goal,
-      input.purpose,
-      input.method,
-      input.media,
-      JSON.stringify(input.steps),
-      input.lkpd_text,
+      capaianLayanan,
+      tujuanUmum,
+      cleanMethod,
+      cleanMedia,
+      JSON.stringify(syncedSteps),
+      input.lkpd_text ?? '',
       JSON.stringify(syncedEval),
       status,
       planDate,
@@ -796,6 +908,31 @@ export async function saveRplDocument(
       endTime,
       realizedDate,
       catatanEvaluasi,
+      (input.satuan_pendidikan ?? '').trim(),
+      kelasSemester,
+      (input.jenis_layanan ?? '').trim() || 'Bimbingan Klasikal',
+      alokasiWaktu,
+      tanggalPelaksanaan,
+      statusPelaksanaan,
+      (input.identifikasi_layanan ?? '').trim(),
+      dimensiJson,
+      capaianLayanan,
+      tujuanUmum,
+      (input.tujuan_khusus ?? '').trim(),
+      praktikPedagogis,
+      (input.mitra_layanan ?? '').trim(),
+      (input.lingkungan_ruang_fisik ?? '').trim(),
+      (input.lingkungan_ruang_virtual ?? '').trim(),
+      (input.lingkungan_budaya_belajar ?? '').trim(),
+      (input.pemanfaatan_digital ?? '').trim(),
+      kegiatanAwal,
+      intiMemahami,
+      (input.inti_mengaplikasi ?? '').trim(),
+      (input.inti_merefleksi ?? '').trim(),
+      kegiatanPenutup,
+      asesmenProses,
+      asesmenHasil,
+      catatanTindakLanjut,
     ],
   );
   return res.lastInsertId ?? 0;
@@ -803,6 +940,402 @@ export async function saveRplDocument(
 
 export async function deleteRplDocument(db: SqlExecutor, id: number): Promise<void> {
   await db.execute('DELETE FROM rpl_documents WHERE id = $1;', [id]);
+}
+
+// ==================== JURNAL BK, REKAP KEGIATAN & EVALUASI BK ====================
+
+export async function listBkJournals(db: SqlExecutor): Promise<BkJournalEntry[]> {
+  return db.select<BkJournalEntry[]>('SELECT * FROM bk_journals ORDER BY tanggal DESC, id DESC;');
+}
+
+export async function saveBkJournal(
+  db: SqlExecutor,
+  input: Omit<BkJournalEntry, 'id' | 'created_at'> & { id?: number },
+): Promise<number> {
+  const cleanL = Math.max(0, Math.round(input.jumlah_laki || 0));
+  const cleanP = Math.max(0, Math.round(input.jumlah_perempuan || 0));
+  const cleanTotal = Math.max(cleanL + cleanP, Math.round(input.jumlah_peserta || 0));
+  const bidang = normalizeDomain(input.bidang_layanan);
+  const komponen = normalizeComponent4(input.komponen_layanan);
+  const srcType = (input.source_type ?? 'manual').trim() || 'manual';
+  const srcId = srcType === 'manual' ? null : (input.source_id ?? null);
+
+  if (input.id) {
+    await db.execute(
+      `UPDATE bk_journals SET
+        tanggal = $1, waktu_jp = $2, bidang_layanan = $3, komponen_layanan = $4,
+        jenis_kegiatan = $5, sasaran = $6, jumlah_peserta = $7, jumlah_laki = $8,
+        jumlah_perempuan = $9, uraian_kegiatan = $10, hasil_tindak_lanjut = $11
+      WHERE id = $12;`,
+      [
+        input.tanggal.trim(),
+        input.waktu_jp.trim(),
+        bidang,
+        komponen,
+        input.jenis_kegiatan.trim(),
+        input.sasaran.trim(),
+        cleanTotal,
+        cleanL,
+        cleanP,
+        input.uraian_kegiatan.trim(),
+        input.hasil_tindak_lanjut.trim(),
+        input.id,
+      ],
+    );
+    return input.id;
+  }
+
+  if (srcType !== 'manual' && srcId !== null) {
+    const existing = await db.select<BkJournalEntry[]>(
+      'SELECT * FROM bk_journals WHERE source_type = $1 AND source_id = $2;',
+      [srcType, srcId],
+    );
+    if (existing[0]) {
+      await saveBkJournal(db, { ...input, id: existing[0].id });
+      return existing[0].id;
+    }
+  }
+
+  const res = await db.execute(
+    `INSERT INTO bk_journals (
+      tanggal, waktu_jp, bidang_layanan, komponen_layanan, jenis_kegiatan,
+      sasaran, jumlah_peserta, jumlah_laki, jumlah_perempuan,
+      uraian_kegiatan, hasil_tindak_lanjut, source_type, source_id
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13);`,
+    [
+      input.tanggal.trim(),
+      input.waktu_jp.trim(),
+      bidang,
+      komponen,
+      input.jenis_kegiatan.trim(),
+      input.sasaran.trim(),
+      cleanTotal,
+      cleanL,
+      cleanP,
+      input.uraian_kegiatan.trim(),
+      input.hasil_tindak_lanjut.trim(),
+      srcType,
+      srcId,
+    ],
+  );
+  return res.lastInsertId ?? 0;
+}
+
+export async function deleteBkJournal(db: SqlExecutor, id: number): Promise<void> {
+  await db.execute('DELETE FROM bk_journals WHERE id = $1;', [id]);
+}
+
+export async function markRplRealizedAndSyncJournal(
+  db: SqlExecutor,
+  input: {
+    rplId: number;
+    tanggalRealisasi?: string | null;
+    waktuJp?: string | null;
+    jumlahPeserta?: number | null;
+    jumlahLaki?: number | null;
+    jumlahPerempuan?: number | null;
+    hasilTindakLanjut?: string | null;
+  },
+): Promise<BkJournalEntry> {
+  if (isTauriRuntime()) {
+    return invoke<BkJournalEntry>('rpl_mark_realized_and_sync_journal', {
+      input: {
+        rplId: input.rplId,
+        tanggalRealisasi: input.tanggalRealisasi ?? null,
+        waktuJp: input.waktuJp ?? null,
+        jumlahPeserta: input.jumlahPeserta ?? null,
+        jumlahLaki: input.jumlahLaki ?? null,
+        jumlahPerempuan: input.jumlahPerempuan ?? null,
+        hasilTindakLanjut: input.hasilTindakLanjut ?? null,
+      },
+    });
+  }
+
+  const rows = await db.select<RplDocument[]>('SELECT * FROM rpl_documents WHERE id = $1;', [input.rplId]);
+  const rpl = rows[0];
+  if (!rpl) throw new Error(`Dokumen RPL #${input.rplId} tidak ditemukan.`);
+
+  const realizedDate =
+    (input.tanggalRealisasi ?? '').trim() ||
+    (rpl.tanggal_realisasi ?? '').trim() ||
+    (rpl.tanggal_pelaksanaan ?? '').trim() ||
+    (rpl.tanggal_rencana ?? '').trim() ||
+    new Date().toISOString().slice(0, 10);
+
+  await db.execute(
+    `UPDATE rpl_documents SET
+      status = 'terlaksana', status_pelaksanaan = 'Terlaksana',
+      tanggal_realisasi = $1, tanggal_pelaksanaan = $2, last_synced_at = ''
+     WHERE id = $3;`,
+    [realizedDate, realizedDate, input.rplId],
+  );
+
+  const students = await listStudents(db);
+  const active = students.filter((s) => s.status === 'Aktif');
+  const cls = rpl.target_class.trim();
+  const matched =
+    !cls || cls.toLowerCase() === 'semua kelas'
+      ? active
+      : active.filter((s) => s.class_name.trim().toLowerCase() === cls.toLowerCase());
+  const autoL = matched.filter((s) => s.gender === 'L').length;
+  const autoP = matched.filter((s) => s.gender === 'P').length;
+  const jumlahL = input.jumlahLaki ?? autoL;
+  const jumlahP = input.jumlahPerempuan ?? autoP;
+  const jumlahTot = input.jumlahPeserta ?? jumlahL + jumlahP;
+
+  const jenisLbl = (rpl.jenis_layanan ?? '').trim() || 'Bimbingan Klasikal';
+  const uraian =
+    (rpl.identifikasi_layanan ?? '').trim()
+      ? `Topik: ${rpl.topic}. ${(rpl.identifikasi_layanan ?? '').trim()}`
+      : (rpl.inti_memahami ?? '').trim()
+        ? `Topik: ${rpl.topic}. ${(rpl.inti_memahami ?? '').trim()}`
+        : `Pelaksanaan layanan RPL Deep Learning topik "${rpl.topic}" pada sasaran ${rpl.target_class}.`;
+  const hasil =
+    (input.hasilTindakLanjut ?? '').trim() ||
+    (rpl.catatan_tindak_lanjut ?? '').trim() ||
+    (rpl.catatan_evaluasi ?? '').trim() ||
+    'Layanan terlaksana sesuai RPL Deep Learning.';
+
+  const journalId = await saveBkJournal(db, {
+    tanggal: realizedDate,
+    waktu_jp: (input.waktuJp ?? '').trim() || (rpl.alokasi_waktu ?? '').trim() || '2 JP x @ 45 Menit',
+    bidang_layanan: normalizeDomain(rpl.service_domain),
+    komponen_layanan: normalizeComponent4((rpl.komponen_pop ?? '').trim() || rpl.service_component),
+    jenis_kegiatan: `${jenisLbl}: ${rpl.topic}`,
+    sasaran: rpl.target_class,
+    jumlah_peserta: jumlahTot,
+    jumlah_laki: jumlahL,
+    jumlah_perempuan: jumlahP,
+    uraian_kegiatan: uraian,
+    hasil_tindak_lanjut: hasil,
+    source_type: 'rpl',
+    source_id: rpl.id,
+  });
+
+  const saved = await db.select<BkJournalEntry[]>('SELECT * FROM bk_journals WHERE id = $1;', [journalId]);
+  return saved[0];
+}
+
+export async function syncCounselingToJournal(
+  db: SqlExecutor,
+  counselingId: number,
+): Promise<BkJournalEntry> {
+  if (isTauriRuntime()) {
+    return invoke<BkJournalEntry>('bk_sync_counseling_to_journal', { counselingId });
+  }
+  const recs = await db.select<CounselingRecord[]>('SELECT * FROM counseling_records WHERE id = $1;', [
+    counselingId,
+  ]);
+  const rec = recs[0];
+  if (!rec) throw new Error(`Rekam konseling #${counselingId} tidak ditemukan.`);
+  const students = await db.select<Student[]>('SELECT * FROM students WHERE id = $1;', [rec.student_id]);
+  const st = students[0];
+  const isP = st?.gender === 'P';
+  const sasaran = st ? `${st.full_name} (${st.class_name})` : `Siswa #${rec.student_id}`;
+  const bidang = inferDomainFromText(`${rec.symptoms} ${rec.diagnosis} ${rec.summary}`);
+  const id = await saveBkJournal(db, {
+    tanggal: rec.session_date,
+    waktu_jp: '1 JP (45 Menit)',
+    bidang_layanan: bidang,
+    komponen_layanan: 'Layanan Responsif',
+    jenis_kegiatan: `Konseling ${rec.service_type}`,
+    sasaran,
+    jumlah_peserta: 1,
+    jumlah_laki: isP ? 0 : 1,
+    jumlah_perempuan: isP ? 1 : 0,
+    uraian_kegiatan: rec.summary.trim() || rec.symptoms.trim() || `Sesi konseling ${rec.service_type}`,
+    hasil_tindak_lanjut: rec.follow_up_plan.trim() || 'Sesi konseling terlaksana dan dicatat rahasia.',
+    source_type: 'counseling',
+    source_id: rec.id,
+  });
+  const saved = await db.select<BkJournalEntry[]>('SELECT * FROM bk_journals WHERE id = $1;', [id]);
+  return saved[0];
+}
+
+export async function getServiceActivityReport(
+  db: SqlExecutor,
+  params: {
+    mode: 'Bulanan' | 'Semester Ganjil' | 'Semester Genap' | 'Tahun Pelajaran';
+    monthKey?: string;
+    academicYear?: string;
+  },
+): Promise<ServiceActivityReport> {
+  if (isTauriRuntime()) {
+    return invoke<ServiceActivityReport>('bk_get_service_activity_report', {
+      mode: params.mode,
+      monthKey: params.monthKey ?? null,
+      academicYear: params.academicYear ?? null,
+      semester: params.mode === 'Semester Genap' ? 'Genap' : 'Ganjil',
+    });
+  }
+  const [journals, rplDocuments, counselingRecords, students] = await Promise.all([
+    listBkJournals(db),
+    listRplDocuments(db),
+    listCounselingRecords(db),
+    listStudents(db),
+  ]);
+  return aggregateServiceActivityReport({
+    mode: params.mode,
+    monthKey: params.monthKey ?? new Date().toISOString().slice(0, 7),
+    academicYear: params.academicYear ?? '2026/2027',
+    journals,
+    rplDocuments,
+    counselingRecords,
+    students,
+  });
+}
+
+export async function listBkEvaluations(db: SqlExecutor): Promise<BkEvaluationEntry[]> {
+  return db.select<BkEvaluationEntry[]>(
+    'SELECT * FROM bk_evaluations ORDER BY tanggal_evaluasi DESC, id DESC;',
+  );
+}
+
+export async function saveBkEvaluation(
+  db: SqlExecutor,
+  input: {
+    id?: number;
+    rpl_id?: number | null;
+    judul_program: string;
+    periode: string;
+    tanggal_evaluasi: string;
+    bidang_layanan: ServiceDomain;
+    komponen_layanan: string;
+    sasaran: string;
+    proses_sintaks_json: string;
+    proses_kesesuaian_waktu: number;
+    proses_kesesuaian_media: number;
+    proses_antusiasme_siswa: number;
+    proses_catatan: string;
+    hasil_understanding_pct: number;
+    hasil_comfortable_pct: number;
+    hasil_action_pct: number;
+    hasil_catatan: string;
+    analisis_hasil: string;
+    rekomendasi_tindak_lanjut: string;
+  },
+): Promise<BkEvaluationEntry> {
+  if (isTauriRuntime()) {
+    return invoke<BkEvaluationEntry>('bk_save_evaluation', {
+      input: {
+        id: input.id ?? null,
+        rplId: input.rpl_id ?? null,
+        judulProgram: input.judul_program,
+        periode: input.periode,
+        tanggalEvaluasi: input.tanggal_evaluasi,
+        bidangLayanan: input.bidang_layanan,
+        komponenLayanan: input.komponen_layanan,
+        sasaran: input.sasaran,
+        prosesSintaksJson: input.proses_sintaks_json,
+        prosesKesesuaianWaktu: input.proses_kesesuaian_waktu,
+        prosesKesesuaianMedia: input.proses_kesesuaian_media,
+        prosesAntusiasmeSiswa: input.proses_antusiasme_siswa,
+        prosesCatatan: input.proses_catatan,
+        hasilUnderstandingPct: input.hasil_understanding_pct,
+        hasilComfortablePct: input.hasil_comfortable_pct,
+        hasilActionPct: input.hasil_action_pct,
+        hasilCatatan: input.hasil_catatan,
+        analisisHasil: input.analisis_hasil,
+        rekomendasiTindakLanjut: input.rekomendasi_tindak_lanjut,
+      },
+    });
+  }
+
+  const metrics = computeBkEvaluationMetrics({
+    sintaksJson: input.proses_sintaks_json,
+    waktu: input.proses_kesesuaian_waktu,
+    media: input.proses_kesesuaian_media,
+    antusiasme: input.proses_antusiasme_siswa,
+    understanding: input.hasil_understanding_pct,
+    comfortable: input.hasil_comfortable_pct,
+    action: input.hasil_action_pct,
+  });
+  const bidang = normalizeDomain(input.bidang_layanan);
+  const komponen = normalizeComponent4(input.komponen_layanan);
+  const tanggal = input.tanggal_evaluasi.trim() || new Date().toISOString().slice(0, 10);
+
+  let targetId = input.id;
+  if (targetId) {
+    await db.execute(
+      `UPDATE bk_evaluations SET
+        rpl_id = $1, judul_program = $2, periode = $3, tanggal_evaluasi = $4,
+        bidang_layanan = $5, komponen_layanan = $6, sasaran = $7,
+        proses_sintaks_json = $8, proses_kesesuaian_waktu = $9,
+        proses_kesesuaian_media = $10, proses_antusiasme_siswa = $11,
+        proses_persentase = $12, proses_catatan = $13,
+        hasil_understanding_pct = $14, hasil_comfortable_pct = $15,
+        hasil_action_pct = $16, hasil_ketuntasan_pct = $17,
+        hasil_kategori = $18, hasil_catatan = $19,
+        analisis_hasil = $20, rekomendasi_tindak_lanjut = $21, updated_at = datetime('now')
+      WHERE id = $22;`,
+      [
+        input.rpl_id ?? null,
+        input.judul_program.trim(),
+        input.periode.trim(),
+        tanggal,
+        bidang,
+        komponen,
+        input.sasaran.trim(),
+        input.proses_sintaks_json,
+        metrics.waktu,
+        metrics.media,
+        metrics.antusiasme,
+        metrics.prosesPersentase,
+        input.proses_catatan.trim(),
+        metrics.understanding,
+        metrics.comfortable,
+        metrics.action,
+        metrics.hasilKetuntasanPct,
+        metrics.hasilKategori,
+        input.hasil_catatan.trim(),
+        input.analisis_hasil.trim(),
+        input.rekomendasi_tindak_lanjut.trim(),
+        targetId,
+      ],
+    );
+  } else {
+    const res = await db.execute(
+      `INSERT INTO bk_evaluations (
+        rpl_id, judul_program, periode, tanggal_evaluasi, bidang_layanan, komponen_layanan, sasaran,
+        proses_sintaks_json, proses_kesesuaian_waktu, proses_kesesuaian_media, proses_antusiasme_siswa,
+        proses_persentase, proses_catatan, hasil_understanding_pct, hasil_comfortable_pct,
+        hasil_action_pct, hasil_ketuntasan_pct, hasil_kategori, hasil_catatan,
+        analisis_hasil, rekomendasi_tindak_lanjut
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21);`,
+      [
+        input.rpl_id ?? null,
+        input.judul_program.trim(),
+        input.periode.trim(),
+        tanggal,
+        bidang,
+        komponen,
+        input.sasaran.trim(),
+        input.proses_sintaks_json,
+        metrics.waktu,
+        metrics.media,
+        metrics.antusiasme,
+        metrics.prosesPersentase,
+        input.proses_catatan.trim(),
+        metrics.understanding,
+        metrics.comfortable,
+        metrics.action,
+        metrics.hasilKetuntasanPct,
+        metrics.hasilKategori,
+        input.hasil_catatan.trim(),
+        input.analisis_hasil.trim(),
+        input.rekomendasi_tindak_lanjut.trim(),
+      ],
+    );
+    targetId = res.lastInsertId ?? 0;
+  }
+  const saved = await db.select<BkEvaluationEntry[]>('SELECT * FROM bk_evaluations WHERE id = $1;', [
+    targetId,
+  ]);
+  return saved[0];
+}
+
+export async function deleteBkEvaluation(db: SqlExecutor, id: number): Promise<void> {
+  await db.execute('DELETE FROM bk_evaluations WHERE id = $1;', [id]);
 }
 
 export async function getStudent360Detail(db: SqlExecutor, studentId: number): Promise<Student360Detail> {
@@ -1188,6 +1721,8 @@ const BACKUP_TABLES = [
   'custom_instruments',
   'custom_instrument_items',
   'rpl_documents',
+  'bk_journals',
+  'bk_evaluations',
   'counseling_records',
   'student_inbox',
   'behavior_logs',
@@ -1259,7 +1794,29 @@ const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<s
     'komponen_pop', 'service_domain', 'topic', 'skkpd_goal', 'purpose',
     'method', 'media', 'steps_json', 'lkpd_text', 'evaluation_json', 'status',
     'tanggal_rencana', 'waktu_mulai', 'waktu_selesai', 'tanggal_realisasi',
-    'catatan_evaluasi', 'google_event_id', 'last_synced_at', 'created_at',
+    'catatan_evaluasi', 'google_event_id', 'last_synced_at',
+    'satuan_pendidikan', 'kelas_semester', 'jenis_layanan', 'alokasi_waktu',
+    'tanggal_pelaksanaan', 'status_pelaksanaan', 'identifikasi_layanan',
+    'dimensi_profil_lulusan', 'capaian_layanan', 'tujuan_umum', 'tujuan_khusus',
+    'praktik_pedagogis', 'mitra_layanan', 'lingkungan_ruang_fisik',
+    'lingkungan_ruang_virtual', 'lingkungan_budaya_belajar', 'pemanfaatan_digital',
+    'kegiatan_awal', 'inti_memahami', 'inti_mengaplikasi', 'inti_merefleksi',
+    'kegiatan_penutup', 'asesmen_proses', 'asesmen_hasil', 'catatan_tindak_lanjut',
+    'created_at',
+  ]),
+  bk_journals: new Set([
+    'id', 'tanggal', 'waktu_jp', 'bidang_layanan', 'komponen_layanan',
+    'jenis_kegiatan', 'sasaran', 'jumlah_peserta', 'jumlah_laki', 'jumlah_perempuan',
+    'uraian_kegiatan', 'hasil_tindak_lanjut', 'source_type', 'source_id', 'created_at',
+  ]),
+  bk_evaluations: new Set([
+    'id', 'rpl_id', 'judul_program', 'periode', 'tanggal_evaluasi',
+    'bidang_layanan', 'komponen_layanan', 'sasaran', 'proses_sintaks_json',
+    'proses_kesesuaian_waktu', 'proses_kesesuaian_media', 'proses_antusiasme_siswa',
+    'proses_persentase', 'proses_catatan', 'hasil_understanding_pct',
+    'hasil_comfortable_pct', 'hasil_action_pct', 'hasil_ketuntasan_pct',
+    'hasil_kategori', 'hasil_catatan', 'analisis_hasil',
+    'rekomendasi_tindak_lanjut', 'created_at', 'updated_at',
   ]),
   counseling_records: new Set([
     'id', 'student_id', 'session_date', 'session_number', 'service_type',

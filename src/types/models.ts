@@ -183,6 +183,19 @@ export interface RplEvaluation {
   revisionNote?: string;
 }
 
+export const DIMENSI_PROFIL_LULUSAN = [
+  'Keimanan dan Ketakwaan terhadap Tuhan YME',
+  'Kewargaan',
+  'Kreativitas',
+  'Penalaran Kritis',
+  'Kolaborasi',
+  'Kemandirian',
+  'Kesehatan',
+  'Komunikasi',
+] as const;
+
+export type DimensiProfilLulusan = (typeof DIMENSI_PROFIL_LULUSAN)[number];
+
 export interface RplDocument {
   id: number;
   academic_year: string;
@@ -207,7 +220,111 @@ export interface RplDocument {
   catatan_evaluasi?: string | null;
   google_event_id?: string | null;
   last_synced_at?: string | null;
+  satuan_pendidikan?: string;
+  kelas_semester?: string;
+  jenis_layanan?: string;
+  alokasi_waktu?: string;
+  tanggal_pelaksanaan?: string;
+  status_pelaksanaan?: 'Rencana' | 'Terlaksana' | string;
+  identifikasi_layanan?: string;
+  dimensi_profil_lulusan?: string;
+  capaian_layanan?: string;
+  tujuan_umum?: string;
+  tujuan_khusus?: string;
+  praktik_pedagogis?: string;
+  mitra_layanan?: string;
+  lingkungan_ruang_fisik?: string;
+  lingkungan_ruang_virtual?: string;
+  lingkungan_budaya_belajar?: string;
+  pemanfaatan_digital?: string;
+  kegiatan_awal?: string;
+  inti_memahami?: string;
+  inti_mengaplikasi?: string;
+  inti_merefleksi?: string;
+  kegiatan_penutup?: string;
+  asesmen_proses?: string;
+  asesmen_hasil?: string;
+  catatan_tindak_lanjut?: string;
   created_at: string;
+}
+
+export interface BkJournalEntry {
+  id: number;
+  tanggal: string;
+  waktu_jp: string;
+  bidang_layanan: ServiceDomain;
+  komponen_layanan: string;
+  jenis_kegiatan: string;
+  sasaran: string;
+  jumlah_peserta: number;
+  jumlah_laki: number;
+  jumlah_perempuan: number;
+  uraian_kegiatan: string;
+  hasil_tindak_lanjut: string;
+  source_type: string;
+  source_id: number | null;
+  created_at: string;
+}
+
+export interface ServiceActivityBucket {
+  key: string;
+  label: string;
+  target: number;
+  realisasi: number;
+  siswaLaki: number;
+  siswaPerempuan: number;
+  siswaTotal: number;
+  persentase: number;
+}
+
+export interface ServiceActivityReport {
+  mode: 'Bulanan' | 'Semester Ganjil' | 'Semester Genap' | 'Tahun Pelajaran' | string;
+  periodLabel: string;
+  totalTarget: number;
+  totalRealisasi: number;
+  totalSiswaLaki: number;
+  totalSiswaPerempuan: number;
+  totalSiswa: number;
+  overallPersentase: number;
+  byBidang: ServiceActivityBucket[];
+  byKomponen: ServiceActivityBucket[];
+}
+
+export interface BkEvaluationSyntaxChecklist {
+  kegiatan_awal: boolean;
+  inti_memahami: boolean;
+  inti_mengaplikasi: boolean;
+  inti_merefleksi: boolean;
+  kegiatan_penutup: boolean;
+}
+
+export type BkEvaluationCategory = 'Sangat Baik' | 'Baik' | 'Cukup' | 'Perlu Perbaikan';
+
+export interface BkEvaluationEntry {
+  id: number;
+  rpl_id: number | null;
+  judul_program: string;
+  periode: string;
+  tanggal_evaluasi: string;
+  bidang_layanan: ServiceDomain;
+  komponen_layanan: string;
+  sasaran: string;
+  proses_sintaks_json: string;
+  proses_kesesuaian_waktu: number;
+  proses_kesesuaian_media: number;
+  proses_antusiasme_siswa: number;
+  proses_persentase: number;
+  proses_catatan: string;
+  hasil_understanding_pct: number;
+  hasil_comfortable_pct: number;
+  hasil_action_pct: number;
+  hasil_ketuntasan_pct: number;
+  hasil_kategori: BkEvaluationCategory | string;
+  hasil_catatan: string;
+  analisis_hasil: string;
+  rekomendasi_tindak_lanjut: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface TrackerBucketStat {

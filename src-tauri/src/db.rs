@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
-const CURRENT_DB_SCHEMA_VERSION: u32 = 7;
+const CURRENT_DB_SCHEMA_VERSION: u32 = 8;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 
 #[derive(Clone)]
@@ -372,6 +372,33 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("rpl_documents", "catatan_evaluasi", "ALTER TABLE rpl_documents ADD COLUMN catatan_evaluasi TEXT;"),
         ("rpl_documents", "google_event_id", "ALTER TABLE rpl_documents ADD COLUMN google_event_id TEXT;"),
         ("rpl_documents", "last_synced_at", "ALTER TABLE rpl_documents ADD COLUMN last_synced_at TEXT;"),
+        ("rpl_documents", "satuan_pendidikan", "ALTER TABLE rpl_documents ADD COLUMN satuan_pendidikan TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "kelas_semester", "ALTER TABLE rpl_documents ADD COLUMN kelas_semester TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "jenis_layanan", "ALTER TABLE rpl_documents ADD COLUMN jenis_layanan TEXT NOT NULL DEFAULT 'Bimbingan Klasikal';"),
+        ("rpl_documents", "alokasi_waktu", "ALTER TABLE rpl_documents ADD COLUMN alokasi_waktu TEXT NOT NULL DEFAULT '2 JP x @ 45 Menit';"),
+        ("rpl_documents", "tanggal_pelaksanaan", "ALTER TABLE rpl_documents ADD COLUMN tanggal_pelaksanaan TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "status_pelaksanaan", "ALTER TABLE rpl_documents ADD COLUMN status_pelaksanaan TEXT NOT NULL DEFAULT 'Rencana';"),
+        ("rpl_documents", "identifikasi_layanan", "ALTER TABLE rpl_documents ADD COLUMN identifikasi_layanan TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "dimensi_profil_lulusan", "ALTER TABLE rpl_documents ADD COLUMN dimensi_profil_lulusan TEXT NOT NULL DEFAULT '[]';"),
+        ("rpl_documents", "capaian_layanan", "ALTER TABLE rpl_documents ADD COLUMN capaian_layanan TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "tujuan_umum", "ALTER TABLE rpl_documents ADD COLUMN tujuan_umum TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "tujuan_khusus", "ALTER TABLE rpl_documents ADD COLUMN tujuan_khusus TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "praktik_pedagogis", "ALTER TABLE rpl_documents ADD COLUMN praktik_pedagogis TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "mitra_layanan", "ALTER TABLE rpl_documents ADD COLUMN mitra_layanan TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "lingkungan_ruang_fisik", "ALTER TABLE rpl_documents ADD COLUMN lingkungan_ruang_fisik TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "lingkungan_ruang_virtual", "ALTER TABLE rpl_documents ADD COLUMN lingkungan_ruang_virtual TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "lingkungan_budaya_belajar", "ALTER TABLE rpl_documents ADD COLUMN lingkungan_budaya_belajar TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "pemanfaatan_digital", "ALTER TABLE rpl_documents ADD COLUMN pemanfaatan_digital TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "kegiatan_awal", "ALTER TABLE rpl_documents ADD COLUMN kegiatan_awal TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "inti_memahami", "ALTER TABLE rpl_documents ADD COLUMN inti_memahami TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "inti_mengaplikasi", "ALTER TABLE rpl_documents ADD COLUMN inti_mengaplikasi TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "inti_merefleksi", "ALTER TABLE rpl_documents ADD COLUMN inti_merefleksi TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "kegiatan_penutup", "ALTER TABLE rpl_documents ADD COLUMN kegiatan_penutup TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "asesmen_proses", "ALTER TABLE rpl_documents ADD COLUMN asesmen_proses TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "asesmen_hasil", "ALTER TABLE rpl_documents ADD COLUMN asesmen_hasil TEXT NOT NULL DEFAULT '';"),
+        ("rpl_documents", "catatan_tindak_lanjut", "ALTER TABLE rpl_documents ADD COLUMN catatan_tindak_lanjut TEXT NOT NULL DEFAULT '';"),
+        ("bk_journals", "jumlah_laki", "ALTER TABLE bk_journals ADD COLUMN jumlah_laki INTEGER NOT NULL DEFAULT 0;"),
+        ("bk_journals", "jumlah_perempuan", "ALTER TABLE bk_journals ADD COLUMN jumlah_perempuan INTEGER NOT NULL DEFAULT 0;"),
         ("calendar_events", "external_uid", "ALTER TABLE calendar_events ADD COLUMN external_uid TEXT NOT NULL DEFAULT '';"),
         ("calendar_integrations", "credential_url", "ALTER TABLE calendar_integrations ADD COLUMN credential_url TEXT NOT NULL DEFAULT '';"),
         ("calendar_integrations", "credential_json", "ALTER TABLE calendar_integrations ADD COLUMN credential_json TEXT NOT NULL DEFAULT '';"),
@@ -389,6 +416,9 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         .map_err(|err| format!("Gagal menyiapkan integrasi kalender bawaan: {err}"))?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_rpl_status ON rpl_documents(status, tanggal_rencana);
+         CREATE INDEX IF NOT EXISTS idx_bk_journals_tanggal ON bk_journals(tanggal);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_journals_source ON bk_journals(source_type, source_id) WHERE trim(source_type) <> '' AND source_type <> 'manual' AND source_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_bk_evaluations_rpl ON bk_evaluations(rpl_id, tanggal_evaluasi);
          CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start_at);
          CREATE INDEX IF NOT EXISTS idx_calendar_events_source ON calendar_events(source_table, source_id);
          CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_events_external_uid ON calendar_events(external_uid) WHERE trim(external_uid) <> '';",
@@ -399,6 +429,9 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         .unwrap_or(0);
     if current_ver < 7 {
         backfill_rpl_v7(conn)?;
+    }
+    if current_ver < 8 {
+        backfill_rpl_v8(conn)?;
     }
     if current_ver < CURRENT_DB_SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"))
@@ -500,6 +533,215 @@ fn backfill_rpl_v7(conn: &Connection) -> Result<(), String> {
             rightkit_db::rusqlite::params![pop, st, notes, id],
         )
         .map_err(|err| format!("Gagal memperbarui metadata RPL pada migrasi v7: {err}"))?;
+    }
+    Ok(())
+}
+
+fn non_empty_or(primary: &str, fallback: &str) -> String {
+    let t = primary.trim();
+    if !t.is_empty() {
+        t.to_string()
+    } else {
+        fallback.trim().to_string()
+    }
+}
+
+fn backfill_rpl_v8(conn: &Connection) -> Result<(), String> {
+    let school_name = inspect_school_name(conn);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, semester, target_class, service_component, komponen_pop, skkpd_goal,
+                    purpose, method, media, steps_json, evaluation_json, status,
+                    tanggal_rencana, tanggal_realisasi, catatan_evaluasi,
+                    satuan_pendidikan, kelas_semester, jenis_layanan, alokasi_waktu,
+                    tanggal_pelaksanaan, status_pelaksanaan, capaian_layanan, tujuan_umum,
+                    praktik_pedagogis, kegiatan_awal, inti_memahami, kegiatan_penutup,
+                    asesmen_proses, asesmen_hasil, catatan_tindak_lanjut, dimensi_profil_lulusan
+             FROM rpl_documents;",
+        )
+        .map_err(|err| format!("Gagal memindai data RPL lama untuk migrasi v8 Deep Learning: {err}"))?;
+
+    struct V8Update {
+        id: i64,
+        satuan_pendidikan: String,
+        kelas_semester: String,
+        jenis_layanan: String,
+        alokasi_waktu: String,
+        tanggal_pelaksanaan: String,
+        status_pelaksanaan: String,
+        capaian_layanan: String,
+        tujuan_umum: String,
+        praktik_pedagogis: String,
+        kegiatan_awal: String,
+        inti_memahami: String,
+        kegiatan_penutup: String,
+        asesmen_proses: String,
+        asesmen_hasil: String,
+        catatan_tindak_lanjut: String,
+        dimensi_profil_lulusan: String,
+    }
+
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| format!("Gagal membaca data RPL untuk migrasi v8: {err}"))?;
+    let mut updates = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| format!("Gagal menelusuri baris RPL v8: {err}"))?
+    {
+        let id: i64 = row.get(0).unwrap_or(0);
+        let semester: String = row.get(1).unwrap_or_default();
+        let target_class: String = row.get(2).unwrap_or_default();
+        let svc_comp: String = row.get(3).unwrap_or_default();
+        let komponen_pop: String = row.get(4).unwrap_or_default();
+        let skkpd_goal: String = row.get(5).unwrap_or_default();
+        let purpose: String = row.get(6).unwrap_or_default();
+        let method: String = row.get(7).unwrap_or_default();
+        let media: String = row.get(8).unwrap_or_default();
+        let steps_raw: String = row.get(9).unwrap_or_default();
+        let eval_raw: String = row.get(10).unwrap_or_default();
+        let status: String = row.get(11).unwrap_or_default();
+        let plan_date: String = row.get::<_, Option<String>>(12).ok().flatten().unwrap_or_default();
+        let real_date: String = row.get::<_, Option<String>>(13).ok().flatten().unwrap_or_default();
+        let eval_notes: String = row.get::<_, Option<String>>(14).ok().flatten().unwrap_or_default();
+
+        let cur_satuan: String = row.get(15).unwrap_or_default();
+        let cur_kelas_sem: String = row.get(16).unwrap_or_default();
+        let cur_jenis: String = row.get(17).unwrap_or_default();
+        let cur_alokasi: String = row.get(18).unwrap_or_default();
+        let cur_tgl: String = row.get(19).unwrap_or_default();
+        let cur_st_pel: String = row.get(20).unwrap_or_default();
+        let cur_capaian: String = row.get(21).unwrap_or_default();
+        let cur_tu: String = row.get(22).unwrap_or_default();
+        let cur_praktik: String = row.get(23).unwrap_or_default();
+        let cur_awal: String = row.get(24).unwrap_or_default();
+        let cur_memahami: String = row.get(25).unwrap_or_default();
+        let cur_penutup: String = row.get(26).unwrap_or_default();
+        let cur_as_proses: String = row.get(27).unwrap_or_default();
+        let cur_as_hasil: String = row.get(28).unwrap_or_default();
+        let cur_tindak: String = row.get(29).unwrap_or_default();
+        let cur_dimensi: String = row.get(30).unwrap_or_default();
+
+        let steps_json = serde_json::from_str::<JsonValue>(&steps_raw).ok();
+        let eval_json = serde_json::from_str::<JsonValue>(&eval_raw).ok();
+
+        let step_str = |k: &str| -> String {
+            steps_json
+                .as_ref()
+                .and_then(|v| v.get(k))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let eval_str = |k: &str| -> String {
+            eval_json
+                .as_ref()
+                .and_then(|v| v.get(k))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+
+        let inferred_kelas_sem = match (target_class.trim(), semester.trim()) {
+            ("", "") => String::new(),
+            (c, "") => c.to_string(),
+            ("", s) => s.to_string(),
+            (c, s) => format!("{c} / {s}"),
+        };
+        let comp_check = if komponen_pop.trim().is_empty() {
+            &svc_comp
+        } else {
+            &komponen_pop
+        };
+        let inferred_jenis = if comp_check.to_ascii_lowercase().contains("responsif") {
+            "Konseling / Layanan Responsif"
+        } else {
+            "Bimbingan Klasikal"
+        };
+        let inferred_praktik = match (method.trim(), media.trim()) {
+            ("", "") => String::new(),
+            (m, "") => m.to_string(),
+            ("", md) => format!("Media: {md}"),
+            (m, md) => format!("{m}. Dengan media: {md}"),
+        };
+        let is_done = status.trim().eq_ignore_ascii_case("terlaksana")
+            || eval_str("status").eq_ignore_ascii_case("Terlaksana")
+            || cur_st_pel.trim().eq_ignore_ascii_case("Terlaksana");
+        let target_st_pel = if is_done { "Terlaksana" } else { "Rencana" }.to_string();
+        let inferred_tgl = non_empty_or(&real_date, &plan_date);
+        let inferred_tindak = non_empty_or(&eval_notes, &eval_str("revisionNote"));
+        let valid_dimensi = if cur_dimensi.trim().starts_with('[') {
+            cur_dimensi
+        } else {
+            "[]".to_string()
+        };
+
+        updates.push(V8Update {
+            id,
+            satuan_pendidikan: non_empty_or(&cur_satuan, &school_name),
+            kelas_semester: non_empty_or(&cur_kelas_sem, &inferred_kelas_sem),
+            jenis_layanan: non_empty_or(&cur_jenis, inferred_jenis),
+            alokasi_waktu: non_empty_or(&cur_alokasi, &non_empty_or(&step_str("durasi"), "2 JP x @ 45 Menit")),
+            tanggal_pelaksanaan: non_empty_or(&cur_tgl, &inferred_tgl),
+            status_pelaksanaan: target_st_pel,
+            capaian_layanan: non_empty_or(&cur_capaian, &skkpd_goal),
+            tujuan_umum: non_empty_or(&cur_tu, &purpose),
+            praktik_pedagogis: non_empty_or(&cur_praktik, &inferred_praktik),
+            kegiatan_awal: non_empty_or(&cur_awal, &step_str("apersepsi")),
+            inti_memahami: non_empty_or(&cur_memahami, &step_str("inti")),
+            kegiatan_penutup: non_empty_or(&cur_penutup, &step_str("penutup")),
+            asesmen_proses: non_empty_or(&cur_as_proses, &eval_str("proses")),
+            asesmen_hasil: non_empty_or(&cur_as_hasil, &eval_str("hasil")),
+            catatan_tindak_lanjut: non_empty_or(&cur_tindak, &inferred_tindak),
+            dimensi_profil_lulusan: valid_dimensi,
+        });
+    }
+    drop(rows);
+    drop(stmt);
+
+    for u in updates {
+        conn.execute(
+            "UPDATE rpl_documents
+             SET satuan_pendidikan = $1,
+                 kelas_semester = $2,
+                 jenis_layanan = $3,
+                 alokasi_waktu = $4,
+                 tanggal_pelaksanaan = $5,
+                 status_pelaksanaan = $6,
+                 capaian_layanan = $7,
+                 tujuan_umum = $8,
+                 praktik_pedagogis = $9,
+                 kegiatan_awal = $10,
+                 inti_memahami = $11,
+                 kegiatan_penutup = $12,
+                 asesmen_proses = $13,
+                 asesmen_hasil = $14,
+                 catatan_tindak_lanjut = $15,
+                 dimensi_profil_lulusan = $16
+             WHERE id = $17;",
+            rightkit_db::rusqlite::params![
+                u.satuan_pendidikan,
+                u.kelas_semester,
+                u.jenis_layanan,
+                u.alokasi_waktu,
+                u.tanggal_pelaksanaan,
+                u.status_pelaksanaan,
+                u.capaian_layanan,
+                u.tujuan_umum,
+                u.praktik_pedagogis,
+                u.kegiatan_awal,
+                u.inti_memahami,
+                u.kegiatan_penutup,
+                u.asesmen_proses,
+                u.asesmen_hasil,
+                u.catatan_tindak_lanjut,
+                u.dimensi_profil_lulusan,
+                u.id
+            ],
+        )
+        .map_err(|err| format!("Gagal memetakan data RPL ke skema Deep Learning v8: {err}"))?;
     }
     Ok(())
 }
@@ -1072,7 +1314,7 @@ fn bind_json_params(
     Ok(())
 }
 
-const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 17] = [
+const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 19] = [
     (
         "school_settings",
         &[
@@ -1145,7 +1387,35 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 17] = [
             "komponen_pop", "service_domain", "topic", "skkpd_goal", "purpose",
             "method", "media", "steps_json", "lkpd_text", "evaluation_json", "status",
             "tanggal_rencana", "waktu_mulai", "waktu_selesai", "tanggal_realisasi",
-            "catatan_evaluasi", "google_event_id", "last_synced_at", "created_at",
+            "catatan_evaluasi", "google_event_id", "last_synced_at",
+            "satuan_pendidikan", "kelas_semester", "jenis_layanan", "alokasi_waktu",
+            "tanggal_pelaksanaan", "status_pelaksanaan", "identifikasi_layanan",
+            "dimensi_profil_lulusan", "capaian_layanan", "tujuan_umum", "tujuan_khusus",
+            "praktik_pedagogis", "mitra_layanan", "lingkungan_ruang_fisik",
+            "lingkungan_ruang_virtual", "lingkungan_budaya_belajar", "pemanfaatan_digital",
+            "kegiatan_awal", "inti_memahami", "inti_mengaplikasi", "inti_merefleksi",
+            "kegiatan_penutup", "asesmen_proses", "asesmen_hasil", "catatan_tindak_lanjut",
+            "created_at",
+        ],
+    ),
+    (
+        "bk_journals",
+        &[
+            "id", "tanggal", "waktu_jp", "bidang_layanan", "komponen_layanan",
+            "jenis_kegiatan", "sasaran", "jumlah_peserta", "jumlah_laki", "jumlah_perempuan",
+            "uraian_kegiatan", "hasil_tindak_lanjut", "source_type", "source_id", "created_at",
+        ],
+    ),
+    (
+        "bk_evaluations",
+        &[
+            "id", "rpl_id", "judul_program", "periode", "tanggal_evaluasi",
+            "bidang_layanan", "komponen_layanan", "sasaran", "proses_sintaks_json",
+            "proses_kesesuaian_waktu", "proses_kesesuaian_media", "proses_antusiasme_siswa",
+            "proses_persentase", "proses_catatan", "hasil_understanding_pct",
+            "hasil_comfortable_pct", "hasil_action_pct", "hasil_ketuntasan_pct",
+            "hasil_kategori", "hasil_catatan", "analisis_hasil",
+            "rekomendasi_tindak_lanjut", "created_at", "updated_at",
         ],
     ),
     (

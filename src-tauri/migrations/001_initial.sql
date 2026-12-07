@@ -166,11 +166,91 @@ CREATE TABLE IF NOT EXISTS rpl_documents (
   catatan_evaluasi TEXT,
   google_event_id TEXT,
   last_synced_at TEXT,
+  satuan_pendidikan TEXT NOT NULL DEFAULT '',
+  kelas_semester TEXT NOT NULL DEFAULT '',
+  jenis_layanan TEXT NOT NULL DEFAULT 'Bimbingan Klasikal',
+  alokasi_waktu TEXT NOT NULL DEFAULT '2 JP x @ 45 Menit',
+  tanggal_pelaksanaan TEXT NOT NULL DEFAULT '',
+  status_pelaksanaan TEXT NOT NULL DEFAULT 'Rencana',
+  identifikasi_layanan TEXT NOT NULL DEFAULT '',
+  dimensi_profil_lulusan TEXT NOT NULL DEFAULT '[]',
+  capaian_layanan TEXT NOT NULL DEFAULT '',
+  tujuan_umum TEXT NOT NULL DEFAULT '',
+  tujuan_khusus TEXT NOT NULL DEFAULT '',
+  praktik_pedagogis TEXT NOT NULL DEFAULT '',
+  mitra_layanan TEXT NOT NULL DEFAULT '',
+  lingkungan_ruang_fisik TEXT NOT NULL DEFAULT '',
+  lingkungan_ruang_virtual TEXT NOT NULL DEFAULT '',
+  lingkungan_budaya_belajar TEXT NOT NULL DEFAULT '',
+  pemanfaatan_digital TEXT NOT NULL DEFAULT '',
+  kegiatan_awal TEXT NOT NULL DEFAULT '',
+  inti_memahami TEXT NOT NULL DEFAULT '',
+  inti_mengaplikasi TEXT NOT NULL DEFAULT '',
+  inti_merefleksi TEXT NOT NULL DEFAULT '',
+  kegiatan_penutup TEXT NOT NULL DEFAULT '',
+  asesmen_proses TEXT NOT NULL DEFAULT '',
+  asesmen_hasil TEXT NOT NULL DEFAULT '',
+  catatan_tindak_lanjut TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_rpl_period
   ON rpl_documents(academic_year, semester);
+
+CREATE TABLE IF NOT EXISTS bk_journals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tanggal TEXT NOT NULL,
+  waktu_jp TEXT NOT NULL DEFAULT '',
+  bidang_layanan TEXT NOT NULL DEFAULT 'Pribadi',
+  komponen_layanan TEXT NOT NULL DEFAULT 'Layanan Dasar',
+  jenis_kegiatan TEXT NOT NULL,
+  sasaran TEXT NOT NULL DEFAULT '',
+  jumlah_peserta INTEGER NOT NULL DEFAULT 0,
+  jumlah_laki INTEGER NOT NULL DEFAULT 0,
+  jumlah_perempuan INTEGER NOT NULL DEFAULT 0,
+  uraian_kegiatan TEXT NOT NULL DEFAULT '',
+  hasil_tindak_lanjut TEXT NOT NULL DEFAULT '',
+  source_type TEXT NOT NULL DEFAULT 'manual',
+  source_id INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_bk_journals_tanggal
+  ON bk_journals(tanggal);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_journals_source
+  ON bk_journals(source_type, source_id)
+  WHERE trim(source_type) <> '' AND source_type <> 'manual' AND source_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS bk_evaluations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  rpl_id INTEGER REFERENCES rpl_documents(id) ON DELETE SET NULL,
+  judul_program TEXT NOT NULL DEFAULT '',
+  periode TEXT NOT NULL DEFAULT '',
+  tanggal_evaluasi TEXT NOT NULL DEFAULT '',
+  bidang_layanan TEXT NOT NULL DEFAULT 'Pribadi',
+  komponen_layanan TEXT NOT NULL DEFAULT 'Layanan Dasar',
+  sasaran TEXT NOT NULL DEFAULT '',
+  proses_sintaks_json TEXT NOT NULL DEFAULT '{}',
+  proses_kesesuaian_waktu INTEGER NOT NULL DEFAULT 3,
+  proses_kesesuaian_media INTEGER NOT NULL DEFAULT 3,
+  proses_antusiasme_siswa INTEGER NOT NULL DEFAULT 3,
+  proses_persentase REAL NOT NULL DEFAULT 0,
+  proses_catatan TEXT NOT NULL DEFAULT '',
+  hasil_understanding_pct REAL NOT NULL DEFAULT 0,
+  hasil_comfortable_pct REAL NOT NULL DEFAULT 0,
+  hasil_action_pct REAL NOT NULL DEFAULT 0,
+  hasil_ketuntasan_pct REAL NOT NULL DEFAULT 0,
+  hasil_kategori TEXT NOT NULL DEFAULT 'Cukup',
+  hasil_catatan TEXT NOT NULL DEFAULT '',
+  analisis_hasil TEXT NOT NULL DEFAULT '',
+  rekomendasi_tindak_lanjut TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_bk_evaluations_rpl
+  ON bk_evaluations(rpl_id, tanggal_evaluasi);
 
 CREATE TABLE IF NOT EXISTS counseling_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -3,7 +3,7 @@ import { Save } from 'lucide-react';
 import { COUNSELING_APPROACHES } from '../data/bkInstruments';
 import { Card, btnPrimary, btnSecondary, inputCls, labelCls } from './ui';
 import type { SqlExecutor } from '../db/client';
-import { saveCounselingRecord } from '../db/queries';
+import { saveCounselingRecord, syncCounselingToJournal } from '../db/queries';
 import { formatStudentOptionLabel } from '../lib/bkLogic';
 import type {
   CounselingRecord,
@@ -130,7 +130,7 @@ export function CounselingFormCard({
     setSavingCounseling(true);
     try {
       const approachValue = cTechnique ? `${cApproach} — Teknik: ${cTechnique}` : cApproach;
-      await saveCounselingRecord(db, {
+      const savedId = await saveCounselingRecord(db, {
         id: editingCounselingId,
         student_id: cStudentId,
         session_date: cDate,
@@ -144,9 +144,12 @@ export function CounselingFormCard({
         follow_up_plan: cFollowUp,
         next_session_date: cNextDate,
       });
+      if (savedId > 0) {
+        await syncCounselingToJournal(db, savedId);
+      }
       await onReload();
       resetCounselingForm();
-      notify('success', 'Rekam sesi konseling berhasil disimpan secara rahasia.');
+      notify('success', 'Rekam sesi konseling tersimpan rahasia & otomatis masuk ke Jurnal BK.');
     } finally {
       setSavingCounseling(false);
     }

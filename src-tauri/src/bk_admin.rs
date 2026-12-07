@@ -1,0 +1,1393 @@
+use std::collections::{HashMap, HashSet};
+
+use rightkit_db::rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+
+use crate::backup::{format_utc_iso, now_unix_secs};
+use crate::db::DbState;
+use crate::local_ai::ensure_db_unlocked;
+
+pub const SERVICE_DOMAINS: [&str; 4] = ["Pribadi", "Sosial", "Belajar", "Karier"];
+pub const SERVICE_COMPONENTS: [&str; 4] = [
+    "Layanan Dasar",
+    "Layanan Responsif",
+    "Perencanaan Individual",
+    "Dukungan Sistem",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BkJournalEntry {
+    pub id: i64,
+    pub tanggal: String,
+    pub waktu_jp: String,
+    pub bidang_layanan: String,
+    pub komponen_layanan: String,
+    pub jenis_kegiatan: String,
+    pub sasaran: String,
+    pub jumlah_peserta: i64,
+    pub jumlah_laki: i64,
+    pub jumlah_perempuan: i64,
+    pub uraian_kegiatan: String,
+    pub hasil_tindak_lanjut: String,
+    pub source_type: String,
+    pub source_id: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkRplRealizedInput {
+    pub rpl_id: i64,
+    pub tanggal_realisasi: Option<String>,
+    pub waktu_jp: Option<String>,
+    pub jumlah_peserta: Option<i64>,
+    pub jumlah_laki: Option<i64>,
+    pub jumlah_perempuan: Option<i64>,
+    pub hasil_tindak_lanjut: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceActivityBucket {
+    pub key: String,
+    pub label: String,
+    pub target: usize,
+    pub realisasi: usize,
+    pub siswa_laki: i64,
+    pub siswa_perempuan: i64,
+    pub siswa_total: i64,
+    pub persentase: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceActivityReport {
+    pub mode: String,
+    pub period_label: String,
+    pub total_target: usize,
+    pub total_realisasi: usize,
+    pub total_siswa_laki: i64,
+    pub total_siswa_perempuan: i64,
+    pub total_siswa: i64,
+    pub overall_persentase: f64,
+    pub by_bidang: Vec<ServiceActivityBucket>,
+    pub by_komponen: Vec<ServiceActivityBucket>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveBkEvaluationInput {
+    pub id: Option<i64>,
+    pub rpl_id: Option<i64>,
+    pub judul_program: String,
+    pub periode: String,
+    pub tanggal_evaluasi: String,
+    pub bidang_layanan: String,
+    pub komponen_layanan: String,
+    pub sasaran: String,
+    pub proses_sintaks_json: String,
+    pub proses_kesesuaian_waktu: i64,
+    pub proses_kesesuaian_media: i64,
+    pub proses_antusiasme_siswa: i64,
+    pub proses_catatan: String,
+    pub hasil_understanding_pct: f64,
+    pub hasil_comfortable_pct: f64,
+    pub hasil_action_pct: f64,
+    pub hasil_catatan: String,
+    pub analisis_hasil: String,
+    pub rekomendasi_tindak_lanjut: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BkEvaluationEntry {
+    pub id: i64,
+    pub rpl_id: Option<i64>,
+    pub judul_program: String,
+    pub periode: String,
+    pub tanggal_evaluasi: String,
+    pub bidang_layanan: String,
+    pub komponen_layanan: String,
+    pub sasaran: String,
+    pub proses_sintaks_json: String,
+    pub proses_kesesuaian_waktu: i64,
+    pub proses_kesesuaian_media: i64,
+    pub proses_antusiasme_siswa: i64,
+    pub proses_persentase: f64,
+    pub proses_catatan: String,
+    pub hasil_understanding_pct: f64,
+    pub hasil_comfortable_pct: f64,
+    pub hasil_action_pct: f64,
+    pub hasil_ketuntasan_pct: f64,
+    pub hasil_kategori: String,
+    pub hasil_catatan: String,
+    pub analisis_hasil: String,
+    pub rekomendasi_tindak_lanjut: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn today_ymd_utc() -> String {
+    format_utc_iso(now_unix_secs())[..10].to_string()
+}
+
+fn opt_trimmed(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn normalize_domain(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("sosial") {
+        "Sosial"
+    } else if lower.contains("belajar") {
+        "Belajar"
+    } else if lower.contains("karir") || lower.contains("karier") {
+        "Karier"
+    } else {
+        "Pribadi"
+    }
+}
+
+pub fn normalize_component_4(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("perencanaan") || lower.contains("peminatan") {
+        "Perencanaan Individual"
+    } else if lower.contains("responsif") {
+        "Layanan Responsif"
+    } else if lower.contains("dukungan") {
+        "Dukungan Sistem"
+    } else {
+        "Layanan Dasar"
+    }
+}
+
+pub fn infer_domain_from_text(raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("karier") || lower.contains("karir") || lower.contains("kuliah") || lower.contains("kerja") || lower.contains("jurusan") {
+        "Karier"
+    } else if lower.contains("belajar") || lower.contains("nilai") || lower.contains("tugas") || lower.contains("ujian") || lower.contains("akademik") {
+        "Belajar"
+    } else if lower.contains("sosial") || lower.contains("teman") || lower.contains("bully") || lower.contains("konflik") || lower.contains("keluarga") {
+        "Sosial"
+    } else {
+        "Pribadi"
+    }
+}
+
+fn count_class_gender(conn: &Connection, target_class: &str) -> (i64, i64) {
+    let clean = target_class.trim();
+    let is_all = clean.is_empty() || clean.eq_ignore_ascii_case("Semua Kelas");
+    let res = if is_all {
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN upper(trim(gender)) = 'L' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN upper(trim(gender)) = 'P' THEN 1 ELSE 0 END), 0)
+             FROM students WHERE status = 'Aktif';",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+    } else {
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN upper(trim(gender)) = 'L' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN upper(trim(gender)) = 'P' THEN 1 ELSE 0 END), 0)
+             FROM students WHERE status = 'Aktif' AND lower(trim(class_name)) = lower(trim($1));",
+            [clean],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+    };
+    res.unwrap_or((0, 0))
+}
+
+fn read_journal_by_source(
+    conn: &Connection,
+    source_type: &str,
+    source_id: i64,
+) -> Result<BkJournalEntry, String> {
+    conn.query_row(
+        "SELECT id, tanggal, waktu_jp, bidang_layanan, komponen_layanan, jenis_kegiatan,
+                sasaran, jumlah_peserta, jumlah_laki, jumlah_perempuan, uraian_kegiatan,
+                hasil_tindak_lanjut, source_type, source_id, created_at
+         FROM bk_journals
+         WHERE source_type = $1 AND source_id = $2
+         LIMIT 1;",
+        params![source_type, source_id],
+        |r| {
+            Ok(BkJournalEntry {
+                id: r.get(0)?,
+                tanggal: r.get(1)?,
+                waktu_jp: r.get(2)?,
+                bidang_layanan: r.get(3)?,
+                komponen_layanan: r.get(4)?,
+                jenis_kegiatan: r.get(5)?,
+                sasaran: r.get(6)?,
+                jumlah_peserta: r.get(7)?,
+                jumlah_laki: r.get(8)?,
+                jumlah_perempuan: r.get(9)?,
+                uraian_kegiatan: r.get(10)?,
+                hasil_tindak_lanjut: r.get(11)?,
+                source_type: r.get(12)?,
+                source_id: r.get(13)?,
+                created_at: r.get(14)?,
+            })
+        },
+    )
+    .map_err(|err| format!("Gagal membaca entri Jurnal BK hasil sinkronisasi: {err}"))
+}
+
+struct JournalUpsert<'a> {
+    tanggal: &'a str,
+    waktu_jp: &'a str,
+    bidang_layanan: &'a str,
+    komponen_layanan: &'a str,
+    jenis_kegiatan: &'a str,
+    sasaran: &'a str,
+    jumlah_peserta: i64,
+    jumlah_laki: i64,
+    jumlah_perempuan: i64,
+    uraian_kegiatan: &'a str,
+    hasil_tindak_lanjut: &'a str,
+    source_type: &'a str,
+    source_id: i64,
+}
+
+fn upsert_journal_source_on_conn(
+    conn: &Connection,
+    entry: JournalUpsert<'_>,
+) -> Result<BkJournalEntry, String> {
+    conn.execute(
+        "INSERT INTO bk_journals (
+            tanggal, waktu_jp, bidang_layanan, komponen_layanan, jenis_kegiatan,
+            sasaran, jumlah_peserta, jumlah_laki, jumlah_perempuan,
+            uraian_kegiatan, hasil_tindak_lanjut, source_type, source_id
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT(source_type, source_id)
+         WHERE trim(source_type) <> '' AND source_type <> 'manual' AND source_id IS NOT NULL
+         DO UPDATE SET
+            tanggal = excluded.tanggal,
+            waktu_jp = excluded.waktu_jp,
+            bidang_layanan = excluded.bidang_layanan,
+            komponen_layanan = excluded.komponen_layanan,
+            jenis_kegiatan = excluded.jenis_kegiatan,
+            sasaran = excluded.sasaran,
+            jumlah_peserta = excluded.jumlah_peserta,
+            jumlah_laki = excluded.jumlah_laki,
+            jumlah_perempuan = excluded.jumlah_perempuan,
+            uraian_kegiatan = excluded.uraian_kegiatan,
+            hasil_tindak_lanjut = excluded.hasil_tindak_lanjut;",
+        params![
+            entry.tanggal,
+            entry.waktu_jp,
+            entry.bidang_layanan,
+            entry.komponen_layanan,
+            entry.jenis_kegiatan,
+            entry.sasaran,
+            entry.jumlah_peserta.max(0),
+            entry.jumlah_laki.max(0),
+            entry.jumlah_perempuan.max(0),
+            entry.uraian_kegiatan,
+            entry.hasil_tindak_lanjut,
+            entry.source_type,
+            entry.source_id
+        ],
+    )
+    .map_err(|err| format!("Gagal menyinkronkan kegiatan ke Jurnal BK: {err}"))?;
+
+    read_journal_by_source(conn, entry.source_type, entry.source_id)
+}
+
+pub fn mark_rpl_realized_and_sync_journal_on_conn(
+    conn: &Connection,
+    input: MarkRplRealizedInput,
+) -> Result<BkJournalEntry, String> {
+    if input.rpl_id <= 0 {
+        return Err("ID RPL tidak valid.".to_string());
+    }
+    let row = conn
+        .query_row(
+            "SELECT topic, target_class, service_domain, komponen_pop, service_component,
+                    jenis_layanan, alokasi_waktu, tanggal_rencana, tanggal_realisasi,
+                    tanggal_pelaksanaan, catatan_tindak_lanjut, catatan_evaluasi,
+                    identifikasi_layanan, kegiatan_awal, inti_memahami
+             FROM rpl_documents WHERE id = $1;",
+            [input.rpl_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
+                ))
+            },
+        )
+        .map_err(|_| format!("Dokumen RPL #{} tidak ditemukan.", input.rpl_id))?;
+
+    let (
+        topic,
+        target_class,
+        service_domain,
+        komponen_pop,
+        service_component,
+        jenis_layanan,
+        alokasi_waktu,
+        tanggal_rencana,
+        tanggal_realisasi_cur,
+        tanggal_pelaksanaan_cur,
+        catatan_tindak_lanjut,
+        catatan_evaluasi,
+        identifikasi_layanan,
+        kegiatan_awal,
+        inti_memahami,
+    ) = row;
+
+    let realized_date = opt_trimmed(input.tanggal_realisasi)
+        .or_else(|| opt_trimmed(Some(tanggal_realisasi_cur)))
+        .or_else(|| opt_trimmed(Some(tanggal_pelaksanaan_cur)))
+        .or_else(|| opt_trimmed(Some(tanggal_rencana)))
+        .unwrap_or_else(today_ymd_utc);
+
+    conn.execute(
+        "UPDATE rpl_documents
+         SET status = 'terlaksana',
+             status_pelaksanaan = 'Terlaksana',
+             tanggal_realisasi = $1,
+             tanggal_pelaksanaan = $1,
+             last_synced_at = ''
+         WHERE id = $2;",
+        params![realized_date, input.rpl_id],
+    )
+    .map_err(|err| format!("Gagal menandai RPL terlaksana: {err}"))?;
+
+    let (auto_l, auto_p) = count_class_gender(conn, &target_class);
+    let jumlah_laki = input.jumlah_laki.unwrap_or(auto_l).max(0);
+    let jumlah_perempuan = input.jumlah_perempuan.unwrap_or(auto_p).max(0);
+    let jumlah_peserta = input
+        .jumlah_peserta
+        .unwrap_or_else(|| jumlah_laki + jumlah_perempuan)
+        .max(jumlah_laki + jumlah_perempuan);
+
+    let comp_src = if komponen_pop.trim().is_empty() {
+        &service_component
+    } else {
+        &komponen_pop
+    };
+    let komponen_layanan = normalize_component_4(comp_src);
+    let bidang_layanan = normalize_domain(&service_domain);
+    let waktu_jp = opt_trimmed(input.waktu_jp)
+        .or_else(|| opt_trimmed(Some(alokasi_waktu)))
+        .unwrap_or_else(|| "2 JP x @ 45 Menit".to_string());
+    let jenis_lbl = if jenis_layanan.trim().is_empty() {
+        "Bimbingan Klasikal"
+    } else {
+        jenis_layanan.trim()
+    };
+    let jenis_kegiatan = format!("{jenis_lbl}: {topic}");
+
+    let uraian = if !identifikasi_layanan.trim().is_empty() {
+        format!("Topik: {topic}. {}", identifikasi_layanan.trim())
+    } else if !inti_memahami.trim().is_empty() {
+        format!("Topik: {topic}. {}", inti_memahami.trim())
+    } else if !kegiatan_awal.trim().is_empty() {
+        format!("Topik: {topic}. {}", kegiatan_awal.trim())
+    } else {
+        format!("Pelaksanaan layanan RPL Deep Learning topik \"{topic}\" pada sasaran {target_class}.")
+    };
+
+    let tindak_lanjut = opt_trimmed(input.hasil_tindak_lanjut)
+        .or_else(|| opt_trimmed(Some(catatan_tindak_lanjut)))
+        .or_else(|| opt_trimmed(Some(catatan_evaluasi)))
+        .unwrap_or_else(|| "Layanan terlaksana sesuai RPL Deep Learning.".to_string());
+
+    upsert_journal_source_on_conn(
+        conn,
+        JournalUpsert {
+            tanggal: &realized_date,
+            waktu_jp: &waktu_jp,
+            bidang_layanan,
+            komponen_layanan,
+            jenis_kegiatan: &jenis_kegiatan,
+            sasaran: &target_class,
+            jumlah_peserta,
+            jumlah_laki,
+            jumlah_perempuan,
+            uraian_kegiatan: &uraian,
+            hasil_tindak_lanjut: &tindak_lanjut,
+            source_type: "rpl",
+            source_id: input.rpl_id,
+        },
+    )
+}
+
+pub fn sync_rpl_to_journal_if_realized_on_conn(
+    conn: &Connection,
+    rpl_id: i64,
+) -> Result<Option<BkJournalEntry>, String> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM rpl_documents WHERE id = $1;",
+            [rpl_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if status.as_deref() == Some("terlaksana") {
+        let entry = mark_rpl_realized_and_sync_journal_on_conn(
+            conn,
+            MarkRplRealizedInput {
+                rpl_id,
+                tanggal_realisasi: None,
+                waktu_jp: None,
+                jumlah_peserta: None,
+                jumlah_laki: None,
+                jumlah_perempuan: None,
+                hasil_tindak_lanjut: None,
+            },
+        )?;
+        Ok(Some(entry))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn sync_counseling_to_journal_on_conn(
+    conn: &Connection,
+    counseling_id: i64,
+) -> Result<BkJournalEntry, String> {
+    if counseling_id <= 0 {
+        return Err("ID layanan konseling tidak valid.".to_string());
+    }
+    let row = conn
+        .query_row(
+            "SELECT c.session_date, c.service_type, c.symptoms, c.diagnosis, c.summary, c.follow_up_plan,
+                    COALESCE(s.full_name, 'Konseli'), COALESCE(s.class_name, ''), COALESCE(s.gender, 'L')
+             FROM counseling_records c
+             LEFT JOIN students s ON s.id = c.student_id
+             WHERE c.id = $1;",
+            [counseling_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .map_err(|_| format!("Rekam konseling #{counseling_id} tidak ditemukan."))?;
+
+    let (
+        session_date,
+        service_type,
+        symptoms,
+        diagnosis,
+        summary,
+        follow_up_plan,
+        student_name,
+        class_name,
+        gender,
+    ) = row;
+
+    let combined_text = format!("{symptoms} {diagnosis} {summary}");
+    let bidang = infer_domain_from_text(&combined_text);
+    let is_female = gender.trim().eq_ignore_ascii_case("P");
+    let (l, p) = if is_female { (0, 1) } else { (1, 0) };
+    let sasaran = if class_name.trim().is_empty() {
+        student_name
+    } else {
+        format!("{student_name} ({class_name})")
+    };
+    let jenis_kegiatan = format!("Konseling {service_type}");
+    let uraian = if !summary.trim().is_empty() {
+        summary.trim().to_string()
+    } else if !symptoms.trim().is_empty() {
+        symptoms.trim().to_string()
+    } else {
+        format!("Pelaksanaan layanan {jenis_kegiatan}")
+    };
+    let hasil = if !follow_up_plan.trim().is_empty() {
+        follow_up_plan.trim().to_string()
+    } else {
+        "Sesi konseling terlaksana dan dicatat rahasia.".to_string()
+    };
+
+    upsert_journal_source_on_conn(
+        conn,
+        JournalUpsert {
+            tanggal: &session_date,
+            waktu_jp: "1 JP (45 Menit)",
+            bidang_layanan: bidang,
+            komponen_layanan: "Layanan Responsif",
+            jenis_kegiatan: &jenis_kegiatan,
+            sasaran: &sasaran,
+            jumlah_peserta: 1,
+            jumlah_laki: l,
+            jumlah_perempuan: p,
+            uraian_kegiatan: &uraian,
+            hasil_tindak_lanjut: &hasil,
+            source_type: "counseling",
+            source_id: counseling_id,
+        },
+    )
+}
+
+fn date_matches_period(
+    date_str: &str,
+    mode: &str,
+    month_key: &str,
+    academic_year: &str,
+) -> bool {
+    let trimmed = date_str.trim();
+    if mode == "Bulanan" {
+        return !month_key.trim().is_empty() && trimmed.starts_with(month_key.trim());
+    }
+    let parts: Vec<i32> = academic_year
+        .split('/')
+        .filter_map(|p| p.trim().parse::<i32>().ok())
+        .collect();
+    if parts.len() != 2 || trimmed.len() < 7 {
+        return true;
+    }
+    let (start_y, end_y) = (parts[0], parts[1]);
+    let Ok(y) = trimmed[0..4].parse::<i32>() else {
+        return true;
+    };
+    let Ok(m) = trimmed[5..7].parse::<u32>() else {
+        return true;
+    };
+    match mode {
+        "Semester Ganjil" => y == start_y && (7..=12).contains(&m),
+        "Semester Genap" => y == end_y && (1..=6).contains(&m),
+        _ => (y == start_y && (7..=12).contains(&m)) || (y == end_y && (1..=6).contains(&m)),
+    }
+}
+
+fn round_one_decimal(num: usize, den: usize) -> f64 {
+    if den == 0 {
+        return 0.0;
+    }
+    ((num as f64 / den as f64) * 1000.0).round() / 10.0
+}
+
+pub fn aggregate_service_activity_report_on_conn(
+    conn: &Connection,
+    mode: &str,
+    month_key: Option<&str>,
+    academic_year: Option<&str>,
+    semester: Option<&str>,
+) -> Result<ServiceActivityReport, String> {
+    let norm_mode = match mode.trim() {
+        "Bulanan" => "Bulanan",
+        "Semester Ganjil" => "Semester Ganjil",
+        "Semester Genap" => "Semester Genap",
+        "Semesteran" => {
+            if semester.unwrap_or("Ganjil").eq_ignore_ascii_case("Genap") {
+                "Semester Genap"
+            } else {
+                "Semester Ganjil"
+            }
+        }
+        _ => "Tahun Pelajaran",
+    };
+    let month_k = month_key.unwrap_or("").trim();
+    let acad_y = academic_year.unwrap_or("2026/2027").trim();
+
+    #[derive(Default, Clone)]
+    struct Acc {
+        target: usize,
+        realisasi: usize,
+        l: i64,
+        p: i64,
+        total: i64,
+    }
+    let mut by_dom: HashMap<&'static str, Acc> = SERVICE_DOMAINS
+        .iter()
+        .map(|&d| (d, Acc::default()))
+        .collect();
+    let mut by_comp: HashMap<&'static str, Acc> = SERVICE_COMPONENTS
+        .iter()
+        .map(|&c| (c, Acc::default()))
+        .collect();
+
+    let mut seen_rpl_ids: HashSet<i64> = HashSet::new();
+    let mut seen_counseling_ids: HashSet<i64> = HashSet::new();
+
+    // 1. Baca seluruh entri Jurnal BK dalam periode terpilih
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT tanggal, bidang_layanan, komponen_layanan, jumlah_peserta, jumlah_laki, jumlah_perempuan, source_type, source_id
+                 FROM bk_journals;",
+            )
+            .map_err(|err| format!("Gagal membaca Jurnal BK untuk rekapitulasi: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let tanggal: String = r.get(0).unwrap_or_default();
+            if !date_matches_period(&tanggal, norm_mode, month_k, acad_y) {
+                continue;
+            }
+            let dom = normalize_domain(&r.get::<_, String>(1).unwrap_or_default());
+            let comp = normalize_component_4(&r.get::<_, String>(2).unwrap_or_default());
+            let total: i64 = r.get(3).unwrap_or(0);
+            let l: i64 = r.get(4).unwrap_or(0);
+            let p: i64 = r.get(5).unwrap_or(0);
+            let src_type: String = r.get(6).unwrap_or_default();
+            let src_id: Option<i64> = r.get(7).ok().flatten();
+            if let Some(sid) = src_id {
+                if src_type == "rpl" {
+                    seen_rpl_ids.insert(sid);
+                } else if src_type == "counseling" {
+                    seen_counseling_ids.insert(sid);
+                }
+            }
+            let eff_total = total.max(l + p);
+            for (map, key) in [(&mut by_dom, dom), (&mut by_comp, comp)] {
+                let entry = map.entry(key).or_default();
+                entry.realisasi += 1;
+                entry.l += l;
+                entry.p += p;
+                entry.total += eff_total;
+            }
+        }
+    }
+
+    // 2. Hitung target dari RPL pada periode & tambahkan realisasi RPL terlaksana yang belum ada di jurnal
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, academic_year, semester, target_class, service_domain, komponen_pop, service_component,
+                        status, tanggal_rencana, tanggal_realisasi, tanggal_pelaksanaan, created_at
+                 FROM rpl_documents;",
+            )
+            .map_err(|err| format!("Gagal membaca RPL untuk rekapitulasi: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let id: i64 = r.get(0).unwrap_or(0);
+            let r_year: String = r.get(1).unwrap_or_default();
+            let r_sem: String = r.get(2).unwrap_or_default();
+            let target_class: String = r.get(3).unwrap_or_default();
+            let dom = normalize_domain(&r.get::<_, String>(4).unwrap_or_default());
+            let pop_raw: String = r.get(5).unwrap_or_default();
+            let svc_raw: String = r.get(6).unwrap_or_default();
+            let comp = normalize_component_4(if pop_raw.trim().is_empty() { &svc_raw } else { &pop_raw });
+            let status: String = r.get(7).unwrap_or_default();
+            let t_plan: String = r.get::<_, Option<String>>(8).ok().flatten().unwrap_or_default();
+            let t_real: String = r.get::<_, Option<String>>(9).ok().flatten().unwrap_or_default();
+            let t_pel: String = r.get::<_, String>(10).unwrap_or_default();
+            let created: String = r.get::<_, String>(11).unwrap_or_default();
+
+            let eff_date = [t_real.as_str(), t_pel.as_str(), t_plan.as_str(), created.as_str()]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or("");
+
+            let in_period = match norm_mode {
+                "Bulanan" => date_matches_period(eff_date, "Bulanan", month_k, acad_y),
+                "Semester Ganjil" => r_year == acad_y && r_sem.eq_ignore_ascii_case("Ganjil"),
+                "Semester Genap" => r_year == acad_y && r_sem.eq_ignore_ascii_case("Genap"),
+                _ => r_year == acad_y,
+            };
+            if !in_period {
+                continue;
+            }
+            by_dom.entry(dom).or_default().target += 1;
+            by_comp.entry(comp).or_default().target += 1;
+
+            if status == "terlaksana" && !seen_rpl_ids.contains(&id) {
+                let (l, p) = count_class_gender(conn, &target_class);
+                let tot = l + p;
+                for (m, k) in [(&mut by_dom, dom), (&mut by_comp, comp)] {
+                    let e = m.entry(k).or_default();
+                    e.realisasi += 1;
+                    e.l += l;
+                    e.p += p;
+                    e.total += tot;
+                }
+            }
+        }
+    }
+
+    // 3. Tambahkan konseling dalam periode yang belum disinkronkan ke bk_journals
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.id, c.session_date, c.symptoms, c.diagnosis, c.summary, COALESCE(s.gender, 'L')
+                 FROM counseling_records c
+                 LEFT JOIN students s ON s.id = c.student_id;",
+            )
+            .map_err(|err| format!("Gagal membaca konseling untuk rekapitulasi: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let id: i64 = r.get(0).unwrap_or(0);
+            if seen_counseling_ids.contains(&id) {
+                continue;
+            }
+            let sdate: String = r.get(1).unwrap_or_default();
+            if !date_matches_period(&sdate, norm_mode, month_k, acad_y) {
+                continue;
+            }
+            let txt = format!(
+                "{} {} {}",
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, String>(3).unwrap_or_default(),
+                r.get::<_, String>(4).unwrap_or_default()
+            );
+            let dom = infer_domain_from_text(&txt);
+            let gender: String = r.get(5).unwrap_or_default();
+            let (l, p) = if gender.trim().eq_ignore_ascii_case("P") { (0, 1) } else { (1, 0) };
+            for (m, k) in [(&mut by_dom, dom), (&mut by_comp, "Layanan Responsif")] {
+                let e = m.entry(k).or_default();
+                e.realisasi += 1;
+                e.l += l;
+                e.p += p;
+                e.total += 1;
+            }
+        }
+    }
+
+    let to_buckets = |keys: &[&'static str], map: &HashMap<&'static str, Acc>| -> Vec<ServiceActivityBucket> {
+        keys.iter()
+            .map(|&k| {
+                let a = map.get(k).cloned().unwrap_or_default();
+                let pct = if a.target > 0 {
+                    round_one_decimal(a.realisasi, a.target)
+                } else if a.realisasi > 0 {
+                    100.0
+                } else {
+                    0.0
+                };
+                ServiceActivityBucket {
+                    key: k.to_string(),
+                    label: k.to_string(),
+                    target: a.target,
+                    realisasi: a.realisasi,
+                    siswa_laki: a.l,
+                    siswa_perempuan: a.p,
+                    siswa_total: a.total,
+                    persentase: pct,
+                }
+            })
+            .collect()
+    };
+
+    let by_bidang = to_buckets(&SERVICE_DOMAINS, &by_dom);
+    let by_komponen = to_buckets(&SERVICE_COMPONENTS, &by_comp);
+    let total_target: usize = by_bidang.iter().map(|b| b.target).sum();
+    let total_realisasi: usize = by_bidang.iter().map(|b| b.realisasi).sum();
+    let total_siswa_laki: i64 = by_bidang.iter().map(|b| b.siswa_laki).sum();
+    let total_siswa_perempuan: i64 = by_bidang.iter().map(|b| b.siswa_perempuan).sum();
+    let total_siswa: i64 = by_bidang.iter().map(|b| b.siswa_total).sum();
+    let overall_persentase = if total_target > 0 {
+        round_one_decimal(total_realisasi, total_target)
+    } else if total_realisasi > 0 {
+        100.0
+    } else {
+        0.0
+    };
+
+    let period_label = match norm_mode {
+        "Bulanan" => format!("Bulan {month_k}"),
+        "Semester Ganjil" => format!("Semester Ganjil TA {acad_y}"),
+        "Semester Genap" => format!("Semester Genap TA {acad_y}"),
+        _ => format!("Tahun Pelajaran {acad_y}"),
+    };
+
+    Ok(ServiceActivityReport {
+        mode: norm_mode.to_string(),
+        period_label,
+        total_target,
+        total_realisasi,
+        total_siswa_laki,
+        total_siswa_perempuan,
+        total_siswa,
+        overall_persentase,
+        by_bidang,
+        by_komponen,
+    })
+}
+
+pub fn compute_evaluation_metrics(
+    sintaks_json: &str,
+    waktu: i64,
+    media: i64,
+    antusiasme: i64,
+    understanding: f64,
+    comfortable: f64,
+    action: f64,
+) -> (f64, f64, &'static str) {
+    let syntax_pct = match serde_json::from_str::<JsonValue>(sintaks_json) {
+        Ok(JsonValue::Object(map)) if !map.is_empty() => {
+            let total = map.len() as f64;
+            let done = map
+                .values()
+                .filter(|v| v.as_bool() == Some(true) || v.as_i64().is_some_and(|n| n > 0))
+                .count() as f64;
+            (done / total) * 100.0
+        }
+        _ => 100.0,
+    };
+    let rubric_sum = (waktu.clamp(1, 4) + media.clamp(1, 4) + antusiasme.clamp(1, 4)) as f64;
+    let rubric_pct = (rubric_sum / 12.0) * 100.0;
+    let proses_pct = (((syntax_pct * 0.5 + rubric_pct * 0.5) * 10.0).round()) / 10.0;
+
+    let u = understanding.clamp(0.0, 100.0);
+    let c = comfortable.clamp(0.0, 100.0);
+    let a = action.clamp(0.0, 100.0);
+    let ketuntasan = (((u + c + a) / 3.0) * 10.0).round() / 10.0;
+    let kategori = if ketuntasan >= 85.0 {
+        "Sangat Baik"
+    } else if ketuntasan >= 70.0 {
+        "Baik"
+    } else if ketuntasan >= 55.0 {
+        "Cukup"
+    } else {
+        "Perlu Perbaikan"
+    };
+    (proses_pct, ketuntasan, kategori)
+}
+
+pub fn save_bk_evaluation_on_conn(
+    conn: &Connection,
+    input: SaveBkEvaluationInput,
+) -> Result<BkEvaluationEntry, String> {
+    let judul = input.judul_program.trim().to_string();
+    if judul.is_empty() {
+        return Err("Judul program atau layanan wajib diisi.".to_string());
+    }
+    let tanggal = if input.tanggal_evaluasi.trim().is_empty() {
+        today_ymd_utc()
+    } else {
+        input.tanggal_evaluasi.trim().to_string()
+    };
+    let waktu = input.proses_kesesuaian_waktu.clamp(1, 4);
+    let media = input.proses_kesesuaian_media.clamp(1, 4);
+    let antusias = input.proses_antusiasme_siswa.clamp(1, 4);
+    let u = input.hasil_understanding_pct.clamp(0.0, 100.0);
+    let c = input.hasil_comfortable_pct.clamp(0.0, 100.0);
+    let a = input.hasil_action_pct.clamp(0.0, 100.0);
+    let (proses_pct, ketuntasan_pct, kategori) = compute_evaluation_metrics(
+        &input.proses_sintaks_json,
+        waktu,
+        media,
+        antusias,
+        u,
+        c,
+        a,
+    );
+    let bidang = normalize_domain(&input.bidang_layanan);
+    let komponen = normalize_component_4(&input.komponen_layanan);
+
+    let eval_id = if let Some(id) = input.id.filter(|&v| v > 0) {
+        let affected = conn
+            .execute(
+                "UPDATE bk_evaluations
+                 SET rpl_id = $1, judul_program = $2, periode = $3, tanggal_evaluasi = $4,
+                     bidang_layanan = $5, komponen_layanan = $6, sasaran = $7,
+                     proses_sintaks_json = $8, proses_kesesuaian_waktu = $9,
+                     proses_kesesuaian_media = $10, proses_antusiasme_siswa = $11,
+                     proses_persentase = $12, proses_catatan = $13,
+                     hasil_understanding_pct = $14, hasil_comfortable_pct = $15,
+                     hasil_action_pct = $16, hasil_ketuntasan_pct = $17,
+                     hasil_kategori = $18, hasil_catatan = $19,
+                     analisis_hasil = $20, rekomendasi_tindak_lanjut = $21,
+                     updated_at = datetime('now')
+                 WHERE id = $22;",
+                params![
+                    input.rpl_id,
+                    judul,
+                    input.periode.trim(),
+                    tanggal,
+                    bidang,
+                    komponen,
+                    input.sasaran.trim(),
+                    input.proses_sintaks_json,
+                    waktu,
+                    media,
+                    antusias,
+                    proses_pct,
+                    input.proses_catatan.trim(),
+                    u,
+                    c,
+                    a,
+                    ketuntasan_pct,
+                    kategori,
+                    input.hasil_catatan.trim(),
+                    input.analisis_hasil.trim(),
+                    input.rekomendasi_tindak_lanjut.trim(),
+                    id
+                ],
+            )
+            .map_err(|err| format!("Gagal memperbarui Evaluasi BK: {err}"))?;
+        if affected == 0 {
+            return Err(format!("Evaluasi BK #{id} tidak ditemukan."));
+        }
+        id
+    } else {
+        conn.execute(
+            "INSERT INTO bk_evaluations (
+                rpl_id, judul_program, periode, tanggal_evaluasi, bidang_layanan, komponen_layanan, sasaran,
+                proses_sintaks_json, proses_kesesuaian_waktu, proses_kesesuaian_media, proses_antusiasme_siswa,
+                proses_persentase, proses_catatan, hasil_understanding_pct, hasil_comfortable_pct,
+                hasil_action_pct, hasil_ketuntasan_pct, hasil_kategori, hasil_catatan,
+                analisis_hasil, rekomendasi_tindak_lanjut
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21);",
+            params![
+                input.rpl_id,
+                judul,
+                input.periode.trim(),
+                tanggal,
+                bidang,
+                komponen,
+                input.sasaran.trim(),
+                input.proses_sintaks_json,
+                waktu,
+                media,
+                antusias,
+                proses_pct,
+                input.proses_catatan.trim(),
+                u,
+                c,
+                a,
+                ketuntasan_pct,
+                kategori,
+                input.hasil_catatan.trim(),
+                input.analisis_hasil.trim(),
+                input.rekomendasi_tindak_lanjut.trim(),
+            ],
+        )
+        .map_err(|err| format!("Gagal menyimpan Evaluasi BK: {err}"))?;
+        conn.last_insert_rowid()
+    };
+
+    conn.query_row(
+        "SELECT id, rpl_id, judul_program, periode, tanggal_evaluasi, bidang_layanan, komponen_layanan, sasaran,
+                proses_sintaks_json, proses_kesesuaian_waktu, proses_kesesuaian_media, proses_antusiasme_siswa,
+                proses_persentase, proses_catatan, hasil_understanding_pct, hasil_comfortable_pct,
+                hasil_action_pct, hasil_ketuntasan_pct, hasil_kategori, hasil_catatan,
+                analisis_hasil, rekomendasi_tindak_lanjut, created_at, updated_at
+         FROM bk_evaluations WHERE id = $1;",
+        [eval_id],
+        |r| {
+            Ok(BkEvaluationEntry {
+                id: r.get(0)?,
+                rpl_id: r.get(1)?,
+                judul_program: r.get(2)?,
+                periode: r.get(3)?,
+                tanggal_evaluasi: r.get(4)?,
+                bidang_layanan: r.get(5)?,
+                komponen_layanan: r.get(6)?,
+                sasaran: r.get(7)?,
+                proses_sintaks_json: r.get(8)?,
+                proses_kesesuaian_waktu: r.get(9)?,
+                proses_kesesuaian_media: r.get(10)?,
+                proses_antusiasme_siswa: r.get(11)?,
+                proses_persentase: r.get(12)?,
+                proses_catatan: r.get(13)?,
+                hasil_understanding_pct: r.get(14)?,
+                hasil_comfortable_pct: r.get(15)?,
+                hasil_action_pct: r.get(16)?,
+                hasil_ketuntasan_pct: r.get(17)?,
+                hasil_kategori: r.get(18)?,
+                hasil_catatan: r.get(19)?,
+                analisis_hasil: r.get(20)?,
+                rekomendasi_tindak_lanjut: r.get(21)?,
+                created_at: r.get(22)?,
+                updated_at: r.get(23)?,
+            })
+        },
+    )
+    .map_err(|err| format!("Gagal membaca Evaluasi BK tersimpan: {err}"))
+}
+
+pub fn mark_rpl_realized_and_sync_journal(
+    db_state: &DbState,
+    input: MarkRplRealizedInput,
+) -> Result<BkJournalEntry, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    mark_rpl_realized_and_sync_journal_on_conn(conn, input)
+}
+
+pub fn sync_counseling_to_journal(
+    db_state: &DbState,
+    counseling_id: i64,
+) -> Result<BkJournalEntry, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    sync_counseling_to_journal_on_conn(conn, counseling_id)
+}
+
+pub fn get_service_activity_report(
+    db_state: &DbState,
+    mode: &str,
+    month_key: Option<&str>,
+    academic_year: Option<&str>,
+    semester: Option<&str>,
+) -> Result<ServiceActivityReport, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    aggregate_service_activity_report_on_conn(conn, mode, month_key, academic_year, semester)
+}
+
+pub fn save_bk_evaluation(
+    db_state: &DbState,
+    input: SaveBkEvaluationInput,
+) -> Result<BkEvaluationEntry, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    save_bk_evaluation_on_conn(conn, input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{DbPaths, lock_slot, setup_pin_with_paths, unlock_with_paths};
+    use std::path::PathBuf;
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let unique = format!(
+                "sigurubk_admin_test_{label}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup_unlocked(label: &str) -> (TempDirGuard, DbState) {
+        let dir = TempDirGuard::new(label);
+        let paths = DbPaths::from_dir(&dir.0);
+        let state = DbState::new();
+        {
+            let mut guard = state.lock_conn().unwrap();
+            setup_pin_with_paths(&mut guard, &paths, "123456".to_string()).unwrap();
+        }
+        (dir, state)
+    }
+
+    #[test]
+    fn rejects_all_admin_commands_when_db_locked() {
+        let locked = DbState::new();
+        assert!(
+            mark_rpl_realized_and_sync_journal(
+                &locked,
+                MarkRplRealizedInput {
+                    rpl_id: 1,
+                    tanggal_realisasi: None,
+                    waktu_jp: None,
+                    jumlah_peserta: None,
+                    jumlah_laki: None,
+                    jumlah_perempuan: None,
+                    hasil_tindak_lanjut: None,
+                }
+            )
+            .unwrap_err()
+            .contains("terkunci")
+        );
+        assert!(
+            sync_counseling_to_journal(&locked, 1)
+                .unwrap_err()
+                .contains("terkunci")
+        );
+        assert!(
+            get_service_activity_report(&locked, "Bulanan", Some("2026-12"), None, None)
+                .unwrap_err()
+                .contains("terkunci")
+        );
+        assert!(
+            save_bk_evaluation(
+                &locked,
+                SaveBkEvaluationInput {
+                    id: None,
+                    rpl_id: None,
+                    judul_program: "Uji".to_string(),
+                    periode: "2026-12".to_string(),
+                    tanggal_evaluasi: "2026-12-07".to_string(),
+                    bidang_layanan: "Pribadi".to_string(),
+                    komponen_layanan: "Layanan Dasar".to_string(),
+                    sasaran: "XII".to_string(),
+                    proses_sintaks_json: "{}".to_string(),
+                    proses_kesesuaian_waktu: 4,
+                    proses_kesesuaian_media: 4,
+                    proses_antusiasme_siswa: 4,
+                    proses_catatan: String::new(),
+                    hasil_understanding_pct: 80.0,
+                    hasil_comfortable_pct: 85.0,
+                    hasil_action_pct: 90.0,
+                    hasil_catatan: String::new(),
+                    analisis_hasil: String::new(),
+                    rekomendasi_tindak_lanjut: String::new(),
+                }
+            )
+            .unwrap_err()
+            .contains("terkunci")
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_rpl_to_deep_learning_schema_without_losing_data() {
+        let dir = TempDirGuard::new("rpl_dl_mig");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot = None;
+        setup_pin_with_paths(&mut slot, &paths, "246810".to_string()).unwrap();
+
+        {
+            let conn = slot.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO school_settings (id, school_name, pin_hash) VALUES (1, 'SMK Negeri 1 Talaga', 'encrypted:argon2id')
+                 ON CONFLICT(id) DO UPDATE SET school_name = excluded.school_name;",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rpl_documents (
+                    academic_year, semester, target_class, service_component, komponen_pop,
+                    service_domain, topic, skkpd_goal, purpose, method, media, steps_json, evaluation_json, status
+                 ) VALUES (
+                    '2025/2026', 'Ganjil', 'XII', 'Layanan Dasar', 'Layanan Dasar',
+                    'Pribadi', 'Self Leadership', 'Kematangan Emosi', 'Mengembangkan kemandirian',
+                    'Symbolic Modelling', 'Animal Symbolic Model',
+                    '{\"durasi\":\"2 JP x @ 45 Menit\",\"apersepsi\":\"Salam dan ice breaking\",\"inti\":\"Analisis situasi\",\"penutup\":\"Refleksi dan doa\"}',
+                    '{\"proses\":\"Observasi keaktifan\",\"hasil\":\"Angket G-form\",\"status\":\"Terlaksana\",\"revisionNote\":\"Lanjut konseling\"}',
+                    'terlaksana'
+                 );",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 7;").unwrap();
+        }
+        lock_slot(&mut slot);
+        unlock_with_paths(&mut slot, &paths, "246810".to_string()).unwrap();
+
+        let conn = slot.as_ref().unwrap();
+        let row: (String, String, String, String, String, String, String, String, String) = conn
+            .query_row(
+                "SELECT satuan_pendidikan, kelas_semester, status_pelaksanaan, capaian_layanan,
+                        tujuan_umum, kegiatan_awal, inti_memahami, asesmen_proses, catatan_tindak_lanjut
+                 FROM rpl_documents WHERE topic = 'Self Leadership';",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, "SMK Negeri 1 Talaga");
+        assert_eq!(row.1, "XII / Ganjil");
+        assert_eq!(row.2, "Terlaksana");
+        assert_eq!(row.3, "Kematangan Emosi");
+        assert_eq!(row.4, "Mengembangkan kemandirian");
+        assert_eq!(row.5, "Salam dan ice breaking");
+        assert_eq!(row.6, "Analisis situasi");
+        assert_eq!(row.7, "Observasi keaktifan");
+        assert_eq!(row.8, "Lanjut konseling");
+    }
+
+    #[test]
+    fn auto_sync_rpl_realized_to_journal_prevents_duplicates() {
+        let (_dir, state) = setup_unlocked("rpl_journal_dedup");
+        let rpl_id = {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, gender, class_name, status) VALUES
+                 ('001', 'Andi', 'L', 'XII-A', 'Aktif'),
+                 ('002', 'Budi', 'L', 'XII-A', 'Aktif'),
+                 ('003', 'Citra', 'P', 'XII-A', 'Aktif');",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rpl_documents (
+                    academic_year, semester, target_class, service_component, komponen_pop,
+                    service_domain, topic, skkpd_goal, method, media, jenis_layanan, alokasi_waktu
+                 ) VALUES (
+                    '2026/2027', 'Ganjil', 'XII-A', 'Layanan Dasar', 'Layanan Dasar',
+                    'Pribadi', 'Self Leadership', 'Kematangan Emosi', 'Symbolic Modelling', 'PPT',
+                    'Bimbingan Klasikal', '2 JP x @ 45 Menit'
+                 );",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        let first = mark_rpl_realized_and_sync_journal(
+            &state,
+            MarkRplRealizedInput {
+                rpl_id,
+                tanggal_realisasi: Some("2026-12-07".to_string()),
+                waktu_jp: None,
+                jumlah_peserta: None,
+                jumlah_laki: None,
+                jumlah_perempuan: None,
+                hasil_tindak_lanjut: Some("Siswa antusias".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(first.source_type, "rpl");
+        assert_eq!(first.source_id, Some(rpl_id));
+        assert_eq!(first.jumlah_laki, 2);
+        assert_eq!(first.jumlah_perempuan, 1);
+        assert_eq!(first.jumlah_peserta, 3);
+
+        // Panggil ulang untuk RPL yang sama -> harus memperbarui baris yang sama, bukan duplikasi
+        let second = mark_rpl_realized_and_sync_journal(
+            &state,
+            MarkRplRealizedInput {
+                rpl_id,
+                tanggal_realisasi: Some("2026-12-08".to_string()),
+                waktu_jp: None,
+                jumlah_peserta: None,
+                jumlah_laki: None,
+                jumlah_perempuan: None,
+                hasil_tindak_lanjut: Some("Diperbarui".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.tanggal, "2026-12-08");
+        assert_eq!(second.hasil_tindak_lanjut, "Diperbarui");
+
+        let guard = state.lock_conn().unwrap();
+        let count: i64 = guard
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM bk_journals WHERE source_type = 'rpl' AND source_id = $1;",
+                [rpl_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn aggregates_service_activity_report_and_saves_evaluation() {
+        let (_dir, state) = setup_unlocked("report_eval");
+        let rpl_id = {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, gender, class_name, status) VALUES
+                 ('101', 'Rina', 'P', 'X-A', 'Aktif'),
+                 ('102', 'Doni', 'L', 'X-A', 'Aktif');",
+                [],
+            )
+            .unwrap();
+            let sid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO rpl_documents (
+                    academic_year, semester, target_class, service_component, komponen_pop,
+                    service_domain, topic, skkpd_goal, method, media, status, tanggal_rencana
+                 ) VALUES
+                 ('2026/2027', 'Ganjil', 'X-A', 'Layanan Dasar', 'Layanan Dasar', 'Belajar', 'Fokus Belajar', 'Intelektual', 'Diskusi', 'PPT', 'draft', '2026-12-05'),
+                 ('2026/2027', 'Ganjil', 'X-A', 'Layanan Dasar', 'Layanan Dasar', 'Karier', 'Kenali Jurusan', 'Karier', 'Diskusi', 'PPT', 'draft', '2026-12-10');",
+                [],
+            )
+            .unwrap();
+            let r_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO counseling_records (student_id, session_date, service_type, summary)
+                 VALUES ($1, '2026-12-06', 'Individu', 'Konsultasi rencana belajar ujian');",
+                [sid],
+            )
+            .unwrap();
+            let c_id = conn.last_insert_rowid();
+            sync_counseling_to_journal_on_conn(conn, c_id).unwrap();
+            r_id
+        };
+
+        mark_rpl_realized_and_sync_journal(
+            &state,
+            MarkRplRealizedInput {
+                rpl_id,
+                tanggal_realisasi: Some("2026-12-10".to_string()),
+                waktu_jp: None,
+                jumlah_peserta: None,
+                jumlah_laki: None,
+                jumlah_perempuan: None,
+                hasil_tindak_lanjut: None,
+            },
+        )
+        .unwrap();
+
+        let report = get_service_activity_report(&state, "Bulanan", Some("2026-12"), None, None).unwrap();
+        assert_eq!(report.total_target, 2);
+        assert_eq!(report.total_realisasi, 2); // 1 RPL + 1 counseling
+        assert_eq!(report.total_siswa_laki, 2); // Doni (1) + Doni in X-A RPL (1)
+        assert_eq!(report.total_siswa_perempuan, 1); // Rina in X-A RPL
+        assert_eq!(report.total_siswa, 3);
+
+        let eval = save_bk_evaluation(
+            &state,
+            SaveBkEvaluationInput {
+                id: None,
+                rpl_id: Some(rpl_id),
+                judul_program: "Evaluasi Kenali Jurusan".to_string(),
+                periode: "2026-12".to_string(),
+                tanggal_evaluasi: "2026-12-10".to_string(),
+                bidang_layanan: "Karier".to_string(),
+                komponen_layanan: "Layanan Dasar".to_string(),
+                sasaran: "X-A".to_string(),
+                proses_sintaks_json: "{\"kegiatan_awal\":true,\"inti_memahami\":true,\"inti_mengaplikasi\":true,\"inti_merefleksi\":true,\"kegiatan_penutup\":true}".to_string(),
+                proses_kesesuaian_waktu: 4,
+                proses_kesesuaian_media: 4,
+                proses_antusiasme_siswa: 4,
+                proses_catatan: "Lancar".to_string(),
+                hasil_understanding_pct: 90.0,
+                hasil_comfortable_pct: 85.0,
+                hasil_action_pct: 80.0,
+                hasil_catatan: "Siswa paham".to_string(),
+                analisis_hasil: "Mayoritas tuntas".to_string(),
+                rekomendasi_tindak_lanjut: "Lanjutkan pendampingan jurusan".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(eval.rpl_id, Some(rpl_id));
+        assert_eq!(eval.proses_persentase, 100.0);
+        assert_eq!(eval.hasil_ketuntasan_pct, 85.0);
+        assert_eq!(eval.hasil_kategori, "Sangat Baik");
+    }
+}
