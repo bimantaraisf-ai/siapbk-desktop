@@ -117,31 +117,6 @@ export async function openExternalUrl(url: string): Promise<void> {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-export async function imageFileToPngDataUrl(file: File): Promise<string> {
-  const objectUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Gagal membaca gambar logo sekolah.'));
-      el.src = objectUrl;
-    });
-    const maxDim = 256;
-    const scale = Math.min(1, maxDim / Math.max(img.width || maxDim, img.height || maxDim));
-    const width = Math.max(1, Math.round((img.width || maxDim) * scale));
-    const height = Math.max(1, Math.round((img.height || maxDim) * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Pengolah gambar tidak tersedia.');
-    ctx.drawImage(img, 0, 0, width, height);
-    return canvas.toDataURL('image/png');
-  } finally {
-    URL.revokeObjectURL(objectUrl);
-  }
-}
-
 const ALLOWED_LOGO_MIME = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_LOGO_BYTES = 512 * 1024;
 
@@ -179,10 +154,9 @@ export async function imageFileToLogoDataUrl(file: File): Promise<string> {
     if (!ctx) throw new Error('Pengolah gambar tidak tersedia.');
     ctx.drawImage(img, 0, 0, width, height);
 
-    const preferMime = file.type === 'image/jpeg' ? 'image/jpeg' : file.type === 'image/webp' ? 'image/webp' : 'image/png';
-    let out = preferMime === 'image/png' ? canvas.toDataURL('image/png') : canvas.toDataURL(preferMime, 0.88);
+    let out = canvas.toDataURL('image/png');
     if (estimateDataUrlBytes(out) > MAX_LOGO_BYTES) {
-      out = canvas.toDataURL('image/webp', 0.82);
+      out = canvas.toDataURL('image/jpeg', 0.85);
     }
     if (estimateDataUrlBytes(out) > MAX_LOGO_BYTES) {
       throw new Error('Ukuran logo terkompresi masih melebihi batas 512 KB.');

@@ -199,9 +199,14 @@ export function StudentsPage({
     [warnings],
   );
 
+  const isAlumniRecord = (s: Student) => {
+    const st = (s.status ?? '').trim().toLowerCase();
+    return st === 'alumni' || st === 'lulus' || st === 'pindah';
+  };
+
   const viewStudents = useMemo(() => {
     return students.filter((s) =>
-      cohortView === 'active' ? isStudentActive(s) : !isStudentActive(s),
+      cohortView === 'active' ? isStudentActive(s) : isAlumniRecord(s),
     );
   }, [students, cohortView]);
 
@@ -209,7 +214,10 @@ export function StudentsPage({
     () => students.filter((s) => isStudentActive(s)).length,
     [students],
   );
-  const historyCount = students.length - activeCount;
+  const historyCount = useMemo(
+    () => students.filter((s) => isAlumniRecord(s)).length,
+    [students],
+  );
 
   const cohortStats = useMemo(() => {
     const map = new Map<string, number>();

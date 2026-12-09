@@ -59,14 +59,83 @@ function dataUrlToUint8Array(dataUrl: string): Uint8Array | null {
   }
 }
 
+const SAFE_EXPORT_IMAGE_RE = /^data:image\/(png|jpeg);base64,/i;
+
+function parseSafeExportLogo(dataUrl?: string | null): {
+  dataUrl: string;
+  docxType: 'png' | 'jpg';
+  pdfFormat: 'PNG' | 'JPEG';
+} | null {
+  const clean = (dataUrl ?? '').trim();
+  const m = clean.match(SAFE_EXPORT_IMAGE_RE);
+  if (!m) return null;
+  const isJpeg = m[1].toLowerCase() === 'jpeg';
+  return {
+    dataUrl: clean,
+    docxType: isJpeg ? 'jpg' : 'png',
+    pdfFormat: isJpeg ? 'JPEG' : 'PNG',
+  };
+}
+
+function makeLogoCellDocx(
+  logo: ReturnType<typeof parseSafeExportLogo>,
+  borders: {
+    top: { style: (typeof BorderStyle)[keyof typeof BorderStyle]; size: number; color: string };
+    bottom: { style: (typeof BorderStyle)[keyof typeof BorderStyle]; size: number; color: string };
+    left: { style: (typeof BorderStyle)[keyof typeof BorderStyle]; size: number; color: string };
+    right: { style: (typeof BorderStyle)[keyof typeof BorderStyle]; size: number; color: string };
+  },
+): TableCell {
+  const bytes = logo ? dataUrlToUint8Array(logo.dataUrl) : null;
+  return new TableCell({
+    width: { size: 15, type: WidthType.PERCENTAGE },
+    borders,
+    children:
+      logo && bytes
+        ? [
+            new Paragraph({
+              alignment: AlignmentType.CENTER,
+              children: [
+                new ImageRun({
+                  type: logo.docxType,
+                  data: bytes,
+                  transformation: { width: 56, height: 56 },
+                }),
+              ],
+            }),
+          ]
+        : [new Paragraph('')],
+  });
+}
+
 function makeKopHeaderDocx(settings: SchoolSettings): (Paragraph | Table)[] {
-  const logoBytes = dataUrlToUint8Array(settings.logo_base64);
+  const leftLogo = parseSafeExportLogo(settings.logo_left_data_url);
+  const rightLogo = parseSafeExportLogo(settings.logo_right_data_url || settings.logo_base64);
+  const line1 = (settings.institution_header_line1 ?? '').trim();
+  const line2 =
+    (settings.institution_header_line2 ?? '').trim() || (settings.department_name ?? '').trim();
+  const contactLine =
+    [
+      (settings.school_phone ?? '').trim() ? `Telp. ${settings.school_phone?.trim()}` : '',
+      (settings.school_email ?? '').trim() ? `Email: ${settings.school_email?.trim()}` : '',
+      (settings.school_website ?? '').trim(),
+    ]
+      .filter(Boolean)
+      .join(' • ') || (settings.phone_email ?? '').trim();
   const headerTextParagraphs = [
-    ...(settings.department_name
+    ...(line1
       ? [
           new Paragraph({
             alignment: AlignmentType.CENTER,
-            children: [new TextRun({ text: settings.department_name.toUpperCase(), size: 20, bold: true })],
+            children: [new TextRun({ text: line1.toUpperCase(), size: 20, bold: true })],
+          }),
+        ]
+      : []),
+    ...(line2
+      ? [
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            children: [new TextRun({ text: line2.toUpperCase(), size: 20, bold: true })],
           }),
         ]
       : []),
@@ -81,7 +150,7 @@ function makeKopHeaderDocx(settings: SchoolSettings): (Paragraph | Table)[] {
           text: [
             settings.npsn ? `NPSN: ${settings.npsn}` : '',
             settings.address,
-            settings.phone_email,
+            contactLine,
           ]
             .filter(Boolean)
             .join(' • ') || 'Unit Bimbingan dan Konseling',
@@ -103,29 +172,13 @@ function makeKopHeaderDocx(settings: SchoolSettings): (Paragraph | Table)[] {
     rows: [
       new TableRow({
         children: [
+          makeLogoCellDocx(leftLogo, noBorder),
           new TableCell({
-            width: { size: 15, type: WidthType.PERCENTAGE },
-            borders: noBorder,
-            children: logoBytes
-              ? [
-                  new Paragraph({
-                    alignment: AlignmentType.CENTER,
-                    children: [
-                      new ImageRun({
-                        type: 'png',
-                        data: logoBytes,
-                        transformation: { width: 56, height: 56 },
-                      }),
-                    ],
-                  }),
-                ]
-              : [new Paragraph('')],
-          }),
-          new TableCell({
-            width: { size: 85, type: WidthType.PERCENTAGE },
+            width: { size: 70, type: WidthType.PERCENTAGE },
             borders: noBorder,
             children: headerTextParagraphs,
           }),
+          makeLogoCellDocx(rightLogo, noBorder),
         ],
       }),
     ],
@@ -190,19 +243,37 @@ function makeSignatureDocx(settings: SchoolSettings): Table {
 
 function drawKopPdf(doc: jsPDF, settings: SchoolSettings): number {
   const pageWidth = doc.internal.pageSize.getWidth();
-  if (settings.logo_base64) {
+  const leftLogo = parseSafeExportLogo(settings.logo_left_data_url);
+  const rightLogo = parseSafeExportLogo(settings.logo_right_data_url || settings.logo_base64);
+  if (leftLogo) {
     try {
-      doc.addImage(settings.logo_base64, 'PNG', 16, 12, 18, 18);
+      doc.addImage(leftLogo.dataUrl, leftLogo.pdfFormat, 16, 12, 18, 18);
     } catch {
-      // Lewati logo jika gambar tidak valid agar PDF tetap terbuat.
+      // Lewati logo kiri jika gambar tidak valid agar PDF tetap terbuat.
     }
   }
-  const centerX = pageWidth / 2 + 6;
-  let y = 15;
-  if (settings.department_name) {
+  if (rightLogo) {
+    try {
+      doc.addImage(rightLogo.dataUrl, rightLogo.pdfFormat, pageWidth - 34, 12, 18, 18);
+    } catch {
+      // Lewati logo kanan jika gambar tidak valid agar PDF tetap terbuat.
+    }
+  }
+  const centerX = pageWidth / 2;
+  let y = 14;
+  const line1 = (settings.institution_header_line1 ?? '').trim();
+  const line2 =
+    (settings.institution_header_line2 ?? '').trim() || (settings.department_name ?? '').trim();
+  if (line1) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.text(line1.toUpperCase(), centerX, y, { align: 'center' });
+    y += 4.5;
+  }
+  if (line2) {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(10);
-    doc.text(settings.department_name.toUpperCase(), centerX, y, { align: 'center' });
+    doc.text(line2.toUpperCase(), centerX, y, { align: 'center' });
     y += 5;
   }
   doc.setFont('helvetica', 'bold');
@@ -211,11 +282,19 @@ function drawKopPdf(doc: jsPDF, settings: SchoolSettings): number {
   y += 5;
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
+  const contactLine =
+    [
+      (settings.school_phone ?? '').trim() ? `Telp. ${settings.school_phone?.trim()}` : '',
+      (settings.school_email ?? '').trim() ? `Email: ${settings.school_email?.trim()}` : '',
+      (settings.school_website ?? '').trim(),
+    ]
+      .filter(Boolean)
+      .join(' • ') || (settings.phone_email ?? '').trim();
   const sub =
-    [settings.npsn ? `NPSN: ${settings.npsn}` : '', settings.address, settings.phone_email]
+    [settings.npsn ? `NPSN: ${settings.npsn}` : '', settings.address, contactLine]
       .filter(Boolean)
       .join(' • ') || 'Unit Bimbingan dan Konseling';
-  doc.text(sub, centerX, y, { align: 'center', maxWidth: pageWidth - 46 });
+  doc.text(sub, centerX, y, { align: 'center', maxWidth: pageWidth - 80 });
   y += 7;
   doc.setLineWidth(0.7);
   doc.line(14, y, pageWidth - 14, y);

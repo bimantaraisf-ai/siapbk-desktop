@@ -1615,6 +1615,9 @@ where
     F: FnMut(AiRuntimeProgress) + Send + 'static,
 {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Manajemen runtime AI lokal dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let sources = InstallSources::from_model_id(model_id.as_deref())?;
     install_managed_runtime_with_sources(db_state, proc_state, app_dir, sources, on_progress)
         .await
@@ -1627,6 +1630,9 @@ pub fn cancel_managed_install_in_dir(
     app_dir: &Path,
 ) -> Result<(), String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Manajemen runtime AI lokal dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     proc_state
         .inner
         .cancel_install
@@ -1808,6 +1814,9 @@ pub async fn start_managed_runtime_in_dir(
     app_dir: &Path,
 ) -> Result<AiManagedStatus, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Manajemen runtime AI lokal dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     start_managed_runtime_locked(db_state, proc_state, app_dir).await
 }
@@ -1818,6 +1827,9 @@ pub async fn stop_managed_runtime_in_dir(
     app_dir: &Path,
 ) -> Result<AiManagedStatus, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Manajemen runtime AI lokal dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     proc_state.stop_sync()?;
     get_managed_status_in_dir(db_state, proc_state, app_dir)
@@ -1830,6 +1842,9 @@ pub async fn select_managed_model_in_dir(
     model_filename: String,
 ) -> Result<AiManagedStatus, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Manajemen runtime AI lokal dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     if proc_state.is_installing() {
         return Err("Tunggu atau batalkan pengunduhan sebelum mengganti model aktif.".to_string());
@@ -1863,6 +1878,9 @@ pub async fn delete_managed_model_in_dir(
     model_filename: String,
 ) -> Result<AiManagedUninstallResult, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Manajemen runtime AI lokal dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     if proc_state.is_installing() {
         return Err(
@@ -1920,6 +1938,9 @@ pub async fn import_local_model_in_dir(
     source_path: String,
 ) -> Result<AiManagedStatus, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Manajemen runtime AI lokal dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     if proc_state.is_installing() {
         return Err(
@@ -2035,6 +2056,9 @@ pub async fn uninstall_managed_runtime_in_dir(
     app_dir: &Path,
 ) -> Result<AiManagedUninstallResult, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Manajemen runtime AI lokal dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let _lifecycle = proc_state.inner.lifecycle_lock.lock().await;
     if proc_state.is_installing() {
         return Err(

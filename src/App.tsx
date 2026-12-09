@@ -761,6 +761,19 @@ export function App() {
     [activeCounselor, caseDocuments, scopedStudentIds, assignedClassTokens],
   );
 
+  const scopedOtherAssessments = useMemo(
+    () =>
+      activeCounselor
+        ? otherAssessments.filter((a) => scopedStudentIds.has(a.student_id))
+        : otherAssessments,
+    [activeCounselor, otherAssessments, scopedStudentIds],
+  );
+  const scopedBkEvaluations = useMemo(() => {
+    if (!activeCounselor) return bkEvaluations;
+    const scopedRplIds = new Set(scopedRplDocuments.map((r) => r.id));
+    return bkEvaluations.filter((ev) => ev.rpl_id !== null && scopedRplIds.has(ev.rpl_id));
+  }, [activeCounselor, bkEvaluations, scopedRplDocuments]);
+
   const effectiveSettings = useMemo(() => {
     if (!settings) return null;
     if (!activeCounselor) return settings;
@@ -905,7 +918,7 @@ export function App() {
       {/* Sidebar Kiri (8 Menu Utama sesuai PRD §6) */}
       <aside className="sticky top-0 flex h-screen w-64 shrink-0 flex-col border-r border-[#E2E8F0] bg-white print:hidden">
         <div className="flex items-center gap-3 border-b border-[#E2E8F0] px-4 py-4">
-          {settings.logo_base64 ? (
+          {/^data:image\/(png|jpeg|webp);base64,/i.test((settings.logo_base64 ?? '').trim()) ? (
             <img
               src={settings.logo_base64}
               alt="Logo sekolah"
@@ -1254,7 +1267,7 @@ export function App() {
               questions={questions}
               responses={scopedAkpdResponses}
               sociometrySessions={scopedSociometry}
-              otherAssessments={otherAssessments}
+              otherAssessments={scopedOtherAssessments}
               customInstruments={customInstruments}
               customInstrumentItems={customInstrumentItems}
               academicYear={academicYear}
@@ -1321,6 +1334,7 @@ export function App() {
               onNavigate={(t) => setActiveTab(t)}
               onReload={reloadAll}
               notify={notify}
+              isDemoMode={Boolean(dbStatus?.isDemoMode)}
             />
           )}
 
@@ -1371,7 +1385,7 @@ export function App() {
               students={scopedStudents}
               rplDocuments={scopedRplDocuments}
               bkJournals={scopedBkJournals}
-              bkEvaluations={bkEvaluations}
+              bkEvaluations={scopedBkEvaluations}
               counselingRecords={scopedCounselingRecords}
               homeVisits={scopedHomeVisits}
               behaviorLogs={scopedBehaviorLogs}

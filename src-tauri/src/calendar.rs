@@ -1662,6 +1662,9 @@ pub async fn fetch_credential_json_from_url_when_unlocked(
     url: &str,
 ) -> Result<String, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Integrasi Google Calendar dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let (raw, _parsed) = fetch_credential_json_from_url(url).await?;
     Ok(raw)
 }
@@ -1837,6 +1840,9 @@ pub async fn save_calendar_integration(
     input: SaveCalendarIntegrationInput,
 ) -> Result<CalendarIntegrationStatus, String> {
     ensure_db_unlocked(db_state)?;
+    if db_state.is_demo_mode() {
+        return Err("Integrasi Google Calendar & iCal dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let mode = match input.mode.trim() {
         "oauth_credential" => "oauth_credential",
         "ical_link" => "ical_link",
@@ -2026,6 +2032,9 @@ pub async fn connect_google_calendar<F>(
 where
     F: FnOnce(&str) -> Result<(), String>,
 {
+    if db_state.is_demo_mode() {
+        return Err("Koneksi Google Calendar dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let _op_guard = cal_state.op_lock.try_lock().map_err(|_| {
         "Proses otorisasi Google Calendar sedang berjalan. Selesaikan atau batalkan proses sebelumnya."
             .to_string()
@@ -2073,6 +2082,9 @@ pub async fn disconnect_google_calendar(
     db_state: &DbState,
     app_dir: &Path,
 ) -> Result<CalendarIntegrationStatus, String> {
+    if db_state.is_demo_mode() {
+        return Err("Integrasi Google Calendar dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let existing_token = {
         let guard = db_state.lock_conn()?;
         let conn = guard
@@ -2213,6 +2225,9 @@ pub async fn sync_ical_feed(
     override_url: Option<String>,
     tz_offset_minutes: Option<i32>,
 ) -> Result<CalendarSyncResult, String> {
+    if db_state.is_demo_mode() {
+        return Err("Sinkronisasi iCal dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let url_str = {
         let guard = db_state.lock_conn()?;
         let conn = guard
@@ -2579,6 +2594,9 @@ pub async fn delete_calendar_event_and_remote(
     id: i64,
     also_delete_remote: bool,
 ) -> Result<(), String> {
+    if also_delete_remote && db_state.is_demo_mode() {
+        return Err("Penghapusan agenda Google Calendar jarak jauh dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let google_event_id: Option<String> = {
         let guard = db_state.lock_conn()?;
         let conn = guard
@@ -2638,6 +2656,9 @@ pub async fn sync_google_calendar_now(
     app_dir: &Path,
     tz_offset_minutes: Option<i32>,
 ) -> Result<CalendarSyncResult, String> {
+    if db_state.is_demo_mode() {
+        return Err("Sinkronisasi Google Calendar dinonaktifkan saat Mode Demo aktif.".to_string());
+    }
     let row = {
         let guard = db_state.lock_conn()?;
         let conn = guard

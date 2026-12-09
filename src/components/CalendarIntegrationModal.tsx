@@ -31,6 +31,7 @@ export function CalendarIntegrationModal({
   onSyncNow,
   onExportIcs,
   notify,
+  isDemoMode = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -42,6 +43,7 @@ export function CalendarIntegrationModal({
   onSyncNow: () => Promise<void>;
   onExportIcs: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
+  isDemoMode?: boolean;
 }) {
   const [googleMethodTab, setGoogleMethodTab] = useState<'oauth' | 'ical'>('oauth');
   const [credSource, setCredSource] = useState<CalendarCredentialSource>('env');
@@ -65,6 +67,10 @@ export function CalendarIntegrationModal({
   }, [integration, open]);
 
   async function handleSaveOAuthConfig(connectAfter = false) {
+    if (isDemoMode) {
+      notify('info', 'Integrasi Google Calendar & iCal dinonaktifkan di Mode Demo.');
+      return;
+    }
     if (!isTauriRuntime()) {
       notify('info', 'Koneksi Google Calendar hanya aktif pada aplikasi desktop SI Guru BK.');
       return;
@@ -100,6 +106,10 @@ export function CalendarIntegrationModal({
   }
 
   async function handleSyncIcalNow() {
+    if (isDemoMode) {
+      notify('info', 'Integrasi Google Calendar & iCal dinonaktifkan di Mode Demo.');
+      return;
+    }
     if (!isTauriRuntime()) {
       notify('info', 'Penarikan link iCal hanya tersedia pada aplikasi desktop SI Guru BK.');
       return;
@@ -136,6 +146,11 @@ export function CalendarIntegrationModal({
       maxWidthClass="max-w-2xl"
     >
       <div className="space-y-4">
+        {isDemoMode && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+            <strong>Mode Demo Aktif:</strong> Integrasi Google Calendar &amp; iCal dinonaktifkan di Mode Demo.
+          </div>
+        )}
         {/* Status Koneksi Ringkas */}
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 text-xs">
           <div className="flex items-center gap-2.5">
@@ -162,7 +177,7 @@ export function CalendarIntegrationModal({
           {integration?.connected && (
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || isDemoMode}
               onClick={async () => {
                 onBusyChange(true);
                 try {
@@ -258,7 +273,7 @@ export function CalendarIntegrationModal({
                   />
                   <button
                     type="button"
-                    disabled={busy || !credUrl.trim()}
+                    disabled={busy || isDemoMode || !credUrl.trim()}
                     onClick={async () => {
                       onBusyChange(true);
                       try {
@@ -370,7 +385,7 @@ export function CalendarIntegrationModal({
             <div className="flex flex-wrap justify-end gap-2 border-t border-[#E2E8F0] pt-3">
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || isDemoMode}
                 onClick={() => void handleSaveOAuthConfig(false)}
                 className={btnSecondary}
               >
@@ -378,7 +393,7 @@ export function CalendarIntegrationModal({
               </button>
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || isDemoMode}
                 onClick={() => void handleSaveOAuthConfig(true)}
                 className={btnPrimary}
               >
@@ -388,7 +403,7 @@ export function CalendarIntegrationModal({
               {integration?.connected && (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || isDemoMode}
                   onClick={() => void onSyncNow()}
                   className={btnPrimary}
                 >
@@ -437,7 +452,7 @@ export function CalendarIntegrationModal({
               </button>
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || isDemoMode}
                 onClick={() => void handleSyncIcalNow()}
                 className={btnPrimary}
               >

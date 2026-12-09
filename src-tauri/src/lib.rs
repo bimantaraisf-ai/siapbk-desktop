@@ -179,6 +179,9 @@ mod commands {
         state: State<'_, DbState>,
         pin: String,
     ) -> Result<bool, String> {
+        if state.is_demo_mode() {
+            return Err("Verifikasi PIN brankas dinonaktifkan saat Mode Demo aktif.".to_string());
+        }
         let pin = Zeroizing::new(pin);
         let paths = resolve_db_paths(&app)?;
         let guard = state.lock_conn()?;
@@ -290,6 +293,9 @@ mod commands {
         state: State<'_, DbState>,
         archive_path: String,
     ) -> Result<BackupManifest, String> {
+        if state.is_demo_mode() {
+            return Err("Inspeksi arsip cadangan dinonaktifkan saat Mode Demo aktif.".to_string());
+        }
         if archive_path.trim().is_empty() {
             return Err("Lokasi berkas cadangan tidak valid.".to_string());
         }
@@ -403,7 +409,7 @@ mod commands {
         let app_dir = resolve_app_data_dir(&app)?;
         let status = run_google_drive_backup(
             &gdrive_state,
-            db_state.shared_conn(),
+            &db_state,
             paths,
             &app_dir,
             60,
@@ -457,7 +463,9 @@ mod commands {
     ) -> Result<LanSessionStatus, String> {
         let app_submit = app.clone();
         let cb: SubmitCallback = Arc::new(move |evt| {
-            app_submit.state::<GdriveState>().mark_dirty();
+            if !app_submit.state::<DbState>().is_demo_mode() {
+                app_submit.state::<GdriveState>().mark_dirty();
+            }
             let _ = app_submit.emit("lan-assessment-submitted", evt);
         });
         let stop_cb: StopCallback = Arc::new(move || {
@@ -491,7 +499,9 @@ mod commands {
             &device_id,
         )
         .await?;
-        app.state::<GdriveState>().mark_dirty();
+        if !state.is_demo_mode() {
+            app.state::<GdriveState>().mark_dirty();
+        }
         Ok(summary)
     }
 
@@ -531,7 +541,9 @@ mod commands {
             .as_ref()
             .ok_or_else(|| "Database masih terkunci. Masukkan PIN untuk menyimpan perubahan.".to_string())?;
         let row = update_rpl_tracker_on_conn(conn, input)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(row)
     }
 
@@ -559,7 +571,9 @@ mod commands {
             .as_ref()
             .ok_or_else(|| "Database masih terkunci.".to_string())?;
         let item = upsert_calendar_event_on_conn(conn, input)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(item)
     }
 
@@ -573,7 +587,9 @@ mod commands {
     ) -> Result<(), String> {
         let app_dir = resolve_app_data_dir(&app)?;
         delete_calendar_event_and_remote(&state, &app_dir, id, also_delete_remote.unwrap_or(true)).await?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(())
     }
 
@@ -606,7 +622,9 @@ mod commands {
     ) -> Result<CalendarSyncResult, String> {
         let app_dir = resolve_app_data_dir(&app)?;
         let res = sync_ical_feed(&state, &app_dir, ical_url, tz_offset_minutes).await?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -632,7 +650,9 @@ mod commands {
     ) -> Result<CalendarIntegrationStatus, String> {
         let app_dir = resolve_app_data_dir(&app)?;
         let status = save_calendar_integration(&state, &app_dir, input).await?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(status)
     }
 
@@ -666,7 +686,9 @@ mod commands {
             },
         )
         .await?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -678,7 +700,9 @@ mod commands {
     ) -> Result<CalendarIntegrationStatus, String> {
         let app_dir = resolve_app_data_dir(&app)?;
         let res = disconnect_google_calendar(&state, &app_dir).await?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -691,7 +715,9 @@ mod commands {
     ) -> Result<CalendarSyncResult, String> {
         let app_dir = resolve_app_data_dir(&app)?;
         let res = sync_google_calendar_now(&state, &app_dir, tz_offset_minutes).await?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -702,7 +728,9 @@ mod commands {
         input: MarkRplRealizedInput,
     ) -> Result<BkJournalEntry, String> {
         let entry = mark_rpl_realized_and_sync_journal(&state, input)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(entry)
     }
 
@@ -713,7 +741,9 @@ mod commands {
         counseling_id: i64,
     ) -> Result<BkJournalEntry, String> {
         let entry = sync_counseling_to_journal(&state, counseling_id)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(entry)
     }
 
@@ -741,7 +771,9 @@ mod commands {
         input: SaveBkEvaluationInput,
     ) -> Result<BkEvaluationEntry, String> {
         let entry = save_bk_evaluation(&state, input)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(entry)
     }
 
@@ -770,7 +802,9 @@ mod commands {
         input: SaveBkCaseDocumentInput,
     ) -> Result<SaveBkCaseDocumentResult, String> {
         let res = save_bk_case_document(&state, input)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -781,7 +815,9 @@ mod commands {
         id: i64,
     ) -> Result<(), String> {
         delete_bk_case_document(&state, id)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(())
     }
 
@@ -800,7 +836,9 @@ mod commands {
         input: SaveBkCounselorInput,
     ) -> Result<BkCounselor, String> {
         let res = save_bk_counselor(&state, input)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -812,7 +850,9 @@ mod commands {
         is_active: bool,
     ) -> Result<BkCounselor, String> {
         let res = set_bk_counselor_active(&state, id, is_active)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -839,7 +879,9 @@ mod commands {
         input: AssignClassCounselorInput,
     ) -> Result<Option<BkClassAssignment>, String> {
         let res = assign_class_counselor(&state, input)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -870,8 +912,11 @@ mod commands {
     pub fn demo_exit_mode(
         state: State<'_, DbState>,
         lan_state: State<'_, LanServerState>,
+        gdrive_state: State<'_, GdriveState>,
     ) -> Result<(), String> {
-        exit_demo_mode(&state, &lan_state)
+        exit_demo_mode(&state, &lan_state)?;
+        gdrive_state.clear_dirty();
+        Ok(())
     }
 
     #[tauri::command]
@@ -988,7 +1033,9 @@ mod commands {
         input: BulkPromotionInput,
     ) -> Result<BulkPromotionResult, String> {
         let res = promote_and_graduate_students(&state, input)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -999,7 +1046,9 @@ mod commands {
         rows: Vec<DapodikStudentUpsertRow>,
     ) -> Result<DapodikUpsertResult, String> {
         let res = smart_upsert_students_dapodik(&state, rows)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -1036,7 +1085,9 @@ mod commands {
         action: AiProposedAction,
     ) -> Result<AiApplyActionResult, String> {
         let res = apply_ai_action(&state, action)?;
-        gdrive_state.mark_dirty();
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
         Ok(res)
     }
 
@@ -1237,10 +1288,9 @@ pub fn run() {
                     let change_due =
                         gdrive.is_dirty() && now.saturating_sub(gdrive.last_change_epoch()) >= 120;
                     if daily_due || change_due {
-                        let shared_conn = bg_app.state::<db::DbState>().shared_conn();
                         let res = tauri::async_runtime::block_on(gdrive::run_google_drive_backup(
                             &gdrive,
-                            shared_conn,
+                            &db_state,
                             paths,
                             &app_dir,
                             30,
@@ -1386,10 +1436,10 @@ pub fn run() {
                 let exit_handle = app_handle.clone();
                 std::thread::spawn(move || {
                     let gdrive_ref = exit_handle.state::<gdrive::GdriveState>();
-                    let shared_conn = exit_handle.state::<db::DbState>().shared_conn();
+                    let db_ref = exit_handle.state::<db::DbState>();
                     let _ = tauri::async_runtime::block_on(gdrive::run_google_drive_backup(
                         &gdrive_ref,
-                        shared_conn,
+                        &db_ref,
                         paths,
                         &app_dir,
                         6,

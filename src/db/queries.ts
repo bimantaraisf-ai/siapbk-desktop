@@ -86,53 +86,6 @@ export async function getSchoolSettings(db: SqlExecutor): Promise<SchoolSettings
   return rows[0];
 }
 
-export async function updateSchoolSettings(
-  db: SqlExecutor,
-  data: Omit<SchoolSettings, 'id' | 'pin_hash' | 'letter_counter' | 'updated_at'>,
-): Promise<void> {
-  await db.execute(
-    `UPDATE school_settings SET
-      department_name = $1,
-      school_name = $2,
-      npsn = $3,
-      education_level = $4,
-      address = $5,
-      phone_email = $6,
-      logo_base64 = $7,
-      principal_name = $8,
-      principal_nip = $9,
-      coordinator_name = $10,
-      counselor_name = $11,
-      counselor_nip = $12,
-      counselors_json = $13,
-      auto_lock_minutes = $14,
-      confirm_student_delete = $15,
-      hide_sidebar_donation = $16,
-      active_academic_year = $17,
-      updated_at = datetime('now')
-    WHERE id = 1;`,
-    [
-      data.department_name,
-      data.school_name,
-      data.npsn,
-      data.education_level,
-      data.address,
-      data.phone_email,
-      data.logo_base64,
-      data.principal_name,
-      data.principal_nip,
-      data.coordinator_name,
-      data.counselor_name,
-      data.counselor_nip,
-      data.counselors_json,
-      data.auto_lock_minutes,
-      data.confirm_student_delete ?? 1,
-      data.hide_sidebar_donation ?? 0,
-      (data.active_academic_year ?? '').trim() || '2025/2026',
-    ],
-  );
-}
-
 export async function updateActiveAcademicYear(
   db: SqlExecutor,
   academicYear: string,
@@ -3153,9 +3106,13 @@ export async function saveSpjDocument(
   const words = (input.amountWords ?? '').trim() || toTerbilangRupiah(amount);
   const docDate = input.docDate.trim() || new Date().toISOString().slice(0, 10);
   const existing = await db.select<RawSpjDoc[]>('SELECT * FROM spj_documents;');
+  const maxSeq = existing.reduce((max, row) => {
+    const seq = Number.parseInt((row.doc_number ?? '').split('/')[0], 10);
+    return Number.isFinite(seq) && seq > max ? seq : max;
+  }, 0);
   const docNumber =
     input.docNumber.trim() ||
-    `${String(existing.length + 1).padStart(3, '0')}/${docType === 'invoice' ? 'INV-BOS' : 'KWT-BOS'}/${docDate.slice(0, 4)}`;
+    `${String(maxSeq + 1).padStart(3, '0')}/${docType === 'invoice' ? 'INV-BOS' : 'KWT-BOS'}/${docDate.slice(0, 4)}`;
 
   if (input.id) {
     await db.execute(

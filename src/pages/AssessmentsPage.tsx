@@ -230,24 +230,28 @@ export function AssessmentsPage({
       .sort((a, b) => a.item_number - b.item_number);
   }, [questions, activePackageKey, settings.education_level]);
 
-  const filteredResponses = useMemo(() => {
-    const targetStudents =
+  const targetAkpdStudents = useMemo(
+    () =>
       classFilter === 'ALL'
         ? scopedByGradeStudents
-        : scopedByGradeStudents.filter((s) => s.class_name === classFilter);
-    const targetIds = new Set(targetStudents.map((s) => s.id));
+        : scopedByGradeStudents.filter((s) => s.class_name === classFilter),
+    [classFilter, scopedByGradeStudents],
+  );
+
+  const filteredResponses = useMemo(() => {
+    const targetIds = new Set(targetAkpdStudents.map((s) => s.id));
     return responses.filter((r) => r.academic_year === academicYear && targetIds.has(r.student_id));
-  }, [responses, academicYear, classFilter, scopedByGradeStudents]);
+  }, [responses, academicYear, targetAkpdStudents]);
 
   const akpdDashboard = useMemo(
     () =>
       analyzeAkpdDashboard({
         questions: visibleQuestions,
         responses: filteredResponses,
-        students: scopedByGradeStudents,
+        students: targetAkpdStudents,
         targetRplCount,
       }),
-    [visibleQuestions, filteredResponses, scopedByGradeStudents, targetRplCount],
+    [visibleQuestions, filteredResponses, targetAkpdStudents, targetRplCount],
   );
   const akpdAnalysis = akpdDashboard.base;
 
@@ -276,7 +280,9 @@ export function AssessmentsPage({
 
   const activeSocStudents = useMemo(() => {
     if (!activeSession) return [];
-    return activeStudents.filter((s) => s.class_name === activeSession.class_name);
+    return activeStudents.filter(
+      (s) => normalizeClassToken(s.class_name) === normalizeClassToken(activeSession.class_name),
+    );
   }, [activeStudents, activeSession]);
 
   const activeSocAnalysis = useMemo(() => {

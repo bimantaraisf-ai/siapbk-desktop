@@ -51,16 +51,27 @@ function terbilangChunk(n: number): string {
       ? `${terbilangChunk(millions)} Juta`
       : `${terbilangChunk(millions)} Juta ${terbilangChunk(rem)}`;
   }
-  const billions = Math.floor(n / 1_000_000_000);
-  const rem = n % 1_000_000_000;
+  if (n < 1_000_000_000_000) {
+    const billions = Math.floor(n / 1_000_000_000);
+    const rem = n % 1_000_000_000;
+    return rem === 0
+      ? `${terbilangChunk(billions)} Miliar`
+      : `${terbilangChunk(billions)} Miliar ${terbilangChunk(rem)}`;
+  }
+  const trillions = Math.floor(n / 1_000_000_000_000);
+  const rem = n % 1_000_000_000_000;
   return rem === 0
-    ? `${terbilangChunk(billions)} Miliar`
-    : `${terbilangChunk(billions)} Miliar ${terbilangChunk(rem)}`;
+    ? `${terbilangChunk(trillions)} Triliun`
+    : `${terbilangChunk(trillions)} Triliun ${terbilangChunk(rem)}`;
 }
+
+export const MAX_SPJ_AMOUNT_IDR = 999_999_999_999_999;
 
 /** Mengubah nominal Rupiah bulat menjadi kalimat terbilang Bahasa Indonesia baku. */
 export function toTerbilangRupiah(amount: number): string {
-  const safe = Number.isFinite(amount) ? Math.max(0, Math.round(amount)) : 0;
+  const safe = Number.isFinite(amount)
+    ? Math.min(MAX_SPJ_AMOUNT_IDR, Math.max(0, Math.round(amount)))
+    : 0;
   if (safe === 0) return 'Nol Rupiah';
   return `${terbilangChunk(safe).replace(/\s+/g, ' ').trim()} Rupiah`;
 }

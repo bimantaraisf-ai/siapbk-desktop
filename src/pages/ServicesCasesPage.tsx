@@ -54,7 +54,7 @@ import {
   isStudentActive,
   resolveStudentMatch,
 } from '../lib/bkLogic';
-import { imageFileToPngDataUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
+import { imageFileToLogoDataUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import { verifyPin } from '../lib/security';
 import type {
   BehaviorCategory,
@@ -338,7 +338,7 @@ export function ServicesCasesPage({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const dataUrl = await imageFileToPngDataUrl(file);
+      const dataUrl = await imageFileToLogoDataUrl(file);
       setHvPhoto(dataUrl);
     } catch (err) {
       notify('error', formatInvokeError(err, 'Gagal membaca foto dokumentasi.'));

@@ -13,7 +13,7 @@ import {
 import { PrintLetterhead } from './PrintLetterhead';
 import type { SqlExecutor } from '../db/client';
 import { deleteSpjDocument, listSpjDocuments, saveSpjDocument } from '../db/queries';
-import { formatRupiah, toTerbilangRupiah } from '../lib/terbilang';
+import { MAX_SPJ_AMOUNT_IDR, formatRupiah, toTerbilangRupiah } from '../lib/terbilang';
 import type { SchoolSettings, SpjDocType, SpjDocument } from '../types/models';
 
 const todayIso = () => new Date().toISOString().slice(0, 10);
@@ -104,8 +104,8 @@ export function SpjReceiptPanel({
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    if (!schoolName.trim() || !packageDescription.trim() || amountIdr <= 0) {
-      notify('error', 'Nama sekolah, uraian pembayaran, dan nominal > Rp 0 wajib diisi.');
+    if (!schoolName.trim() || !packageDescription.trim() || amountIdr <= 0 || amountIdr > MAX_SPJ_AMOUNT_IDR) {
+      notify('error', 'Nama sekolah, uraian pembayaran, dan nominal (1 s.d. 999 Triliun) wajib diisi.');
       return;
     }
     setSaving(true);
@@ -122,7 +122,7 @@ export function SpjReceiptPanel({
         principalNip,
         packageDescription,
         amountIdr,
-        amountWords: amountWordsManual.trim() || autoTerbilang,
+        amountWords: amountWordsManual.trim(),
         vendorName,
         notes,
       });
@@ -207,11 +207,14 @@ export function SpjReceiptPanel({
               id="spj-amount"
               type="number"
               min={1000}
+              max={MAX_SPJ_AMOUNT_IDR}
               step={1000}
               required
               className={inputCls}
               value={amountIdr}
-              onChange={(e) => setAmountIdr(Math.max(0, Number(e.target.value) || 0))}
+              onChange={(e) =>
+                setAmountIdr(Math.min(MAX_SPJ_AMOUNT_IDR, Math.max(0, Number(e.target.value) || 0)))
+              }
             />
           </div>
           <div className="sm:col-span-2 rounded-lg border border-[#99F6E4] bg-[#F0FDFA] px-3 py-2 text-xs text-[#0F766E]">

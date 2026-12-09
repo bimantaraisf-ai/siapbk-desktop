@@ -7,7 +7,6 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
-use rightkit_db::rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tiny_http::{Header, Response, Server, StatusCode};
@@ -133,6 +132,10 @@ impl GdriveState {
         self.dirty.store(true, Ordering::SeqCst);
         self.last_change_epoch
             .store(now_unix_secs(), Ordering::SeqCst);
+    }
+
+    pub fn clear_dirty(&self) {
+        self.dirty.store(false, Ordering::SeqCst);
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -455,6 +458,9 @@ impl GdriveState {
         app_dir: &Path,
     ) -> Result<GdriveStatus, String> {
         ensure_db_unlocked(db_state)?;
+        if db_state.is_demo_mode() {
+            return Err("Status Google Drive dinonaktifkan saat Mode Demo aktif.".to_string());
+        }
         Ok(self.status(app_dir))
     }
 
@@ -1194,7 +1200,7 @@ pub async fn disconnect_google_drive(
 
 pub async fn run_google_drive_backup(
     state: &GdriveState,
-    db_conn: Arc<Mutex<Option<Connection>>>,
+    db_state: &DbState,
     paths: DbPaths,
     app_dir: &Path,
     timeout_secs: u64,
@@ -1214,9 +1220,13 @@ pub async fn run_google_drive_backup(
         let tmp_dir = TempDirGuard::in_dir(app_dir, "gdrive_up")?;
         let tmp_zip = tmp_dir.0.join(&file_name);
         let manifest = {
-            let mut guard = db_conn
-                .lock()
-                .map_err(|_| "Kunci internal database sedang tidak tersedia.".to_string())?;
+            let mut guard = db_state.lock_conn()?;
+            if db_state.is_demo_mode() {
+                return Err(
+                    "Mode Demo aktif: cadangan Google Drive dibatalkan agar data asli sekolah tidak tertimpa."
+                        .to_string(),
+                );
+            }
             create_backup_archive(&mut guard, &paths, &tmp_zip)?
         };
         let archive_bytes = fs::read(&tmp_zip)

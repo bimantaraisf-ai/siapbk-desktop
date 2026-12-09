@@ -201,6 +201,7 @@ export function CalendarPage({
   onNavigate,
   onReload,
   notify,
+  isDemoMode = false,
 }: {
   db: SqlExecutor;
   settings: SchoolSettings;
@@ -208,6 +209,7 @@ export function CalendarPage({
   onNavigate: (tab: NavKey) => void;
   onReload: () => Promise<void>;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
+  isDemoMode?: boolean;
 }) {
   const today = toYmd(new Date());
   const [viewMode, setViewMode] = useState<CalendarViewMode>('month');
@@ -1097,6 +1099,7 @@ export function CalendarPage({
         onSyncNow={handleSyncGoogleNow}
         onExportIcs={handleExportIcs}
         notify={notify}
+        isDemoMode={isDemoMode}
       />
     </div>
   );

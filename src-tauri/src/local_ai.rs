@@ -1619,7 +1619,11 @@ fn find_matching_students(conn: &Connection, prompt_lower: &str) -> Vec<StudentC
     out
 }
 
-fn summarize_student_issue(conn: &Connection, row: &StudentContextRow) -> String {
+fn summarize_student_issue(
+    conn: &Connection,
+    row: &StudentContextRow,
+    include_sensitive_snippets: bool,
+) -> String {
     let mut parts = Vec::new();
 
     if let Ok((pts, alpa_cnt)) = conn.query_row(
@@ -1642,22 +1646,24 @@ fn summarize_student_issue(conn: &Connection, row: &StudentContextRow) -> String
         }
     }
 
-    if let Ok((sdate, stype, summary, follow_up)) = conn.query_row(
-        "SELECT session_date, service_type, summary, follow_up_plan
-         FROM counseling_records
-         WHERE student_id = $1
-         ORDER BY session_date DESC, id DESC
-         LIMIT 1;",
-        [row.id],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        },
-    ) {
+    if include_sensitive_snippets
+        && let Ok((sdate, stype, summary, follow_up)) = conn.query_row(
+            "SELECT session_date, service_type, summary, follow_up_plan
+             FROM counseling_records
+             WHERE student_id = $1
+             ORDER BY session_date DESC, id DESC
+             LIMIT 1;",
+            [row.id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+    {
         let desc = if !summary.trim().is_empty() {
             truncate_chars(&summary, 80)
         } else if !follow_up.trim().is_empty() {
@@ -1668,21 +1674,23 @@ fn summarize_student_issue(conn: &Connection, row: &StudentContextRow) -> String
         parts.push(format!("konseling {sdate}: {desc}"));
     }
 
-    if let Ok((cat, msg, urgency)) = conn.query_row(
-        "SELECT category, message, urgency
-         FROM student_inbox
-         WHERE status <> 'Selesai'
-           AND (lower(student_name) = lower($1) OR (trim(nisn) <> '' AND nisn = $2))
-         ORDER BY id DESC LIMIT 1;",
-        params![row.full_name, row.nisn],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        },
-    ) {
+    if include_sensitive_snippets
+        && let Ok((cat, msg, urgency)) = conn.query_row(
+            "SELECT category, message, urgency
+             FROM student_inbox
+             WHERE status <> 'Selesai'
+               AND (lower(student_name) = lower($1) OR (trim(nisn) <> '' AND nisn = $2))
+             ORDER BY id DESC LIMIT 1;",
+            params![row.full_name, row.nisn],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+    {
         parts.push(format!(
             "kotak masalah [{urgency} - {cat}]: {}",
             truncate_chars(&msg, 70)
@@ -2027,7 +2035,7 @@ pub(crate) fn build_grounded_context_block(
                 } else {
                     row.nisn.clone()
                 };
-                let issue = summarize_student_issue(conn, row);
+                let issue = summarize_student_issue(conn, row, !wants_team_or_school);
                 let _ = writeln!(
                     out,
                     "- {} | Kelas: {} | NISN: {} | Status: {} | Ringkasan: {}",
@@ -2309,7 +2317,7 @@ pub(crate) fn build_grounded_context_block(
                     let star_names: Vec<String> =
                         ana.stars.iter().take(3).map(|s| s.full_name.clone()).collect();
                     let iso_names: Vec<String> =
-                        ana.isolates.iter().map(|s| s.full_name.clone()).collect();
+                        ana.isolates.iter().take(10).map(|s| s.full_name.clone()).collect();
                     let _ = writeln!(
                         out,
                         "- Kelas {} (TA {} | Responden {}/{} | Pasangan Mutual: {}): Star ({}) [{}] | Terisolir / Isolate (0 pilihan positif, prioritas preventif): {} [{}]",
@@ -2381,6 +2389,9 @@ pub(crate) fn build_grounded_context_block(
         );
     }
 
+    if out.chars().count() > 3000 {
+        return truncate_chars(&out, 3000);
+    }
     out
 }
 

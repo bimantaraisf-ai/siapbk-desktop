@@ -113,7 +113,6 @@ import {
   updateActiveAcademicYear,
   updateConfirmStudentDeletePref,
   updateHideDonationPref,
-  updateSchoolSettings,
   updateStudentInboxStatus,
   updateStudentInterventionStatus,
   upsertStudentsDapodik,
@@ -270,14 +269,30 @@ async function runEndToEndVerification(db: SqlExecutor) {
   const questions = await listAkpdQuestions(db);
   assert.equal(questions.length, AKPD_BANK_SOAL.length);
 
-  await updateSchoolSettings(db, {
-    ...settings,
-    department_name: 'Dinas Pendidikan Prov. DIY',
-    school_name: 'SMA Negeri 1 Yogyakarta',
+  await saveSchoolLetterhead(db, {
+    departmentName: 'Dinas Pendidikan Prov. DIY',
+    schoolName: 'SMA Negeri 1 Yogyakarta',
     npsn: '20403174',
-    logo_base64: TINY_PNG_DATA_URL,
-    counselor_name: 'Dra. Siti Aminah',
-    counselor_nip: '197801012005012001',
+    educationLevel: settings.education_level,
+    address: settings.address,
+    phoneEmail: settings.phone_email,
+    logoBase64: TINY_PNG_DATA_URL,
+    institutionHeaderLine1: settings.institution_header_line1 ?? '',
+    institutionHeaderLine2: 'Dinas Pendidikan Prov. DIY',
+    schoolPhone: settings.school_phone ?? '',
+    schoolEmail: settings.school_email ?? '',
+    schoolWebsite: settings.school_website ?? '',
+    logoLeftDataUrl: settings.logo_left_data_url ?? '',
+    logoRightDataUrl: TINY_PNG_DATA_URL,
+    principalName: settings.principal_name,
+    principalNip: settings.principal_nip,
+    coordinatorName: settings.coordinator_name,
+    counselorName: 'Dra. Siti Aminah',
+    counselorNip: '197801012005012001',
+    autoLockMinutes: settings.auto_lock_minutes,
+    confirmStudentDelete: settings.confirm_student_delete,
+    hideSidebarDonation: settings.hide_sidebar_donation,
+    activeAcademicYear: settings.active_academic_year,
   });
   const pinHash = await hashPin('246810');
   assert.equal(await verifyPin('246810', pinHash), true);
@@ -2392,17 +2407,30 @@ test('dukungan jenjang MA memetakan paket AKPD SMA dan tersimpan di pengaturan',
   await seedDatabase(db);
 
   const current = await getSchoolSettings(db);
-  await updateSchoolSettings(db, {
-    school_name: current.school_name,
-    school_npsn: current.school_npsn,
-    education_level: 'MA',
-    counselor_name: current.counselor_name,
-    counselor_nip: current.counselor_nip,
-    principal_name: current.principal_name,
-    principal_nip: current.principal_nip,
-    academic_year: current.academic_year,
-    semester: current.semester,
-    letter_prefix: current.letter_prefix,
+  await saveSchoolLetterhead(db, {
+    departmentName: current.department_name,
+    schoolName: current.school_name,
+    npsn: current.npsn,
+    educationLevel: 'MA',
+    address: current.address,
+    phoneEmail: current.phone_email,
+    logoBase64: current.logo_base64,
+    institutionHeaderLine1: current.institution_header_line1 ?? '',
+    institutionHeaderLine2: current.institution_header_line2 ?? '',
+    schoolPhone: current.school_phone ?? '',
+    schoolEmail: current.school_email ?? '',
+    schoolWebsite: current.school_website ?? '',
+    logoLeftDataUrl: current.logo_left_data_url ?? '',
+    logoRightDataUrl: current.logo_right_data_url ?? '',
+    principalName: current.principal_name,
+    principalNip: current.principal_nip,
+    coordinatorName: current.coordinator_name,
+    counselorName: current.counselor_name,
+    counselorNip: current.counselor_nip,
+    autoLockMinutes: current.auto_lock_minutes,
+    confirmStudentDelete: current.confirm_student_delete,
+    hideSidebarDonation: current.hide_sidebar_donation,
+    activeAcademicYear: current.active_academic_year,
   });
 
   const updated = await getSchoolSettings(db);
@@ -2938,6 +2966,15 @@ test('Multi-counselor, rombel asuh & dasbor kepala sekolah menjaga konsistensi d
 test('Tahap 4 Komersialisasi: Terbilang, Kop Surat, Sosiometri v2, Tracer Study, & SPJ BOS', async () => {
   assert.equal(toTerbilangRupiah(0), 'Nol Rupiah');
   assert.equal(toTerbilangRupiah(1500000), 'Satu Juta Lima Ratus Ribu Rupiah');
+  assert.equal(toTerbilangRupiah(1_000_000_000_000), 'Satu Triliun Rupiah');
+  assert.equal(
+    toTerbilangRupiah(2_345_000_000_000),
+    'Dua Triliun Tiga Ratus Empat Puluh Lima Miliar Rupiah',
+  );
+  assert.equal(
+    toTerbilangRupiah(1_500_000_000_000_000),
+    toTerbilangRupiah(999_999_999_999_999),
+  );
 
   const db = createBrowserLocalDb('test_tahap4_stage4_v1');
   await seedDatabase(db);

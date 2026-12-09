@@ -1,5 +1,7 @@
 import type { SchoolSettings } from '../types/models';
 
+const SAFE_LOGO_DATA_URL_RE = /^data:image\/(png|jpeg|webp);base64,/i;
+
 export function PrintLetterhead({
   settings,
   compact = false,
@@ -11,9 +13,11 @@ export function PrintLetterhead({
   const line2 =
     (settings.institution_header_line2 ?? '').trim() ||
     (settings.department_name ?? '').trim();
-  const leftLogo = (settings.logo_left_data_url ?? '').trim();
-  const rightLogo =
+  const rawLeftLogo = (settings.logo_left_data_url ?? '').trim();
+  const rawRightLogo =
     (settings.logo_right_data_url ?? '').trim() || (settings.logo_base64 ?? '').trim();
+  const leftLogo = SAFE_LOGO_DATA_URL_RE.test(rawLeftLogo) ? rawLeftLogo : '';
+  const rightLogo = SAFE_LOGO_DATA_URL_RE.test(rawRightLogo) ? rawRightLogo : '';
   const contactLine =
     [
       (settings.school_phone ?? '').trim() ? `Telp. ${settings.school_phone?.trim()}` : '',
