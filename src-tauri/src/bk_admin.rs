@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rightkit_db::rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
@@ -8,7 +11,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::backup::{format_utc_iso, now_unix_secs};
 use crate::db::{
     DbState, ensure_default_counselor_if_empty_on_conn, generate_uuid_v4, lock_slot, now_utc_iso,
-    open_demo_sandbox_conn, soft_delete_row, validate_logo_data_url,
+    open_demo_sandbox_conn, sha256_hex_str, soft_delete_row, validate_logo_data_url,
 };
 use crate::lan_server::LanServerState;
 use crate::local_ai::ensure_db_unlocked;
@@ -1257,6 +1260,7 @@ pub fn promote_and_graduate_students_on_conn(
                     promoted_count += item.target_ids.len();
                 }
                 "graduate" => {
+                    let now_utc = now_utc_iso();
                     let mut stmt = conn
                         .prepare(
                             "UPDATE students
@@ -1266,9 +1270,25 @@ pub fn promote_and_graduate_students_on_conn(
                              WHERE id = $2;",
                         )
                         .map_err(|err| format!("Gagal menyiapkan pelulusan siswa: {err}"))?;
+                    let mut revoke_portal_stmt = conn
+                        .prepare(
+                            "UPDATE parent_portal_access
+                             SET is_active = 0,
+                                 token_version = token_version + 1,
+                                 updated_at = $1
+                             WHERE student_id = $2;",
+                        )
+                        .map_err(|err| {
+                            format!("Gagal menyiapkan pencabutan akses portal alumni: {err}")
+                        })?;
                     for sid in &item.target_ids {
                         stmt.execute(params![item.graduation_year, sid])
                             .map_err(|err| format!("Gagal meluluskan siswa #{sid}: {err}"))?;
+                        revoke_portal_stmt
+                            .execute(params![now_utc, sid])
+                            .map_err(|err| {
+                                format!("Gagal menonaktifkan portal wali alumni #{sid}: {err}")
+                            })?;
                     }
                     graduated_count += item.target_ids.len();
                 }
@@ -1479,6 +1499,8 @@ pub struct BkCaseDocument {
     pub summary: String,
     #[serde(default)]
     pub counselor_id: Option<String>,
+    #[serde(default)]
+    pub share_with_parent: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1499,6 +1521,8 @@ pub struct SaveBkCaseDocumentInput {
     pub counselor_id: Option<String>,
     #[serde(default)]
     pub sync_to_journal: bool,
+    #[serde(default)]
+    pub share_with_parent: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1663,7 +1687,7 @@ pub fn next_case_document_number(
 fn read_case_document_by_id(conn: &Connection, id: i64) -> Result<BkCaseDocument, String> {
     conn.query_row(
         "SELECT id, doc_type, document_number, student_id, event_date, event_time,
-                location, payload_json, summary, counselor_id, created_at, updated_at
+                location, payload_json, summary, counselor_id, share_with_parent, created_at, updated_at
          FROM bk_case_documents
          WHERE deleted_at IS NULL AND id = $1;",
         [id],
@@ -1679,8 +1703,9 @@ fn read_case_document_by_id(conn: &Connection, id: i64) -> Result<BkCaseDocument
                 payload_json: r.get(7)?,
                 summary: r.get(8)?,
                 counselor_id: r.get(9)?,
-                created_at: r.get(10)?,
-                updated_at: r.get(11)?,
+                share_with_parent: r.get::<_, i64>(10).unwrap_or(0) != 0,
+                created_at: r.get(11)?,
+                updated_at: r.get(12)?,
             })
         },
     )
@@ -1699,7 +1724,7 @@ pub fn list_bk_case_documents_on_conn(
     let mut stmt = conn
         .prepare(
             "SELECT id, doc_type, document_number, student_id, event_date, event_time,
-                    location, payload_json, summary, counselor_id, created_at, updated_at
+                    location, payload_json, summary, counselor_id, share_with_parent, created_at, updated_at
              FROM bk_case_documents
              WHERE deleted_at IS NULL
                AND ($1 IS NULL OR doc_type = $1)
@@ -1720,8 +1745,9 @@ pub fn list_bk_case_documents_on_conn(
                 payload_json: r.get(7)?,
                 summary: r.get(8)?,
                 counselor_id: r.get(9)?,
-                created_at: r.get(10)?,
-                updated_at: r.get(11)?,
+                share_with_parent: r.get::<_, i64>(10).unwrap_or(0) != 0,
+                created_at: r.get(11)?,
+                updated_at: r.get(12)?,
             })
         })
         .map_err(|err| format!("Gagal membaca daftar dokumen kasus POP BK: {err}"))?;
@@ -1938,6 +1964,8 @@ pub fn save_bk_case_document_on_conn(
     };
 
     let counselor_id = opt_trimmed(input.counselor_id);
+    let allow_share = !matches!(norm_type, "case_conference" | "referral");
+    let share_opt = input.share_with_parent.map(|v| if allow_share && v { 1i64 } else { 0i64 });
     let doc_id = if let Some(existing_id) = input.id.filter(|&id| id > 0) {
         let updated = conn
             .execute(
@@ -1951,8 +1979,9 @@ pub fn save_bk_case_document_on_conn(
                      payload_json = $7,
                      summary = $8,
                      counselor_id = COALESCE($9, counselor_id),
+                     share_with_parent = CASE WHEN $10 IS NOT NULL THEN $10 WHEN $1 IN ('case_conference', 'referral') THEN 0 ELSE share_with_parent END,
                      updated_at = datetime('now')
-                 WHERE id = $10;",
+                 WHERE id = $11;",
                 params![
                     norm_type,
                     doc_number,
@@ -1963,6 +1992,7 @@ pub fn save_bk_case_document_on_conn(
                     input.payload_json,
                     summary,
                     counselor_id,
+                    share_opt,
                     existing_id,
                 ],
             )
@@ -1972,11 +2002,12 @@ pub fn save_bk_case_document_on_conn(
         }
         existing_id
     } else {
+        let share_int = share_opt.unwrap_or(0);
         conn.execute(
             "INSERT INTO bk_case_documents (
                 doc_type, document_number, student_id, event_date, event_time,
-                location, payload_json, summary, counselor_id, updated_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,datetime('now'));",
+                location, payload_json, summary, counselor_id, share_with_parent, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,datetime('now'));",
             params![
                 norm_type,
                 doc_number,
@@ -1987,6 +2018,7 @@ pub fn save_bk_case_document_on_conn(
                 input.payload_json,
                 summary,
                 counselor_id,
+                share_int,
             ],
         )
         .map_err(|err| format!("Gagal menyimpan dokumen kasus POP BK: {err}"))?;
@@ -4831,7 +4863,7 @@ fn resolve_student_for_sync_record(
     Ok((id, suuid, full_name, nisn, class_name, status))
 }
 
-fn counselor_assigned_class_keys(
+pub fn counselor_assigned_class_keys(
     conn: &Connection,
     counselor_id: Option<&str>,
     academic_year: Option<&str>,
@@ -5568,11 +5600,945 @@ pub fn bk_list_student_qr_cards(
     )
 }
 
+// --- Tahap C.3: RBAC Perangkat LAN & Portal Wali Murid Lokal ---
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedDeviceRow {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_type: String,
+    pub role: String,
+    pub counselor_id: Option<String>,
+    pub counselor_name: Option<String>,
+    pub is_revoked: bool,
+    pub last_sync_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub fn bk_list_paired_devices_on_conn(conn: &Connection) -> Result<Vec<PairedDeviceRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT d.device_id, d.device_name, d.device_type, d.role, d.counselor_id,
+                    c.name, d.is_revoked, d.last_sync_at, d.created_at, d.updated_at
+             FROM paired_devices d
+             LEFT JOIN bk_counselors c ON c.id = d.counselor_id AND c.deleted_at IS NULL
+             ORDER BY d.is_revoked ASC, d.updated_at DESC, d.device_name ASC;",
+        )
+        .map_err(|err| format!("Gagal menyiapkan daftar perangkat LAN: {err}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(PairedDeviceRow {
+                device_id: r.get(0)?,
+                device_name: r.get(1)?,
+                device_type: r.get(2)?,
+                role: r.get(3)?,
+                counselor_id: r.get(4)?,
+                counselor_name: r.get(5)?,
+                is_revoked: r.get::<_, i64>(6).unwrap_or(0) != 0,
+                last_sync_at: r.get(7)?,
+                created_at: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        })
+        .map_err(|err| format!("Gagal membaca daftar perangkat LAN: {err}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| format!("Gagal memindai perangkat LAN: {err}"))?);
+    }
+    Ok(out)
+}
+
+pub fn bk_list_paired_devices(db_state: &DbState) -> Result<Vec<PairedDeviceRow>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_list_paired_devices_on_conn(conn)
+}
+
+pub fn bk_rename_paired_device_on_conn(
+    conn: &Connection,
+    device_id: &str,
+    device_name: &str,
+) -> Result<(), String> {
+    let clean_id = device_id.trim();
+    let clean_name = device_name.trim();
+    if clean_id.is_empty() {
+        return Err("ID perangkat tidak boleh kosong.".to_string());
+    }
+    if clean_name.is_empty() {
+        return Err("Nama perangkat tidak boleh kosong.".to_string());
+    }
+    let updated = conn
+        .execute(
+            "UPDATE paired_devices SET device_name = $1, updated_at = $2 WHERE device_id = $3;",
+            params![clean_name, now_utc_iso(), clean_id],
+        )
+        .map_err(|err| format!("Gagal mengubah nama perangkat: {err}"))?;
+    if updated == 0 {
+        return Err(format!("Perangkat '{clean_id}' tidak ditemukan."));
+    }
+    Ok(())
+}
+
+pub fn bk_rename_paired_device(
+    db_state: &DbState,
+    device_id: String,
+    device_name: String,
+) -> Result<(), String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_rename_paired_device_on_conn(conn, &device_id, &device_name)
+}
+
+pub fn bk_revoke_paired_device_on_conn(conn: &Connection, device_id: &str) -> Result<(), String> {
+    let clean_id = device_id.trim();
+    if clean_id.is_empty() {
+        return Err("ID perangkat tidak boleh kosong.".to_string());
+    }
+    let updated = conn
+        .execute(
+            "UPDATE paired_devices SET is_revoked = 1, updated_at = $1 WHERE device_id = $2;",
+            params![now_utc_iso(), clean_id],
+        )
+        .map_err(|err| format!("Gagal mencabut akses perangkat: {err}"))?;
+    if updated == 0 {
+        return Err(format!("Perangkat '{clean_id}' tidak ditemukan."));
+    }
+    Ok(())
+}
+
+pub fn bk_revoke_paired_device(db_state: &DbState, device_id: String) -> Result<(), String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_revoke_paired_device_on_conn(conn, &device_id)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParentPortalCard {
+    pub school_name: String,
+    pub school_npsn: String,
+    pub school_code: String,
+    pub student_id: i64,
+    pub student_uuid: String,
+    pub nisn: String,
+    pub full_name: String,
+    pub class_name: String,
+    pub parent_phone: Option<String>,
+    pub portal_token: Option<String>,
+    pub access_pin: Option<String>,
+    pub portal_url: Option<String>,
+    pub token_version: i64,
+    pub is_active: bool,
+    pub shared_parent_note: Option<String>,
+    pub share_parent_note: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateParentPortalBatchInput {
+    pub class_name: Option<String>,
+    pub student_ids: Option<Vec<i64>>,
+    pub counselor_id: Option<String>,
+    pub academic_year: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateParentPortalBatchResult {
+    pub created_count: usize,
+    pub skipped_existing_count: usize,
+    pub skipped_alumni_count: usize,
+    pub cards: Vec<ParentPortalCard>,
+}
+
+struct SchoolPortalProfile {
+    school_name: String,
+    school_npsn: String,
+    school_code: String,
+    school_phone: String,
+    school_address: String,
+}
+
+fn read_school_portal_profile(conn: &Connection) -> SchoolPortalProfile {
+    let (school_name, npsn, phone, address): (String, String, String, String) = conn
+        .query_row(
+            "SELECT COALESCE(school_name, ''), COALESCE(npsn, ''),
+                    CASE WHEN trim(COALESCE(school_phone, '')) <> '' THEN school_phone ELSE COALESCE(phone_email, '') END,
+                    COALESCE(address, '')
+             FROM school_settings WHERE id = 1 LIMIT 1;",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap_or_default();
+
+    let clean_npsn = npsn.trim().to_string();
+    let school_code = if !clean_npsn.is_empty() {
+        clean_npsn
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_uppercase()
+    } else {
+        let derived: String = school_name
+            .split_whitespace()
+            .filter_map(|w| w.chars().find(|c| c.is_ascii_alphanumeric()))
+            .take(8)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if derived.is_empty() {
+            "SIGURUBK".to_string()
+        } else {
+            derived
+        }
+    };
+
+    SchoolPortalProfile {
+        school_name,
+        school_npsn: clean_npsn,
+        school_code,
+        school_phone: phone.trim().to_string(),
+        school_address: address.trim().to_string(),
+    }
+}
+
+fn is_student_active_status(status: &str) -> bool {
+    matches!(status.trim().to_ascii_lowercase().as_str(), "active" | "aktif")
+}
+
+fn generate_portal_token_32() -> Result<String, String> {
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).map_err(|_| "Gagal membuat token portal acak.".to_string())?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn generate_access_pin_6() -> Result<String, String> {
+    const LIMIT: u32 = (u32::MAX / 1_000_000) * 1_000_000;
+    loop {
+        let mut buf = [0u8; 4];
+        getrandom::fill(&mut buf).map_err(|_| "Gagal membuat PIN akses acak.".to_string())?;
+        let val = u32::from_le_bytes(buf);
+        if val < LIMIT {
+            return Ok(format!("{:06}", val % 1_000_000));
+        }
+    }
+}
+
+fn generate_pin_salt_hex() -> Result<String, String> {
+    let mut buf = [0u8; 16];
+    getrandom::fill(&mut buf).map_err(|_| "Gagal membuat salt PIN acak.".to_string())?;
+    let mut hex = String::with_capacity(32);
+    for b in buf {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn build_portal_credentials() -> Result<(String, String, String, String, String, String), String> {
+    let token = generate_portal_token_32()?;
+    let token_hash = sha256_hex_str(&token);
+    let token_prefix: String = token.chars().take(8).collect();
+    let pin = generate_access_pin_6()?;
+    let salt = generate_pin_salt_hex()?;
+    let pin_hash = sha256_hex_str(&format!("{salt}:{pin}"));
+    Ok((token, token_hash, token_prefix, pin, salt, pin_hash))
+}
+
+fn ensure_student_uuid_on_conn(
+    conn: &Connection,
+    student_id: i64,
+    existing_uuid: &str,
+    now: &str,
+) -> Result<String, String> {
+    let trimmed = existing_uuid.trim();
+    if !trimmed.is_empty() {
+        return Ok(trimmed.to_string());
+    }
+    let uuid = generate_uuid_v4()?;
+    conn.execute(
+        "UPDATE students SET sync_uuid = $1, updated_at = $2 WHERE id = $3;",
+        params![uuid, now, student_id],
+    )
+    .map_err(|err| format!("Gagal melengkapi UUID siswa #{student_id}: {err}"))?;
+    Ok(uuid)
+}
+
+fn read_parent_portal_card_by_student(
+    conn: &Connection,
+    student_id: i64,
+) -> Result<ParentPortalCard, String> {
+    let school = read_school_portal_profile(conn);
+    conn.query_row(
+        "SELECT s.id, COALESCE(p.student_uuid, s.sync_uuid, ''), COALESCE(s.nisn, ''),
+                s.full_name, s.class_name, NULLIF(trim(COALESCE(s.parent_phone, '')), ''),
+                p.portal_token, p.access_pin, COALESCE(p.token_version, 0),
+                COALESCE(p.is_active, 0), p.shared_parent_note, COALESCE(p.share_parent_note, 0)
+         FROM students s
+         LEFT JOIN parent_portal_access p ON p.student_id = s.id
+         WHERE s.id = $1 AND s.deleted_at IS NULL;",
+        [student_id],
+        |r| {
+            let token: Option<String> = r.get(6)?;
+            let portal_url = token
+                .as_ref()
+                .map(|t| format!("https://portal.sigurubk.com/a/{t}"));
+            Ok(ParentPortalCard {
+                school_name: school.school_name.clone(),
+                school_npsn: school.school_npsn.clone(),
+                school_code: school.school_code.clone(),
+                student_id: r.get(0)?,
+                student_uuid: r.get(1)?,
+                nisn: r.get(2)?,
+                full_name: r.get(3)?,
+                class_name: r.get(4)?,
+                parent_phone: r.get(5)?,
+                portal_token: token,
+                access_pin: r.get(7)?,
+                portal_url,
+                token_version: r.get(8)?,
+                is_active: r.get::<_, i64>(9)? != 0,
+                shared_parent_note: r.get(10)?,
+                share_parent_note: r.get::<_, i64>(11)? != 0,
+            })
+        },
+    )
+    .map_err(|err| format!("Kartu akses portal siswa #{student_id} tidak ditemukan: {err}"))
+}
+
+pub fn bk_generate_parent_portal_access_batch_on_conn(
+    conn: &Connection,
+    input: GenerateParentPortalBatchInput,
+) -> Result<GenerateParentPortalBatchResult, String> {
+    let class_key_filter = input
+        .class_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_class_key);
+    let id_filter: Option<HashSet<i64>> = input
+        .student_ids
+        .filter(|v| !v.is_empty())
+        .map(|v| v.into_iter().collect());
+    let allowed_classes = counselor_assigned_class_keys(
+        conn,
+        input.counselor_id.as_deref(),
+        input.academic_year.as_deref(),
+    )?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, COALESCE(s.sync_uuid, ''), s.class_name, COALESCE(s.status, 'active'),
+                    p.student_id IS NOT NULL
+             FROM students s
+             LEFT JOIN parent_portal_access p ON p.student_id = s.id
+             WHERE s.deleted_at IS NULL
+             ORDER BY s.class_name ASC, s.full_name ASC;",
+        )
+        .map_err(|err| format!("Gagal memindai siswa untuk akses portal wali: {err}"))?;
+    let candidates: Vec<(i64, String, String, String, bool)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .map_err(|err| err.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+
+    let now = now_utc_iso();
+    conn.execute_batch("SAVEPOINT sp_gen_parent_portal;")
+        .map_err(|err| format!("Gagal memulai transaksi pembuatan akses portal: {err}"))?;
+
+    let work = (|| -> Result<GenerateParentPortalBatchResult, String> {
+        let mut created_ids = Vec::new();
+        let mut skipped_existing_count = 0usize;
+        let mut skipped_alumni_count = 0usize;
+
+        for (sid, raw_uuid, cls, status, already_exists) in candidates {
+            if let Some(ref ids) = id_filter
+                && !ids.contains(&sid)
+            {
+                continue;
+            }
+            let rkey = normalize_class_key(&cls);
+            if let Some(ref ck) = class_key_filter
+                && &rkey != ck
+            {
+                continue;
+            }
+            if let Some(ref allowed) = allowed_classes
+                && !allowed.contains(&rkey)
+            {
+                continue;
+            }
+            if !is_student_active_status(&status) {
+                skipped_alumni_count += 1;
+                continue;
+            }
+            if already_exists {
+                skipped_existing_count += 1;
+                continue;
+            }
+
+            let suuid = ensure_student_uuid_on_conn(conn, sid, &raw_uuid, &now)?;
+            let (token, token_hash, token_prefix, pin, salt, pin_hash) = build_portal_credentials()?;
+            conn.execute(
+                "INSERT INTO parent_portal_access (
+                    student_id, student_uuid, portal_token, portal_token_hash, token_prefix,
+                    access_pin, access_pin_salt, access_pin_hash, token_version,
+                    is_active, shared_parent_note, share_parent_note, created_at, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 1, NULL, 0, $9, $9);",
+                params![
+                    sid,
+                    suuid,
+                    token,
+                    token_hash,
+                    token_prefix,
+                    pin,
+                    salt,
+                    pin_hash,
+                    now
+                ],
+            )
+            .map_err(|err| format!("Gagal membuat akses portal untuk siswa #{sid}: {err}"))?;
+            created_ids.push(sid);
+        }
+
+        let mut cards = Vec::with_capacity(created_ids.len());
+        for sid in &created_ids {
+            cards.push(read_parent_portal_card_by_student(conn, *sid)?);
+        }
+
+        Ok(GenerateParentPortalBatchResult {
+            created_count: created_ids.len(),
+            skipped_existing_count,
+            skipped_alumni_count,
+            cards,
+        })
+    })();
+
+    match work {
+        Ok(res) => {
+            conn.execute_batch("RELEASE SAVEPOINT sp_gen_parent_portal;")
+                .map_err(|err| format!("Gagal mengkomit akses portal wali: {err}"))?;
+            Ok(res)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_gen_parent_portal; RELEASE SAVEPOINT sp_gen_parent_portal;",
+            );
+            Err(err)
+        }
+    }
+}
+
+pub fn bk_generate_parent_portal_access_batch(
+    db_state: &DbState,
+    input: GenerateParentPortalBatchInput,
+) -> Result<GenerateParentPortalBatchResult, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_generate_parent_portal_access_batch_on_conn(conn, input)
+}
+
+pub fn bk_reset_parent_portal_access_on_conn(
+    conn: &Connection,
+    student_id: i64,
+) -> Result<ParentPortalCard, String> {
+    let (raw_uuid, status, full_name): (String, String, String) = conn
+        .query_row(
+            "SELECT COALESCE(sync_uuid, ''), COALESCE(status, 'active'), full_name
+             FROM students
+             WHERE id = $1 AND deleted_at IS NULL;",
+            [student_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| format!("Siswa #{student_id} tidak ditemukan."))?;
+    if !is_student_active_status(&status) {
+        return Err(format!(
+            "Akses portal untuk '{full_name}' ditolak karena berstatus '{status}' (bukan siswa aktif)."
+        ));
+    }
+    let now = now_utc_iso();
+    let suuid = ensure_student_uuid_on_conn(conn, student_id, &raw_uuid, &now)?;
+    let (token, token_hash, token_prefix, pin, salt, pin_hash) = build_portal_credentials()?;
+
+    let updated = conn
+        .execute(
+            "UPDATE parent_portal_access
+             SET student_uuid = $1,
+                 portal_token = $2,
+                 portal_token_hash = $3,
+                 token_prefix = $4,
+                 access_pin = $5,
+                 access_pin_salt = $6,
+                 access_pin_hash = $7,
+                 token_version = token_version + 1,
+                 is_active = 1,
+                 updated_at = $8
+             WHERE student_id = $9;",
+            params![
+                suuid,
+                token,
+                token_hash,
+                token_prefix,
+                pin,
+                salt,
+                pin_hash,
+                now,
+                student_id
+            ],
+        )
+        .map_err(|err| format!("Gagal mereset akses portal wali: {err}"))?;
+    if updated == 0 {
+        conn.execute(
+            "INSERT INTO parent_portal_access (
+                student_id, student_uuid, portal_token, portal_token_hash, token_prefix,
+                access_pin, access_pin_salt, access_pin_hash, token_version,
+                is_active, shared_parent_note, share_parent_note, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 1, NULL, 0, $9, $9);",
+            params![
+                student_id,
+                suuid,
+                token,
+                token_hash,
+                token_prefix,
+                pin,
+                salt,
+                pin_hash,
+                now
+            ],
+        )
+        .map_err(|err| format!("Gagal membuat akses portal wali baru: {err}"))?;
+    }
+    read_parent_portal_card_by_student(conn, student_id)
+}
+
+pub fn bk_reset_parent_portal_access(
+    db_state: &DbState,
+    student_id: i64,
+) -> Result<ParentPortalCard, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_reset_parent_portal_access_on_conn(conn, student_id)
+}
+
+pub fn bk_set_parent_portal_active_on_conn(
+    conn: &Connection,
+    student_id: i64,
+    is_active: bool,
+) -> Result<ParentPortalCard, String> {
+    if is_active {
+        let status: String = conn
+            .query_row(
+                "SELECT COALESCE(status, 'active') FROM students WHERE id = $1 AND deleted_at IS NULL;",
+                [student_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| format!("Siswa #{student_id} tidak ditemukan."))?;
+        if !is_student_active_status(&status) {
+            return Err(format!(
+                "Tidak dapat mengaktifkan akses portal untuk siswa berstatus '{status}'."
+            ));
+        }
+    }
+    let now = now_utc_iso();
+    let updated = if is_active {
+        conn.execute(
+            "UPDATE parent_portal_access SET is_active = 1, updated_at = $1 WHERE student_id = $2;",
+            params![now, student_id],
+        )
+    } else {
+        conn.execute(
+            "UPDATE parent_portal_access
+             SET is_active = 0, token_version = token_version + 1, updated_at = $1
+             WHERE student_id = $2;",
+            params![now, student_id],
+        )
+    }
+    .map_err(|err| format!("Gagal mengubah status aktif portal wali: {err}"))?;
+    if updated == 0 {
+        return Err(format!(
+            "Akses portal untuk siswa #{student_id} belum dibuat."
+        ));
+    }
+    read_parent_portal_card_by_student(conn, student_id)
+}
+
+pub fn bk_set_parent_portal_active(
+    db_state: &DbState,
+    student_id: i64,
+    is_active: bool,
+) -> Result<ParentPortalCard, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_set_parent_portal_active_on_conn(conn, student_id, is_active)
+}
+
+pub fn bk_update_parent_portal_sharing_on_conn(
+    conn: &Connection,
+    student_id: i64,
+    shared_parent_note: Option<&str>,
+    share_parent_note: bool,
+) -> Result<ParentPortalCard, String> {
+    let clean_note = shared_parent_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let updated = conn
+        .execute(
+            "UPDATE parent_portal_access
+             SET shared_parent_note = $1, share_parent_note = $2, updated_at = $3
+             WHERE student_id = $4;",
+            params![
+                clean_note,
+                if share_parent_note { 1i64 } else { 0i64 },
+                now_utc_iso(),
+                student_id
+            ],
+        )
+        .map_err(|err| format!("Gagal memperbarui catatan berbagi portal wali: {err}"))?;
+    if updated == 0 {
+        return Err(format!(
+            "Akses portal untuk siswa #{student_id} belum dibuat."
+        ));
+    }
+    read_parent_portal_card_by_student(conn, student_id)
+}
+
+pub fn bk_update_parent_portal_sharing(
+    db_state: &DbState,
+    student_id: i64,
+    shared_parent_note: Option<String>,
+    share_parent_note: bool,
+) -> Result<ParentPortalCard, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_update_parent_portal_sharing_on_conn(
+        conn,
+        student_id,
+        shared_parent_note.as_deref(),
+        share_parent_note,
+    )
+}
+
+pub fn bk_list_parent_portal_cards_on_conn(
+    conn: &Connection,
+    class_name: Option<&str>,
+    academic_year: Option<&str>,
+    counselor_id: Option<&str>,
+) -> Result<Vec<ParentPortalCard>, String> {
+    let school = read_school_portal_profile(conn);
+    let class_key_filter = class_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_class_key);
+    let allowed_classes = counselor_assigned_class_keys(conn, counselor_id, academic_year)?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, COALESCE(p.student_uuid, s.sync_uuid, ''), COALESCE(s.nisn, ''),
+                    s.full_name, s.class_name, NULLIF(trim(COALESCE(s.parent_phone, '')), ''),
+                    p.portal_token, p.access_pin, COALESCE(p.token_version, 0),
+                    COALESCE(p.is_active, 0), p.shared_parent_note, COALESCE(p.share_parent_note, 0)
+             FROM students s
+             LEFT JOIN parent_portal_access p ON p.student_id = s.id
+             WHERE s.deleted_at IS NULL
+               AND lower(trim(s.status)) IN ('active', 'aktif')
+             ORDER BY s.class_name ASC, s.full_name ASC;",
+        )
+        .map_err(|err| format!("Gagal menyiapkan daftar kartu portal wali: {err}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let token: Option<String> = r.get(6)?;
+            let portal_url = token
+                .as_ref()
+                .map(|t| format!("https://portal.sigurubk.com/a/{t}"));
+            Ok(ParentPortalCard {
+                school_name: school.school_name.clone(),
+                school_npsn: school.school_npsn.clone(),
+                school_code: school.school_code.clone(),
+                student_id: r.get(0)?,
+                student_uuid: r.get(1)?,
+                nisn: r.get(2)?,
+                full_name: r.get(3)?,
+                class_name: r.get(4)?,
+                parent_phone: r.get(5)?,
+                portal_token: token,
+                access_pin: r.get(7)?,
+                portal_url,
+                token_version: r.get(8)?,
+                is_active: r.get::<_, i64>(9)? != 0,
+                shared_parent_note: r.get(10)?,
+                share_parent_note: r.get::<_, i64>(11)? != 0,
+            })
+        })
+        .map_err(|err| format!("Gagal membaca daftar kartu portal wali: {err}"))?;
+
+    let now = now_utc_iso();
+    let mut out = Vec::new();
+    for r in rows {
+        let mut card = r.map_err(|err| format!("Gagal memindai kartu portal wali: {err}"))?;
+        let rkey = normalize_class_key(&card.class_name);
+        if let Some(ref ck) = class_key_filter
+            && &rkey != ck
+        {
+            continue;
+        }
+        if let Some(ref allowed) = allowed_classes
+            && !allowed.contains(&rkey)
+        {
+            continue;
+        }
+        if card.student_uuid.trim().is_empty() {
+            card.student_uuid = ensure_student_uuid_on_conn(conn, card.student_id, "", &now)?;
+        }
+        out.push(card);
+    }
+    Ok(out)
+}
+
+pub fn bk_list_parent_portal_cards(
+    db_state: &DbState,
+    class_name: Option<String>,
+    academic_year: Option<String>,
+    counselor_id: Option<String>,
+) -> Result<Vec<ParentPortalCard>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_list_parent_portal_cards_on_conn(
+        conn,
+        class_name.as_deref(),
+        academic_year.as_deref(),
+        counselor_id.as_deref(),
+    )
+}
+
+pub fn bk_build_parent_portal_payload_preview_on_conn(
+    conn: &Connection,
+    student_id: i64,
+) -> Result<JsonValue, String> {
+    let school = read_school_portal_profile(conn);
+    let (student_uuid, nisn, full_name, class_name, status): (
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT COALESCE(sync_uuid, ''), COALESCE(nisn, ''), full_name, class_name, COALESCE(status, 'active')
+             FROM students
+             WHERE id = $1 AND deleted_at IS NULL;",
+            [student_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(|_| format!("Siswa #{student_id} tidak ditemukan."))?;
+    if !is_student_active_status(&status) {
+        return Err(format!(
+            "Pratinjau portal wali tidak tersedia untuk siswa berstatus '{status}'."
+        ));
+    }
+
+    let portal_meta: Option<(bool, i64, Option<String>, bool)> = conn
+        .query_row(
+            "SELECT is_active, token_version, shared_parent_note, share_parent_note
+             FROM parent_portal_access
+             WHERE student_id = $1;",
+            [student_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? != 0,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            },
+        )
+        .ok();
+    let (is_active, token_version, shared_parent_note) = match portal_meta {
+        Some((active, ver, note, share_flag)) => (
+            active,
+            ver,
+            if share_flag {
+                note.filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            },
+        ),
+        None => (false, 0, None),
+    };
+
+    // 2. Rekap absensi siswa (hanya attendance_logs deleted_at IS NULL)
+    let mut hadir = 0i64;
+    let mut terlambat = 0i64;
+    let mut izin = 0i64;
+    let mut sakit = 0i64;
+    let mut alpa = 0i64;
+    let mut attendance_logs = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT log_date, check_in_time, status, academic_year
+                 FROM attendance_logs
+                 WHERE student_id = $1 AND deleted_at IS NULL
+                 ORDER BY log_date DESC;",
+            )
+            .map_err(|err| format!("Gagal membaca absensi portal wali: {err}"))?;
+        let rows = stmt
+            .query_map([student_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        for row in rows {
+            let (log_date, check_in_time, st, ay) = row.map_err(|err| err.to_string())?;
+            match st.as_str() {
+                "hadir" => hadir += 1,
+                "terlambat" => terlambat += 1,
+                "izin" => izin += 1,
+                "sakit" => sakit += 1,
+                "alpa" => alpa += 1,
+                _ => {}
+            }
+            attendance_logs.push(json!({
+                "logDate": log_date,
+                "checkInTime": check_in_time,
+                "status": st,
+                "academicYear": ay,
+            }));
+        }
+    }
+
+    // 3. Poin perilaku yang secara eksplisit diizinkan share_with_parent = 1
+    let mut behavior_points = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, occurred_at, category, title, points, academic_year
+                 FROM behavior_points
+                 WHERE student_id = $1 AND deleted_at IS NULL AND share_with_parent = 1
+                 ORDER BY occurred_at DESC;",
+            )
+            .map_err(|err| format!("Gagal membaca poin perilaku portal wali: {err}"))?;
+        let rows = stmt
+            .query_map([student_id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "occurredAt": r.get::<_, String>(1)?,
+                    "category": r.get::<_, String>(2)?,
+                    "title": r.get::<_, String>(3)?,
+                    "points": r.get::<_, i64>(4)?,
+                    "academicYear": r.get::<_, String>(5)?,
+                }))
+            })
+            .map_err(|err| err.to_string())?;
+        for row in rows {
+            behavior_points.push(row.map_err(|err| err.to_string())?);
+        }
+    }
+
+    // 4. Daftar judul/tanggal surat resmi opt-in (tanpa catatan rahasia/verbatim, tanpa konferensi kasus/referral)
+    let mut official_documents = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, doc_type, document_number, summary, event_date, event_time, location
+                 FROM bk_case_documents
+                 WHERE student_id = $1
+                   AND deleted_at IS NULL
+                   AND share_with_parent = 1
+                   AND lower(trim(doc_type)) NOT IN ('case_conference', 'konferensi_kasus', 'referral')
+                 ORDER BY event_date DESC, id DESC;",
+            )
+            .map_err(|err| format!("Gagal membaca dokumen resmi portal wali: {err}"))?;
+        let rows = stmt
+            .query_map([student_id], |r| {
+                let doc_type: String = r.get(1)?;
+                let raw_summary: String = r.get(3)?;
+                let title = if raw_summary.trim().is_empty() {
+                    case_doc_label(&doc_type).to_string()
+                } else {
+                    raw_summary
+                };
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "docType": doc_type,
+                    "documentNumber": r.get::<_, String>(2)?,
+                    "title": title,
+                    "eventDate": r.get::<_, String>(4)?,
+                    "eventTime": r.get::<_, String>(5)?,
+                    "location": r.get::<_, String>(6)?,
+                }))
+            })
+            .map_err(|err| err.to_string())?;
+        for row in rows {
+            official_documents.push(row.map_err(|err| err.to_string())?);
+        }
+    }
+
+    Ok(json!({
+        "school": {
+            "schoolName": school.school_name,
+            "schoolNpsn": school.school_npsn,
+            "schoolCode": school.school_code,
+            "schoolPhone": school.school_phone,
+            "schoolAddress": school.school_address,
+        },
+        "student": {
+            "studentUuid": student_uuid,
+            "fullName": full_name,
+            "nisn": nisn,
+            "className": class_name,
+        },
+        "attendance": {
+            "summary": {
+                "hadir": hadir,
+                "terlambat": terlambat,
+                "izin": izin,
+                "sakit": sakit,
+                "alpa": alpa,
+                "total": attendance_logs.len(),
+            },
+            "logs": attendance_logs,
+        },
+        "behaviorPoints": behavior_points,
+        "officialDocuments": official_documents,
+        "sharedParentNote": shared_parent_note,
+        "portalMeta": {
+            "isActive": is_active,
+            "tokenVersion": token_version,
+        },
+    }))
+}
+
+pub fn bk_build_parent_portal_payload_preview(
+    db_state: &DbState,
+    student_id: i64,
+) -> Result<JsonValue, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_build_parent_portal_payload_preview_on_conn(conn, student_id)
+}
+
 // --- Mode Data Demo Terisolasi (demo_sandbox.db) ---
 
 pub fn seed_demo_sandbox_on_conn(conn: &Connection, reset_existing: bool) -> Result<(), String> {
     if reset_existing {
         for tbl in [
+            "parent_portal_access",
+            "paired_devices",
             "attendance_logs",
             "behavior_points",
             "sociometry_choices",
@@ -5834,6 +6800,7 @@ pub fn seed_demo_sandbox_on_conn(conn: &Connection, reset_existing: bool) -> Res
                 summary: "Home Visit X-A".to_string(),
                 counselor_id: Some("demo-cns-1".to_string()),
                 sync_to_journal: true,
+                share_with_parent: None,
             },
         )?;
     }
@@ -6024,6 +6991,61 @@ pub fn seed_demo_sandbox_on_conn(conn: &Connection, reset_existing: bool) -> Res
                 share_with_parent: Some(true),
             },
         )?;
+    }
+
+    // 2 sampel paired_devices (1 Guru BK, 1 Guru Piket) + 3 sampel parent_portal_access
+    let demo_now = now_utc_iso();
+    for (dev_name, dev_type, dev_role, dev_cid, secret_seed) in [
+        (
+            "Tablet BK — Dra. Siti Aminah",
+            "mobile",
+            "counselor",
+            Some("demo-cns-1"),
+            "demo-secret-bk-1",
+        ),
+        (
+            "HP Guru Piket Gerbang",
+            "mobile",
+            "piket",
+            None,
+            "demo-secret-piket-1",
+        ),
+    ] {
+        let dev_id = generate_uuid_v4()?;
+        let secret_hash = sha256_hex_str(secret_seed);
+        conn.execute(
+            "INSERT INTO paired_devices (
+                device_id, device_name, device_type, role, counselor_id,
+                device_secret_hash, is_revoked, last_sync_at, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $7, $7);",
+            params![dev_id, dev_name, dev_type, dev_role, dev_cid, secret_hash, demo_now],
+        )
+        .map_err(|err| format!("Gagal mengisi sampel perangkat LAN demo: {err}"))?;
+    }
+
+    let portal_sample_ids: Vec<i64> = demo_students.iter().take(3).map(|(sid, _, _)| *sid).collect();
+    if !portal_sample_ids.is_empty() {
+        bk_generate_parent_portal_access_batch_on_conn(
+            conn,
+            GenerateParentPortalBatchInput {
+                class_name: None,
+                student_ids: Some(portal_sample_ids),
+                counselor_id: None,
+                academic_year: None,
+            },
+        )?;
+    }
+    if let Some((sid_dimas, _, _)) = demo_students.iter().find(|(_, n, _)| n.contains("Dimas")) {
+        let _ = bk_update_parent_portal_sharing_on_conn(
+            conn,
+            *sid_dimas,
+            Some("Ananda menunjukkan perkembangan positif saat sesi konseling adaptasi jadwal belajar."),
+            true,
+        );
+        let _ = conn.execute(
+            "UPDATE bk_case_documents SET share_with_parent = 1 WHERE student_id = $1 AND doc_type = 'home_visit';",
+            [*sid_dimas],
+        );
     }
 
     Ok(())
@@ -6679,6 +7701,7 @@ mod tests {
                 summary: "".to_string(),
                 counselor_id: None,
                 sync_to_journal: true,
+                share_with_parent: None,
             },
         )
         .unwrap();
@@ -6704,6 +7727,7 @@ mod tests {
                 summary: "".to_string(),
                 counselor_id: None,
                 sync_to_journal: false,
+                share_with_parent: None,
             },
         )
         .unwrap_err();
@@ -6724,6 +7748,7 @@ mod tests {
                 summary: "".to_string(),
                 counselor_id: None,
                 sync_to_journal: false,
+                share_with_parent: None,
             },
         )
         .unwrap();
@@ -6751,6 +7776,7 @@ mod tests {
                 summary: "".to_string(),
                 counselor_id: None,
                 sync_to_journal: true,
+                share_with_parent: None,
             },
         )
         .unwrap();
@@ -6771,6 +7797,7 @@ mod tests {
                 summary: "".to_string(),
                 counselor_id: None,
                 sync_to_journal: false,
+                share_with_parent: None,
             },
         )
         .unwrap();
@@ -6791,6 +7818,7 @@ mod tests {
                 summary: "".to_string(),
                 counselor_id: None,
                 sync_to_journal: false,
+                share_with_parent: None,
             },
         )
         .unwrap();
@@ -6811,6 +7839,7 @@ mod tests {
                 summary: "".to_string(),
                 counselor_id: None,
                 sync_to_journal: true,
+                share_with_parent: None,
             },
         )
         .unwrap();
@@ -6864,6 +7893,7 @@ mod tests {
                     summary: "".to_string(),
                     counselor_id: None,
                     sync_to_journal: false,
+                    share_with_parent: None,
                 },
             )
             .unwrap_err()
@@ -7077,6 +8107,7 @@ mod tests {
                 summary: secret_case_doc.to_string(),
                 counselor_id: Some(counselors[0].id.clone()),
                 sync_to_journal: true,
+                share_with_parent: None,
             },
         )
         .unwrap();
@@ -7095,6 +8126,7 @@ mod tests {
                 summary: "Alih tangan".to_string(),
                 counselor_id: Some(counselors[0].id.clone()),
                 sync_to_journal: false,
+                share_with_parent: None,
             },
         )
         .unwrap();
@@ -7506,6 +8538,8 @@ mod tests {
                     questions: vec![],
                     vak_recommendations: Default::default(),
                     riasec_career_map: Default::default(),
+                    role: None,
+                    counselor_id: None,
                 },
                 None,
                 None,
@@ -8008,6 +9042,299 @@ mod tests {
             }],
         )
         .unwrap();
+        if !demo_state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        assert!(!gdrive_state.is_dirty());
+    }
+
+    #[test]
+    fn parent_portal_batch_reset_graduation_revoke_and_data_minimization_work() {
+        let dir = TempDirGuard::new("portal_c3");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+        let conn = slot.as_ref().unwrap();
+
+        conn.execute(
+            "INSERT INTO school_settings (id, school_name, npsn, address, school_phone, pin_hash)
+             VALUES (1, 'SMA Negeri Harapan', '20512345', 'Jl. Merdeka 1', '031555123', 'encrypted:argon2id')
+             ON CONFLICT(id) DO UPDATE SET school_name = excluded.school_name, npsn = excluded.npsn;",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO students (nisn, full_name, class_name, parent_phone, status, sync_uuid)
+             VALUES ('0011', 'Siswa Aktif Satu', 'XII-A', '0811111', 'active', 'uuid-s1');",
+            [],
+        )
+        .unwrap();
+        let s1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO students (nisn, full_name, class_name, parent_phone, status, sync_uuid)
+             VALUES ('0012', 'Siswa Aktif Dua', 'XII-A', '0822222', 'active', 'uuid-s2');",
+            [],
+        )
+        .unwrap();
+        let s2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO students (nisn, full_name, class_name, status, sync_uuid)
+             VALUES ('0099', 'Alumni Lama', 'XII-A', 'alumni', 'uuid-alumni');",
+            [],
+        )
+        .unwrap();
+        let s_alumni = conn.last_insert_rowid();
+
+        // 1. Batch generate hanya membuat untuk siswa aktif (skip alumni)
+        let batch1 = bk_generate_parent_portal_access_batch_on_conn(
+            conn,
+            GenerateParentPortalBatchInput {
+                class_name: Some("XII-A".to_string()),
+                student_ids: None,
+                counselor_id: None,
+                academic_year: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(batch1.created_count, 2);
+        assert_eq!(batch1.skipped_alumni_count, 1);
+        let tok1 = batch1.cards[0].portal_token.clone().unwrap();
+        let pin1 = batch1.cards[0].access_pin.clone().unwrap();
+        assert_eq!(tok1.len(), 32);
+        assert_eq!(pin1.len(), 6);
+        assert!(pin1.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(batch1.cards[0].school_code, "20512345");
+        assert_eq!(
+            batch1.cards[0].portal_url.as_deref(),
+            Some(format!("https://portal.sigurubk.com/a/{tok1}").as_str())
+        );
+
+        // Batch ulang tidak menimpa siswa yang sudah aktif
+        let batch2 = bk_generate_parent_portal_access_batch_on_conn(
+            conn,
+            GenerateParentPortalBatchInput::default(),
+        )
+        .unwrap();
+        assert_eq!(batch2.created_count, 0);
+        assert_eq!(batch2.skipped_existing_count, 2);
+        assert_eq!(batch2.skipped_alumni_count, 1);
+
+        // Reset PIN menaikkan token_version & ditolak untuk alumni
+        let reset_s1 = bk_reset_parent_portal_access_on_conn(conn, s1).unwrap();
+        assert_eq!(reset_s1.token_version, 2);
+        assert_ne!(reset_s1.portal_token.as_deref(), Some(tok1.as_str()));
+        assert!(bk_reset_parent_portal_access_on_conn(conn, s_alumni).is_err());
+
+        // Set inactive menaikkan token_version
+        let deact_s1 = bk_set_parent_portal_active_on_conn(conn, s1, false).unwrap();
+        assert!(!deact_s1.is_active);
+        assert_eq!(deact_s1.token_version, 3);
+        let react_s1 = bk_set_parent_portal_active_on_conn(conn, s1, true).unwrap();
+        assert!(react_s1.is_active);
+
+        // 2. Uji ketat Data Minimization pada bk_build_parent_portal_payload_preview
+        conn.execute(
+            "INSERT INTO counseling_records (student_id, session_date, session_number, service_type, symptoms, diagnosis, summary)
+             VALUES (?1, '2026-10-01', 1, 'Individu', 'GEJALA_RAHASIA', 'DIAGNOSIS_RAHASIA', 'VERBATIM_KONSELING_RAHASIA');",
+            [s1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO akpd_responses (academic_year, student_id, answers_json, score_pribadi)
+             VALUES ('2026/2027', ?1, '[\"AKPD_JAWABAN_RAHASIA\"]', 99);",
+            [s1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sociometry_sessions (academic_year, class_name, criteria_question, max_choices, choices_json)
+             VALUES ('2026/2027', 'XII-A', 'SOSIOMETRI_RAHASIA', 2, '[{\"studentId\":1}]');",
+            [],
+        )
+        .unwrap();
+        // Konferensi kasus & referral tetap diblokir walau share_with_parent = 1 di DB
+        conn.execute(
+            "INSERT INTO bk_case_documents (doc_type, document_number, student_id, event_date, payload_json, summary, share_with_parent)
+             VALUES
+               ('case_conference', '01/BK-KK/2026', ?1, '2026-10-02', '{\"note\":\"KONFERENSI_RAHASIA\"}', 'KONFERENSI_KASUS_RAHASIA', 1),
+               ('referral', '02/BK-ATK/2026', ?1, '2026-10-03', '{\"note\":\"REFERRAL_RAHASIA\"}', 'REFERRAL_PSIKIATER_RAHASIA', 1),
+               ('home_visit', '03/BK-HV/2026', ?1, '2026-10-04', '{\"note\":\"HV_PRIVATE\"}', 'Kunjungan Rumah Opt-Out', 0),
+               ('home_visit', '04/BK-HV/2026', ?1, '2026-10-05', '{\"verbatim\":\"VERBATIM_HV_RAHASIA\"}', 'Jadwal Kunjungan Rumah Resmi', 1);",
+            [s1],
+        )
+        .unwrap();
+
+        let _ = bk_record_attendance_on_conn(
+            conn,
+            vec![AttendanceEntryInput {
+                student_id: Some(s1),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                log_date: "2026-10-05".to_string(),
+                check_in_time: Some("07:05:00".to_string()),
+                status: "hadir".to_string(),
+                recorded_by_counselor_id: None,
+                recorded_by_device: None,
+                notes: None,
+            }],
+        )
+        .unwrap();
+        let _ = bk_add_behavior_point_on_conn(
+            conn,
+            AddBehaviorPointInput {
+                student_id: Some(s1),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                occurred_at: Some("2026-10-05 09:00".to_string()),
+                category: "prestasi".to_string(),
+                title: "Juara Olimpiade Matematika".to_string(),
+                points: 30,
+                notes: Some("CATATAN_INTERNAL_POIN".to_string()),
+                recorded_by_counselor_id: None,
+                recorded_by_device: None,
+                share_with_parent: Some(true),
+            },
+        )
+        .unwrap();
+        let _ = bk_add_behavior_point_on_conn(
+            conn,
+            AddBehaviorPointInput {
+                student_id: Some(s1),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                occurred_at: Some("2026-10-05 10:00".to_string()),
+                category: "pelanggaran".to_string(),
+                title: "POIN_TERSEMBUNYI_OPT_OUT".to_string(),
+                points: 15,
+                notes: None,
+                recorded_by_counselor_id: None,
+                recorded_by_device: None,
+                share_with_parent: Some(false),
+            },
+        )
+        .unwrap();
+
+        // Catatan wali murid dengan share_parent_note = 0 tidak boleh muncul
+        let _ = bk_update_parent_portal_sharing_on_conn(
+            conn,
+            s1,
+            Some("CATATAN_WALI_OPT_OUT"),
+            false,
+        )
+        .unwrap();
+        let preview_opt_out = bk_build_parent_portal_payload_preview_on_conn(conn, s1).unwrap();
+        let text_out = preview_opt_out.to_string();
+        for forbidden in [
+            "VERBATIM_KONSELING_RAHASIA",
+            "DIAGNOSIS_RAHASIA",
+            "GEJALA_RAHASIA",
+            "AKPD_JAWABAN_RAHASIA",
+            "SOSIOMETRI_RAHASIA",
+            "KONFERENSI_KASUS_RAHASIA",
+            "REFERRAL_PSIKIATER_RAHASIA",
+            "Kunjungan Rumah Opt-Out",
+            "VERBATIM_HV_RAHASIA",
+            "POIN_TERSEMBUNYI_OPT_OUT",
+            "CATATAN_INTERNAL_POIN",
+            "CATATAN_WALI_OPT_OUT",
+            "Siswa Aktif Dua",
+            "Alumni Lama",
+            "0811111",
+        ] {
+            assert!(
+                !text_out.contains(forbidden),
+                "Kebocoran Data Minimization: ditemukan '{forbidden}' di payload: {text_out}"
+            );
+        }
+        assert!(text_out.contains("Jadwal Kunjungan Rumah Resmi"));
+        assert!(text_out.contains("Juara Olimpiade Matematika"));
+        assert_eq!(preview_opt_out["attendance"]["summary"]["hadir"], 1);
+        assert!(preview_opt_out["sharedParentNote"].is_null());
+
+        // Aktifkan share_parent_note = true -> baru boleh muncul
+        let _ = bk_update_parent_portal_sharing_on_conn(
+            conn,
+            s1,
+            Some("Perkembangan belajar konsisten baik."),
+            true,
+        )
+        .unwrap();
+        let preview_opt_in = bk_build_parent_portal_payload_preview_on_conn(conn, s1).unwrap();
+        assert_eq!(
+            preview_opt_in["sharedParentNote"].as_str(),
+            Some("Perkembangan belajar konsisten baik.")
+        );
+
+        // 3. Kelulusan massal otomatis menonaktifkan parent_portal_access dalam transaksi atomik yang sama
+        let grad = promote_and_graduate_students_on_conn(
+            conn,
+            BulkPromotionInput {
+                plans: vec![ClassPromotionPlan {
+                    source_class: "XII-A".to_string(),
+                    action: "graduate".to_string(),
+                    target_class: None,
+                    target_grade_level: None,
+                    graduation_year: Some("2026".to_string()),
+                    excluded_student_ids: vec![s2],
+                }],
+                new_academic_year: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(grad.graduated_count, 1);
+        let (s1_active, s1_ver): (i64, i64) = conn
+            .query_row(
+                "SELECT is_active, token_version FROM parent_portal_access WHERE student_id = ?1;",
+                [s1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(s1_active, 0);
+        assert_eq!(s1_ver, 4);
+        let s2_active: i64 = conn
+            .query_row(
+                "SELECT is_active FROM parent_portal_access WHERE student_id = ?1;",
+                [s2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(s2_active, 1);
+    }
+
+    #[test]
+    fn rejects_c3_commands_when_locked_and_demo_seeder_includes_devices_and_portals() {
+        let locked = DbState::new();
+        assert!(bk_list_paired_devices(&locked).unwrap_err().contains("terkunci"));
+        assert!(bk_rename_paired_device(&locked, "d1".into(), "Nama".into()).unwrap_err().contains("terkunci"));
+        assert!(bk_revoke_paired_device(&locked, "d1".into()).unwrap_err().contains("terkunci"));
+        assert!(
+            bk_generate_parent_portal_access_batch(&locked, GenerateParentPortalBatchInput::default())
+                .unwrap_err()
+                .contains("terkunci")
+        );
+        assert!(bk_reset_parent_portal_access(&locked, 1).unwrap_err().contains("terkunci"));
+        assert!(bk_set_parent_portal_active(&locked, 1, false).unwrap_err().contains("terkunci"));
+        assert!(bk_update_parent_portal_sharing(&locked, 1, None, false).unwrap_err().contains("terkunci"));
+        assert!(bk_list_parent_portal_cards(&locked, None, None, None).unwrap_err().contains("terkunci"));
+        assert!(bk_build_parent_portal_payload_preview(&locked, 1).unwrap_err().contains("terkunci"));
+
+        let dir = TempDirGuard::new("c3_demo_seed");
+        let demo_state = DbState::new();
+        let lan_state = LanServerState::new();
+        let gdrive_state = crate::gdrive::GdriveState::new();
+        enter_demo_mode(&dir.0, &demo_state, &lan_state).unwrap();
+        assert!(demo_state.is_demo_mode());
+
+        let devices = bk_list_paired_devices(&demo_state).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().any(|d| d.role == "counselor"));
+        assert!(devices.iter().any(|d| d.role == "piket"));
+
+        let cards = bk_list_parent_portal_cards(&demo_state, None, None, None).unwrap();
+        let active_portals = cards.iter().filter(|c| c.portal_token.is_some()).count();
+        assert_eq!(active_portals, 3);
+
+        bk_rename_paired_device(&demo_state, devices[0].device_id.clone(), "Tablet Demo Renamed".into()).unwrap();
         if !demo_state.is_demo_mode() {
             gdrive_state.mark_dirty();
         }

@@ -28,19 +28,31 @@ mod commands {
         AttendancePointsSummaryFilter, BehaviorPointRow, BkCaseDocument, BkClassAssignment,
         BkCounselor, BkEvaluationEntry, BkJournalEntry, BulkPromotionInput, BulkPromotionResult,
         ClassAssignmentMatrixRow, CreateSociometrySessionV2Input, DapodikStudentUpsertRow,
-        DapodikUpsertResult, ListAttendanceFilter, ListBehaviorPointsFilter, MarkRplRealizedInput,
-        PrincipalDashboardFilter, PrincipalDashboardSummary, SaveAlumniTracerInput,
-        SaveBkCaseDocumentInput, SaveBkCaseDocumentResult, SaveBkCounselorInput,
-        SaveBkEvaluationInput, SaveSchoolLetterheadInput, SaveSociometryChoicesV2Input,
-        SaveSpjDocumentInput, ServiceActivityReport, SociometryAnalysisResult, SpjDocument,
-        StudentQrCard, assign_class_counselor, bk_add_behavior_point as bk_add_behavior_point_svc,
+        DapodikUpsertResult, GenerateParentPortalBatchInput, GenerateParentPortalBatchResult,
+        ListAttendanceFilter, ListBehaviorPointsFilter, MarkRplRealizedInput, PairedDeviceRow,
+        ParentPortalCard, PrincipalDashboardFilter, PrincipalDashboardSummary,
+        SaveAlumniTracerInput, SaveBkCaseDocumentInput, SaveBkCaseDocumentResult,
+        SaveBkCounselorInput, SaveBkEvaluationInput, SaveSchoolLetterheadInput,
+        SaveSociometryChoicesV2Input, SaveSpjDocumentInput, ServiceActivityReport,
+        SociometryAnalysisResult, SpjDocument, StudentQrCard, assign_class_counselor,
+        bk_add_behavior_point as bk_add_behavior_point_svc,
+        bk_build_parent_portal_payload_preview as bk_build_parent_portal_payload_preview_svc,
         bk_delete_attendance as bk_delete_attendance_svc,
         bk_delete_behavior_point as bk_delete_behavior_point_svc,
+        bk_generate_parent_portal_access_batch as bk_generate_parent_portal_access_batch_svc,
         bk_get_attendance_points_summary as bk_get_attendance_points_summary_svc,
         bk_list_attendance as bk_list_attendance_svc,
         bk_list_behavior_points as bk_list_behavior_points_svc,
+        bk_list_paired_devices as bk_list_paired_devices_svc,
+        bk_list_parent_portal_cards as bk_list_parent_portal_cards_svc,
         bk_list_student_qr_cards as bk_list_student_qr_cards_svc,
-        bk_record_attendance as bk_record_attendance_svc, create_sociometry_session_v2,
+        bk_record_attendance as bk_record_attendance_svc,
+        bk_rename_paired_device as bk_rename_paired_device_svc,
+        bk_reset_parent_portal_access as bk_reset_parent_portal_access_svc,
+        bk_revoke_paired_device as bk_revoke_paired_device_svc,
+        bk_set_parent_portal_active as bk_set_parent_portal_active_svc,
+        bk_update_parent_portal_sharing as bk_update_parent_portal_sharing_svc,
+        create_sociometry_session_v2,
         delete_bk_case_document, delete_spj_document, enter_demo_mode, exit_demo_mode,
         get_alumni_tracer_summary, get_class_assignment_matrix, get_principal_dashboard_summary,
         get_service_activity_report, get_sociometry_analysis, list_alumni_tracer,
@@ -1122,6 +1134,116 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn bk_list_paired_devices(state: State<'_, DbState>) -> Result<Vec<PairedDeviceRow>, String> {
+        bk_list_paired_devices_svc(&state)
+    }
+
+    #[tauri::command]
+    pub fn bk_rename_paired_device(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        device_id: String,
+        device_name: String,
+    ) -> Result<(), String> {
+        bk_rename_paired_device_svc(&state, device_id, device_name)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn bk_revoke_paired_device(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        device_id: String,
+    ) -> Result<(), String> {
+        bk_revoke_paired_device_svc(&state, device_id)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn bk_generate_parent_portal_access_batch(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: Option<GenerateParentPortalBatchInput>,
+    ) -> Result<GenerateParentPortalBatchResult, String> {
+        let res = bk_generate_parent_portal_access_batch_svc(&state, input.unwrap_or_default())?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn bk_reset_parent_portal_access(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        student_id: i64,
+    ) -> Result<ParentPortalCard, String> {
+        let res = bk_reset_parent_portal_access_svc(&state, student_id)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn bk_set_parent_portal_active(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        student_id: i64,
+        is_active: bool,
+    ) -> Result<ParentPortalCard, String> {
+        let res = bk_set_parent_portal_active_svc(&state, student_id, is_active)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn bk_update_parent_portal_sharing(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        student_id: i64,
+        shared_parent_note: Option<String>,
+        share_parent_note: bool,
+    ) -> Result<ParentPortalCard, String> {
+        let res = bk_update_parent_portal_sharing_svc(
+            &state,
+            student_id,
+            shared_parent_note,
+            share_parent_note,
+        )?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn bk_list_parent_portal_cards(
+        state: State<'_, DbState>,
+        class_name: Option<String>,
+        academic_year: Option<String>,
+        counselor_id: Option<String>,
+    ) -> Result<Vec<ParentPortalCard>, String> {
+        bk_list_parent_portal_cards_svc(&state, class_name, academic_year, counselor_id)
+    }
+
+    #[tauri::command]
+    pub fn bk_build_parent_portal_payload_preview(
+        state: State<'_, DbState>,
+        student_id: i64,
+    ) -> Result<serde_json::Value, String> {
+        bk_build_parent_portal_payload_preview_svc(&state, student_id)
+    }
+
+    #[tauri::command]
     pub fn students_promote_and_graduate(
         state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
@@ -1461,6 +1583,15 @@ pub fn run() {
             commands::bk_delete_behavior_point,
             commands::bk_get_attendance_points_summary,
             commands::bk_list_student_qr_cards,
+            commands::bk_list_paired_devices,
+            commands::bk_rename_paired_device,
+            commands::bk_revoke_paired_device,
+            commands::bk_generate_parent_portal_access_batch,
+            commands::bk_reset_parent_portal_access,
+            commands::bk_set_parent_portal_active,
+            commands::bk_update_parent_portal_sharing,
+            commands::bk_list_parent_portal_cards,
+            commands::bk_build_parent_portal_payload_preview,
             commands::students_promote_and_graduate,
             commands::students_upsert_dapodik,
             commands::calendar_list_unified_events,

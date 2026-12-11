@@ -21,8 +21,15 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::backup::{format_utc_iso, now_unix_secs};
+use crate::bk_admin::{
+    AddBehaviorPointInput, AttendanceEntryInput, ListAttendanceFilter, ListBehaviorPointsFilter,
+    bk_add_behavior_point_on_conn, bk_list_attendance_on_conn, bk_list_behavior_points_on_conn,
+    bk_record_attendance_on_conn, counselor_assigned_class_keys, normalize_class_key,
+};
 use crate::calendar::shift_ymd_days;
-use crate::db::DbState;
+use crate::db::{
+    DbState, constant_time_eq_bytes, generate_uuid_v4, now_utc_iso, sha256_hex_str,
+};
 use crate::local_ai::ensure_db_unlocked;
 
 const STUDENT_PORTAL_HTML: &str = include_str!("student_portal.html");
@@ -115,6 +122,10 @@ pub struct StartLanSessionInput {
     pub vak_recommendations: HashMap<String, String>,
     #[serde(default)]
     pub riasec_career_map: HashMap<String, RiasecCareerInfo>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub counselor_id: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -141,6 +152,8 @@ pub struct LanSessionStatus {
     pub pairing_code: String,
     pub session_token: String,
     pub device_name: String,
+    pub target_role: String,
+    pub counselor_id: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -248,6 +261,8 @@ struct RunningServer {
     pairing_code: String,
     session_token: String,
     device_name: String,
+    target_role: String,
+    counselor_id: Option<String>,
     session_meta: StartLanSessionInput,
     ips: Vec<LanIpOption>,
     stop_flag: Arc<AtomicBool>,
@@ -287,6 +302,8 @@ impl RunningServer {
             pairing_code: self.pairing_code.clone(),
             session_token: self.session_token.clone(),
             device_name: self.device_name.clone(),
+            target_role: self.target_role.clone(),
+            counselor_id: self.counselor_id.clone(),
         }
     }
 }
@@ -327,6 +344,8 @@ impl LanServerState {
             pairing_code: String::new(),
             session_token: String::new(),
             device_name: resolve_device_name(),
+            target_role: String::new(),
+            counselor_id: None,
         })
     }
 
@@ -1096,6 +1115,14 @@ fn entity_since_matches(updated_at: &str, fallback_date: &str, since: &str) -> b
 }
 
 fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDeltaPayload, String> {
+    extract_sync_delta_from_conn_scoped(conn, since, None)
+}
+
+fn extract_sync_delta_from_conn_scoped(
+    conn: &Connection,
+    since: &str,
+    allowed_classes: Option<&HashSet<String>>,
+) -> Result<SyncDeltaPayload, String> {
     let mut id_to_dto: HashMap<i64, SyncStudentDto> = HashMap::new();
     let mut id_to_key: HashMap<i64, String> = HashMap::new();
     let mut selected_students: HashMap<String, SyncStudentDto> = HashMap::new();
@@ -1141,6 +1168,11 @@ fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDe
 
         for row in rows {
             let (id, dto) = row.map_err(|_| "Gagal membaca data siswa.".to_string())?;
+            if let Some(allowed) = allowed_classes
+                && !allowed.contains(&normalize_class_key(&dto.class_name))
+            {
+                continue;
+            }
             let skey = sync_student_key(
                 &dto.nisn,
                 &dto.nis,
@@ -1385,6 +1417,11 @@ fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDe
             if !entity_since_matches(&updated_at, &issue_date, since) {
                 continue;
             }
+            if allowed_classes.is_some()
+                && !sid_opt.is_some_and(|sid| id_to_key.contains_key(&sid))
+            {
+                continue;
+            }
             let skey = sid_opt.and_then(|sid| {
                 include_student(sid, &mut selected_students);
                 id_to_key.get(&sid).cloned()
@@ -1445,6 +1482,11 @@ fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDe
         for row in rows {
             let (ay, cls, cq, mc, wm, ne, nc, mn, choices_raw, created_at) =
                 row.map_err(|_| "Gagal membaca baris sosiometri.".to_string())?;
+            if let Some(allowed) = allowed_classes
+                && !allowed.contains(&normalize_class_key(&cls))
+            {
+                continue;
+            }
             if !sync_ts_matches(&created_at, since, false) {
                 continue;
             }
@@ -1525,6 +1567,11 @@ fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDe
             .map_err(|_| "Gagal memuat kotak masalah.".to_string())?;
         for row in rows {
             let item = row.map_err(|_| "Gagal membaca baris kotak masalah.".to_string())?;
+            if let Some(allowed) = allowed_classes
+                && !allowed.contains(&normalize_class_key(&item.class_name))
+            {
+                continue;
+            }
             let stamp = if item.reported_at.trim().is_empty() {
                 &item.created_at
             } else {
@@ -1561,6 +1608,11 @@ fn extract_sync_delta_from_conn(conn: &Connection, since: &str) -> Result<SyncDe
             let (visit_date, visitor_name, visitor_role, sid_opt, purpose, follow_up, updated_at) =
                 row.map_err(|_| "Gagal membaca baris buku tamu.".to_string())?;
             if !entity_since_matches(&updated_at, &visit_date, since) {
+                continue;
+            }
+            if allowed_classes.is_some()
+                && !sid_opt.is_some_and(|sid| id_to_key.contains_key(&sid))
+            {
                 continue;
             }
             let related_student_key = sid_opt.and_then(|sid| {
@@ -2337,6 +2389,8 @@ pub struct SyncAuthState {
     failed_attempts: Mutex<usize>,
 }
 
+type DecryptedAuthTuple = (PublicKey, Zeroizing<Vec<u8>>);
+
 impl SyncAuthState {
     pub fn new(pairing_code: &str) -> Result<Self, String> {
         let clean = normalize_pairing_code_6(pairing_code)?;
@@ -2350,30 +2404,26 @@ impl SyncAuthState {
         self.failed_attempts.lock().map(|g| *g).unwrap_or(MAX_SYNC_FAILED_ATTEMPTS)
     }
 
-    pub fn exchange(
+    fn decrypt_authenticated_envelope(
         &self,
         body: &[u8],
         server_sk: &StaticSecret,
         server_pk: &PublicKey,
-        conn_arc: &Mutex<Option<Connection>>,
         stop_flag: &AtomicBool,
-    ) -> (u16, Result<(usize, SyncResponseEnvelope), String>, bool) {
-        let mut attempts = match self.failed_attempts.lock() {
-            Ok(g) => g,
-            Err(_) => {
-                return (
-                    500,
-                    Err("Kunci autentikasi sinkronisasi sedang sibuk.".to_string()),
-                    false,
-                );
-            }
-        };
-        if stop_flag.load(Ordering::SeqCst) || *attempts >= MAX_SYNC_FAILED_ATTEMPTS {
-            return (
-                403,
-                Err("Sesi berbagi Wi-Fi telah dihentikan karena batas percobaan kode salah terlampaui.".to_string()),
+    ) -> Result<DecryptedAuthTuple, (u16, String, bool)> {
+        let mut attempts = self.failed_attempts.lock().map_err(|_| {
+            (
+                500u16,
+                "Kunci autentikasi sinkronisasi sedang sibuk.".to_string(),
                 false,
-            );
+            )
+        })?;
+        if stop_flag.load(Ordering::SeqCst) || *attempts >= MAX_SYNC_FAILED_ATTEMPTS {
+            return Err((
+                403,
+                "Sesi berbagi Wi-Fi telah dihentikan karena batas percobaan kode salah terlampaui.".to_string(),
+                false,
+            ));
         }
 
         let auth_result = (|| -> Result<(PublicKey, Zeroizing<Vec<u8>>), String> {
@@ -2406,32 +2456,221 @@ impl SyncAuthState {
             Ok((client_pk, plaintext))
         })();
 
-        let (client_pk, plaintext) = match auth_result {
+        match auth_result {
             Ok(ok) => {
                 *attempts = 0;
-                drop(attempts);
-                ok
+                Ok(ok)
             }
             Err(_) => {
                 *attempts += 1;
                 let cur = *attempts;
                 if cur >= MAX_SYNC_FAILED_ATTEMPTS {
                     stop_flag.store(true, Ordering::SeqCst);
-                    return (
+                    Err((
                         401,
-                        Err("Batas 5 kali percobaan kode pasangan salah terlampaui. Sesi berbagi Wi-Fi dihentikan otomatis.".to_string()),
+                        "Batas 5 kali percobaan kode pasangan salah terlampaui. Sesi berbagi Wi-Fi dihentikan otomatis.".to_string(),
                         true,
-                    );
+                    ))
+                } else {
+                    Err((
+                        401,
+                        format!(
+                            "Kode pasangan 6 digit tidak valid atau verifikasi gagal (percobaan {cur}/{MAX_SYNC_FAILED_ATTEMPTS})."
+                        ),
+                        false,
+                    ))
                 }
+            }
+        }
+    }
+
+    fn encrypt_response_bytes(
+        &self,
+        client_pk: &PublicKey,
+        server_sk: &StaticSecret,
+        server_pk: &PublicKey,
+        plain_bytes: &[u8],
+    ) -> Result<SyncResponseEnvelope, String> {
+        let mut resp_nonce = [0u8; 12];
+        getrandom::fill(&mut resp_nonce)
+            .map_err(|_| "Gagal menghasilkan nonce respons sinkronisasi.".to_string())?;
+        let aad = make_aead_aad(client_pk.as_bytes(), server_pk.as_bytes());
+        let ct = aead_with_shared(
+            server_sk,
+            client_pk,
+            &SharedAeadParams {
+                aad: &aad,
+                nonce: &resp_nonce,
+                hkdf_info: SYNC_RESP_HKDF_INFO,
+                psk: Some(self.pairing_code.as_bytes()),
+            },
+            plain_bytes,
+            true,
+        )?;
+        Ok(SyncResponseEnvelope {
+            ok: true,
+            nonce: URL_SAFE_NO_PAD.encode(resp_nonce),
+            ciphertext: URL_SAFE_NO_PAD.encode(&*ct),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pair_device(
+        &self,
+        body: &[u8],
+        server_sk: &StaticSecret,
+        server_pk: &PublicKey,
+        conn_arc: &Mutex<Option<Connection>>,
+        stop_flag: &AtomicBool,
+        target_role: &str,
+        target_counselor_id: Option<&str>,
+        school_name: &str,
+    ) -> (u16, Result<(String, String, SyncResponseEnvelope), String>, bool) {
+        let (client_pk, plaintext) =
+            match self.decrypt_authenticated_envelope(body, server_sk, server_pk, stop_flag) {
+                Ok(ok) => ok,
+                Err((status, msg, stopped)) => return (status, Err(msg), stopped),
+            };
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PairRequestPayload {
+            #[serde(default)]
+            device_name: String,
+            #[serde(default)]
+            device_type: String,
+        }
+
+        let req_payload: PairRequestPayload = serde_json::from_slice(&plaintext).unwrap_or(PairRequestPayload {
+            device_name: String::new(),
+            device_type: String::new(),
+        });
+        let device_name = if req_payload.device_name.trim().is_empty() {
+            "Perangkat LAN".to_string()
+        } else {
+            req_payload.device_name.trim().to_string()
+        };
+        let device_type = match req_payload.device_type.trim().to_ascii_lowercase().as_str() {
+            "" | "mobile" => "mobile",
+            "desktop" => "desktop",
+            other => {
                 return (
-                    401,
-                    Err(format!(
-                        "Kode pasangan 6 digit tidak valid atau verifikasi gagal (percobaan {cur}/{MAX_SYNC_FAILED_ATTEMPTS})."
-                    )),
+                    400,
+                    Err(format!("Tipe perangkat tidak valid: '{other}'. Gunakan 'desktop' atau 'mobile'.")),
                     false,
                 );
             }
         };
+
+        let device_id = match generate_uuid_v4() {
+            Ok(id) => id,
+            Err(m) => return (500, Err(m), false),
+        };
+        let mut secret_raw = [0u8; 24];
+        if getrandom::fill(&mut secret_raw).is_err() {
+            return (
+                500,
+                Err("Gagal membuat rahasia perangkat acak.".to_string()),
+                false,
+            );
+        }
+        let device_secret = Zeroizing::new(URL_SAFE_NO_PAD.encode(secret_raw));
+        let device_secret_hash = sha256_hex_str(&device_secret);
+        let now = now_utc_iso();
+
+        {
+            let guard = match conn_arc.lock() {
+                Ok(g) => g,
+                Err(_) => return (500, Err("Kunci database sedang sibuk.".to_string()), false),
+            };
+            let Some(conn) = guard.as_ref() else {
+                return (503, Err("Brankas database sedang terkunci.".to_string()), false);
+            };
+            let (norm_role, norm_cid) = match normalize_device_role_and_counselor(
+                Some(conn),
+                Some(target_role),
+                target_counselor_id,
+            ) {
+                Ok(v) => v,
+                Err(m) => return (400, Err(m), false),
+            };
+            if let Err(err) = conn.execute(
+                "INSERT INTO paired_devices (
+                    device_id, device_name, device_type, role, counselor_id,
+                    device_secret_hash, is_revoked, last_sync_at, created_at, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $7, $7);",
+                params![
+                    device_id,
+                    device_name,
+                    device_type,
+                    norm_role,
+                    norm_cid,
+                    device_secret_hash,
+                    now
+                ],
+            ) {
+                return (
+                    500,
+                    Err(format!("Gagal menyimpan perangkat berpasangan: {err}")),
+                    false,
+                );
+            }
+        }
+
+        let resp_json = match serde_json::to_vec(&json!({
+            "ok": true,
+            "deviceId": device_id,
+            "deviceSecret": &*device_secret,
+            "deviceName": device_name,
+            "deviceType": device_type,
+            "role": target_role,
+            "counselorId": target_counselor_id,
+            "schoolName": school_name,
+        })) {
+            Ok(b) => Zeroizing::new(b),
+            Err(_) => {
+                return (
+                    500,
+                    Err("Gagal menyusun respons pairing perangkat.".to_string()),
+                    false,
+                );
+            }
+        };
+
+        match self.encrypt_response_bytes(&client_pk, server_sk, server_pk, &resp_json) {
+            Ok(env) => (200, Ok((device_id, device_name, env)), false),
+            Err(m) => (500, Err(m), false),
+        }
+    }
+
+    pub fn exchange(
+        &self,
+        body: &[u8],
+        server_sk: &StaticSecret,
+        server_pk: &PublicKey,
+        conn_arc: &Mutex<Option<Connection>>,
+        stop_flag: &AtomicBool,
+    ) -> (u16, Result<(usize, SyncResponseEnvelope), String>, bool) {
+        self.exchange_with_device_ctx(body, server_sk, server_pk, conn_arc, stop_flag, None, "coordinator", None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn exchange_with_device_ctx(
+        &self,
+        body: &[u8],
+        server_sk: &StaticSecret,
+        server_pk: &PublicKey,
+        conn_arc: &Mutex<Option<Connection>>,
+        stop_flag: &AtomicBool,
+        header_creds: Option<(&str, &str)>,
+        session_role: &str,
+        session_counselor_id: Option<&str>,
+    ) -> (u16, Result<(usize, SyncResponseEnvelope), String>, bool) {
+        let (client_pk, plaintext) =
+            match self.decrypt_authenticated_envelope(body, server_sk, server_pk, stop_flag) {
+                Ok(ok) => ok,
+                Err((status, msg, stopped)) => return (status, Err(msg), stopped),
+            };
 
         let incoming: SyncDeltaPayload = match serde_json::from_slice(&plaintext) {
             Ok(v) => v,
@@ -2446,8 +2685,68 @@ impl SyncAuthState {
             let Some(conn) = guard.as_ref() else {
                 return (503, Err("Brankas database sedang terkunci.".to_string()), false);
             };
+
+            let paired_dev = match resolve_exchange_device(conn, header_creds, &incoming.device_id) {
+                Ok(v) => v,
+                Err((code, msg)) => return (code, Err(msg), false),
+            };
+
+            let (effective_role, effective_cid) = if let Some(ref dev) = paired_dev {
+                (dev.role.as_str(), dev.counselor_id.as_deref())
+            } else {
+                (session_role, session_counselor_id)
+            };
+
+            if effective_role == "piket" {
+                return (
+                    403,
+                    Err("Peran 'piket' hanya diizinkan mengakses daftar siswa minimal, absensi, dan poin perilaku.".to_string()),
+                    false,
+                );
+            }
+
+            let allowed_classes = if effective_role == "counselor" {
+                match counselor_assigned_class_keys(conn, effective_cid, None) {
+                    Ok(keys) => keys,
+                    Err(m) => return (500, Err(m), false),
+                }
+            } else {
+                None
+            };
+
+            if let Some(ref allowed) = allowed_classes {
+                for st in &incoming.students {
+                    if !allowed.contains(&normalize_class_key(&st.class_name)) {
+                        return (
+                            403,
+                            Err(format!(
+                                "Akses ditolak: rombel '{}' berada di luar cakupan Guru BK ini.",
+                                st.class_name
+                            )),
+                            false,
+                        );
+                    }
+                }
+                for soc in &incoming.sociometry_sessions {
+                    if !allowed.contains(&normalize_class_key(&soc.class_name)) {
+                        return (
+                            403,
+                            Err(format!(
+                                "Akses ditolak: sosiometri rombel '{}' berada di luar cakupan Guru BK ini.",
+                                soc.class_name
+                            )),
+                            false,
+                        );
+                    }
+                }
+            }
+
             // Ekstrak delta host sebelum menggabungkan delta peer agar data peer tidak memantul balik.
-            let host_delta = match extract_sync_delta_from_conn(conn, &incoming.since) {
+            let host_delta = match extract_sync_delta_from_conn_scoped(
+                conn,
+                &incoming.since,
+                allowed_classes.as_ref(),
+            ) {
                 Ok(d) => d,
                 Err(m) => return (500, Err(m), false),
             };
@@ -2455,6 +2754,13 @@ impl SyncAuthState {
                 Ok(stats) => stats.total_changed(),
                 Err(m) => return (400, Err(m), false),
             };
+            if let Some(ref dev) = paired_dev {
+                let now = now_utc_iso();
+                let _ = conn.execute(
+                    "UPDATE paired_devices SET last_sync_at = $1, updated_at = $1 WHERE device_id = $2;",
+                    params![now, dev.device_id],
+                );
+            }
             let json_bytes = match serde_json::to_vec(&host_delta) {
                 Ok(b) => Zeroizing::new(b),
                 Err(_) => {
@@ -2468,43 +2774,10 @@ impl SyncAuthState {
             (merged, json_bytes)
         };
 
-        let mut resp_nonce = [0u8; 12];
-        if getrandom::fill(&mut resp_nonce).is_err() {
-            return (
-                500,
-                Err("Gagal menghasilkan nonce respons sinkronisasi.".to_string()),
-                false,
-            );
+        match self.encrypt_response_bytes(&client_pk, server_sk, server_pk, &host_delta_json) {
+            Ok(env) => (200, Ok((merged_count, env)), false),
+            Err(m) => (500, Err(m), false),
         }
-        let aad = make_aead_aad(client_pk.as_bytes(), server_pk.as_bytes());
-        let ct = match aead_with_shared(
-            server_sk,
-            &client_pk,
-            &SharedAeadParams {
-                aad: &aad,
-                nonce: &resp_nonce,
-                hkdf_info: SYNC_RESP_HKDF_INFO,
-                psk: Some(self.pairing_code.as_bytes()),
-            },
-            &host_delta_json,
-            true,
-        ) {
-            Ok(c) => c,
-            Err(m) => return (500, Err(m), false),
-        };
-
-        (
-            200,
-            Ok((
-                merged_count,
-                SyncResponseEnvelope {
-                    ok: true,
-                    nonce: URL_SAFE_NO_PAD.encode(resp_nonce),
-                    ciphertext: URL_SAFE_NO_PAD.encode(&*ct),
-                },
-            )),
-            false,
-        )
     }
 }
 
@@ -3335,15 +3608,200 @@ fn generate_session_token() -> Result<String, String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+#[derive(Clone, Debug)]
+struct AuthenticatedDevice {
+    device_id: String,
+    role: String,
+    counselor_id: Option<String>,
+}
+
+pub fn normalize_device_role_and_counselor(
+    conn: Option<&Connection>,
+    role: Option<&str>,
+    counselor_id: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let norm_role = role
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "coordinator".to_string());
+    match norm_role.as_str() {
+        "coordinator" => {
+            let cid = counselor_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            Ok(("coordinator".to_string(), cid))
+        }
+        "piket" => Ok(("piket".to_string(), None)),
+        "counselor" => {
+            let cid = counselor_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "counselorId wajib diisi untuk peran perangkat 'counselor'.".to_string())?;
+            if let Some(c) = conn {
+                let exists: bool = c
+                    .query_row(
+                        "SELECT COUNT(*) > 0 FROM bk_counselors WHERE id = $1 AND deleted_at IS NULL;",
+                        [cid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if !exists {
+                    return Err(format!("Guru BK dengan ID '{cid}' tidak ditemukan."));
+                }
+            }
+            Ok(("counselor".to_string(), Some(cid.to_string())))
+        }
+        other => Err(format!(
+            "Peran perangkat LAN tidak valid: '{other}'. Gunakan 'coordinator', 'counselor', atau 'piket'."
+        )),
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+}
+
+fn header_value<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str().trim())
+        .filter(|v| !v.is_empty())
+}
+
+fn verify_paired_device_creds(
+    conn: &Connection,
+    device_id: &str,
+    device_secret: &str,
+) -> Result<AuthenticatedDevice, (u16, String)> {
+    let row: Option<(String, Option<String>, String, i64)> = conn
+        .query_row(
+            "SELECT role, counselor_id, device_secret_hash, is_revoked
+             FROM paired_devices
+             WHERE device_id = $1;",
+            [device_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .ok();
+    let Some((role, counselor_id, secret_hash, is_revoked)) = row else {
+        return Err((401, "Perangkat belum terdaftar atau tidak dikenal.".to_string()));
+    };
+    if is_revoked != 0 {
+        return Err((403, "Akses perangkat ini telah dicabut (revoked).".to_string()));
     }
-    diff == 0
+    let incoming_hash = sha256_hex_str(device_secret);
+    if !constant_time_eq_bytes(incoming_hash.as_bytes(), secret_hash.as_bytes()) {
+        return Err((401, "Kunci rahasia perangkat tidak cocok.".to_string()));
+    }
+    Ok(AuthenticatedDevice {
+        device_id: device_id.to_string(),
+        role,
+        counselor_id,
+    })
+}
+
+fn authenticate_paired_device(
+    req: &Request,
+    conn: &Connection,
+) -> Result<AuthenticatedDevice, (u16, String)> {
+    let Some(device_id) = header_value(req, "X-Device-Id") else {
+        return Err((
+            401,
+            "Header autentikasi perangkat X-Device-Id wajib disertakan.".to_string(),
+        ));
+    };
+    let Some(device_secret) = header_value(req, "X-Device-Secret") else {
+        return Err((
+            401,
+            "Header autentikasi perangkat X-Device-Secret wajib disertakan.".to_string(),
+        ));
+    };
+    verify_paired_device_creds(conn, device_id, device_secret)
+}
+
+fn resolve_exchange_device(
+    conn: &Connection,
+    header_creds: Option<(&str, &str)>,
+    incoming_device_id: &str,
+) -> Result<Option<AuthenticatedDevice>, (u16, String)> {
+    if let Some((did, sec)) = header_creds {
+        return verify_paired_device_creds(conn, did, sec).map(Some);
+    }
+    let clean_id = incoming_device_id.trim();
+    if clean_id.is_empty() {
+        return Ok(None);
+    }
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT is_revoked FROM paired_devices WHERE device_id = $1;",
+            [clean_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(is_revoked) = existing {
+        if is_revoked != 0 {
+            return Err((403, "Akses perangkat ini telah dicabut (revoked).".to_string()));
+        }
+        return Err((
+            401,
+            "Perangkat terdaftar wajib menyertakan header X-Device-Id dan X-Device-Secret."
+                .to_string(),
+        ));
+    }
+    Ok(None)
+}
+
+fn read_bounded_body(req: &mut Request, max_bytes: usize) -> Result<Vec<u8>, (u16, String)> {
+    let mut body = Vec::new();
+    req.as_reader()
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| (400u16, "Gagal membaca isi permintaan.".to_string()))?;
+    if body.len() > max_bytes {
+        return Err((413u16, "Ukuran payload melebihi batas maksimum.".to_string()));
+    }
+    Ok(body)
+}
+
+fn touch_device_last_sync(conn: &Connection, device_id: &str) {
+    let now = now_utc_iso();
+    let _ = conn.execute(
+        "UPDATE paired_devices SET last_sync_at = $1, updated_at = $1 WHERE device_id = $2;",
+        params![now, device_id],
+    );
+}
+
+fn ensure_student_in_allowed_classes(
+    conn: &Connection,
+    student_id: Option<i64>,
+    student_uuid: Option<&str>,
+    allowed_classes: &HashSet<String>,
+) -> Result<(), (u16, String)> {
+    let clean_uuid = student_uuid.map(str::trim).filter(|s| !s.is_empty());
+    let cls: Option<String> = if let Some(uuid) = clean_uuid {
+        conn.query_row(
+            "SELECT class_name FROM students WHERE sync_uuid = $1 AND deleted_at IS NULL LIMIT 1;",
+            [uuid],
+            |r| r.get(0),
+        )
+        .ok()
+    } else if let Some(sid) = student_id.filter(|&id| id > 0) {
+        conn.query_row(
+            "SELECT class_name FROM students WHERE id = $1 AND deleted_at IS NULL LIMIT 1;",
+            [sid],
+            |r| r.get(0),
+        )
+        .ok()
+    } else {
+        None
+    };
+    if let Some(class_name) = cls
+        && !allowed_classes.contains(&normalize_class_key(&class_name))
+    {
+        return Err((
+            403,
+            format!("Akses ditolak: siswa kelas '{class_name}' di luar rombel asuh Anda."),
+        ));
+    }
+    Ok(())
 }
 
 fn extract_request_session_token(req: &Request) -> Option<String> {
@@ -3380,6 +3838,8 @@ struct LanRequestCtx {
     server_sk: StaticSecret,
     server_pk: PublicKey,
     session: StartLanSessionInput,
+    target_role: String,
+    target_counselor_id: Option<String>,
     conn_arc: Arc<Mutex<Option<Connection>>>,
     submission_count: Arc<AtomicUsize>,
     sync_auth: Option<Arc<SyncAuthState>>,
@@ -3388,6 +3848,274 @@ struct LanRequestCtx {
     server: Arc<Server>,
     on_submit: Option<SubmitCallback>,
     on_stop: Option<StopCallback>,
+}
+
+fn with_authenticated_device<F>(mut req: Request, ctx: &LanRequestCtx, f: F)
+where
+    F: FnOnce(&mut Request, &Connection, AuthenticatedDevice) -> (u16, JsonValue),
+{
+    if ctx.session.assessment_type != "SYNC" {
+        let _ = req.respond(build_json_response(
+            403,
+            &json!({ "ok": false, "error": "Server LAN tidak sedang dalam mode sinkronisasi perangkat." }),
+        ));
+        return;
+    }
+    let guard = match ctx.conn_arc.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            let _ = req.respond(build_json_response(
+                500,
+                &json!({ "ok": false, "error": "Database sedang tidak tersedia." }),
+            ));
+            return;
+        }
+    };
+    let Some(conn) = guard.as_ref() else {
+        let _ = req.respond(build_json_response(
+            503,
+            &json!({ "ok": false, "error": "Brankas database sedang terkunci." }),
+        ));
+        return;
+    };
+    let dev = match authenticate_paired_device(&req, conn) {
+        Ok(d) => d,
+        Err((code, msg)) => {
+            let _ = req.respond(build_json_response(code, &json!({ "ok": false, "error": msg })));
+            return;
+        }
+    };
+    let (status, payload) = f(&mut req, conn, dev);
+    let _ = req.respond(build_json_response(status, &payload));
+}
+
+fn handle_sensitive_bk_device_get(
+    conn: &Connection,
+    dev: &AuthenticatedDevice,
+    endpoint_kind: &str,
+) -> (u16, JsonValue) {
+    if dev.role == "piket" {
+        return (
+            403,
+            json!({
+                "ok": false,
+                "error": "Akses ditolak (403): peran 'piket' tidak diizinkan mengakses data konseling, jurnal, dokumen kasus, asesmen, atau sosiometri."
+            }),
+        );
+    }
+    let allowed_classes = if dev.role == "counselor" {
+        match counselor_assigned_class_keys(conn, dev.counselor_id.as_deref(), None) {
+            Ok(keys) => keys,
+            Err(m) => return (500, json!({ "ok": false, "error": m })),
+        }
+    } else {
+        None
+    };
+
+    let in_scope = |class_name: &str| -> bool {
+        allowed_classes
+            .as_ref()
+            .is_none_or(|keys| keys.contains(&normalize_class_key(class_name)))
+    };
+
+    let items: Result<Vec<JsonValue>, String> = match endpoint_kind {
+        "counseling" => (|| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.id, c.student_id, COALESCE(s.sync_uuid, ''), s.full_name, s.class_name,
+                            c.session_date, c.session_number, c.service_type, c.summary, c.updated_at
+                     FROM counseling_records c
+                     JOIN students s ON s.id = c.student_id
+                     WHERE s.deleted_at IS NULL
+                     ORDER BY c.session_date DESC, c.id DESC;",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(4)?,
+                        json!({
+                            "id": r.get::<_, i64>(0)?,
+                            "studentId": r.get::<_, i64>(1)?,
+                            "studentUuid": r.get::<_, String>(2)?,
+                            "studentName": r.get::<_, String>(3)?,
+                            "className": r.get::<_, String>(4)?,
+                            "sessionDate": r.get::<_, String>(5)?,
+                            "sessionNumber": r.get::<_, i64>(6)?,
+                            "serviceType": r.get::<_, String>(7)?,
+                            "summary": r.get::<_, String>(8)?,
+                            "updatedAt": r.get::<_, String>(9)?,
+                        }),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(rows
+                .filter_map(Result::ok)
+                .filter(|(cls, _)| in_scope(cls))
+                .map(|(_, val)| val)
+                .collect())
+        })(),
+        "journals" => (|| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, tanggal, bidang_layanan, komponen_layanan, jenis_kegiatan,
+                            sasaran, uraian_kegiatan, counselor_id, updated_at
+                     FROM bk_journals
+                     WHERE deleted_at IS NULL
+                     ORDER BY tanggal DESC, id DESC;",
+                )
+                .map_err(|e| e.to_string())?;
+            let cid_filter = dev.counselor_id.as_deref();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(7)?,
+                        json!({
+                            "id": r.get::<_, i64>(0)?,
+                            "tanggal": r.get::<_, String>(1)?,
+                            "bidangLayanan": r.get::<_, String>(2)?,
+                            "komponenLayanan": r.get::<_, String>(3)?,
+                            "jenisKegiatan": r.get::<_, String>(4)?,
+                            "sasaran": r.get::<_, String>(5)?,
+                            "uraianKegiatan": r.get::<_, String>(6)?,
+                            "counselorId": r.get::<_, Option<String>>(7)?,
+                            "updatedAt": r.get::<_, String>(8)?,
+                        }),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(rows
+                .filter_map(Result::ok)
+                .filter(|(sasaran, row_cid, _)| {
+                    if dev.role != "counselor" {
+                        return true;
+                    }
+                    row_cid.as_deref() == cid_filter || in_scope(sasaran)
+                })
+                .map(|(_, _, val)| val)
+                .collect())
+        })(),
+        "case_documents" => (|| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT d.id, d.doc_type, d.document_number, d.student_id, COALESCE(s.class_name, ''),
+                            d.event_date, d.summary, d.counselor_id, d.share_with_parent, d.updated_at
+                     FROM bk_case_documents d
+                     LEFT JOIN students s ON s.id = d.student_id
+                     WHERE d.deleted_at IS NULL
+                     ORDER BY d.event_date DESC, d.id DESC;",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(7)?,
+                        json!({
+                            "id": r.get::<_, i64>(0)?,
+                            "docType": r.get::<_, String>(1)?,
+                            "documentNumber": r.get::<_, String>(2)?,
+                            "studentId": r.get::<_, Option<i64>>(3)?,
+                            "className": r.get::<_, String>(4)?,
+                            "eventDate": r.get::<_, String>(5)?,
+                            "summary": r.get::<_, String>(6)?,
+                            "counselorId": r.get::<_, Option<String>>(7)?,
+                            "shareWithParent": r.get::<_, i64>(8)? != 0,
+                            "updatedAt": r.get::<_, String>(9)?,
+                        }),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(rows
+                .filter_map(Result::ok)
+                .filter(|(cls, row_cid, _)| {
+                    if dev.role != "counselor" {
+                        return true;
+                    }
+                    row_cid.as_deref() == dev.counselor_id.as_deref() || (!cls.is_empty() && in_scope(cls))
+                })
+                .map(|(_, _, val)| val)
+                .collect())
+        })(),
+        "assessments" => (|| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.id, a.academic_year, a.student_id, s.full_name, s.class_name,
+                            a.package_key, a.score_pribadi, a.score_sosial, a.score_belajar, a.score_karier, a.submitted_at
+                     FROM akpd_responses a
+                     JOIN students s ON s.id = a.student_id
+                     WHERE s.deleted_at IS NULL
+                     ORDER BY a.submitted_at DESC, a.id DESC;",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(4)?,
+                        json!({
+                            "id": r.get::<_, i64>(0)?,
+                            "academicYear": r.get::<_, String>(1)?,
+                            "studentId": r.get::<_, i64>(2)?,
+                            "studentName": r.get::<_, String>(3)?,
+                            "className": r.get::<_, String>(4)?,
+                            "packageKey": r.get::<_, String>(5)?,
+                            "scorePribadi": r.get::<_, i64>(6)?,
+                            "scoreSosial": r.get::<_, i64>(7)?,
+                            "scoreBelajar": r.get::<_, i64>(8)?,
+                            "scoreKarier": r.get::<_, i64>(9)?,
+                            "submittedAt": r.get::<_, String>(10)?,
+                        }),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(rows
+                .filter_map(Result::ok)
+                .filter(|(cls, _)| in_scope(cls))
+                .map(|(_, val)| val)
+                .collect())
+        })(),
+        "sociometry" => (|| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, academic_year, class_name, title, criteria_question, max_choices, created_at
+                     FROM sociometry_sessions
+                     WHERE deleted_at IS NULL
+                     ORDER BY id DESC;",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(2)?,
+                        json!({
+                            "id": r.get::<_, i64>(0)?,
+                            "academicYear": r.get::<_, String>(1)?,
+                            "className": r.get::<_, String>(2)?,
+                            "title": r.get::<_, String>(3)?,
+                            "criteriaQuestion": r.get::<_, String>(4)?,
+                            "maxChoices": r.get::<_, i64>(5)?,
+                            "createdAt": r.get::<_, String>(6)?,
+                        }),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(rows
+                .filter_map(Result::ok)
+                .filter(|(cls, _)| in_scope(cls))
+                .map(|(_, val)| val)
+                .collect())
+        })(),
+        _ => Err("Endpoint BK tidak dikenal.".to_string()),
+    };
+
+    match items {
+        Ok(list) => {
+            touch_device_last_sync(conn, &dev.device_id);
+            (200, json!({ "ok": true, "role": dev.role, "items": list }))
+        }
+        Err(msg) => (500, json!({ "ok": false, "error": msg })),
+    }
 }
 
 fn handle_request(mut req: Request, ctx: &LanRequestCtx) {
@@ -3428,7 +4156,13 @@ fn handle_request(mut req: Request, ctx: &LanRequestCtx) {
             }
             let _ = req.respond(build_json_response(
                 200,
-                &json!({ "ok": true, "mode": "SYNC", "schoolName": session.school_name }),
+                &json!({
+                    "ok": true,
+                    "mode": "SYNC",
+                    "schoolName": session.school_name,
+                    "role": ctx.target_role,
+                    "counselorId": ctx.target_counselor_id,
+                }),
             ));
         }
         (Method::Get, "/api/session") => {
@@ -3573,6 +4307,338 @@ fn handle_request(mut req: Request, ctx: &LanRequestCtx) {
                 }
             }
         }
+        (Method::Post, "/api/sync/pair") => {
+            if session.assessment_type != "SYNC" {
+                let _ = req.respond(build_json_response(
+                    403,
+                    &json!({ "ok": false, "error": "Server LAN tidak sedang dalam mode sinkronisasi Wi-Fi." }),
+                ));
+                return;
+            }
+            let Some(auth) = ctx.sync_auth.as_ref() else {
+                let _ = req.respond(build_json_response(
+                    503,
+                    &json!({ "ok": false, "error": "Autentikasi sesi sinkronisasi belum siap." }),
+                ));
+                return;
+            };
+            let body = match read_bounded_body(&mut req, MAX_SYNC_BODY_BYTES) {
+                Ok(b) => b,
+                Err((code, msg)) => {
+                    let _ = req.respond(build_json_response(code, &json!({ "ok": false, "error": msg })));
+                    return;
+                }
+            };
+            let (status, result, triggered_stop) = auth.pair_device(
+                &body,
+                &ctx.server_sk,
+                &ctx.server_pk,
+                &ctx.conn_arc,
+                &ctx.stop_flag,
+                &ctx.target_role,
+                ctx.target_counselor_id.as_deref(),
+                &session.school_name,
+            );
+            match result {
+                Ok((_device_id, device_name, resp_env)) => {
+                    let count = ctx.submission_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(cb) = ctx.on_submit.as_ref() {
+                        cb(LanSubmissionEvent {
+                            assessment_type: "SYNC_PAIR".to_string(),
+                            student_id: count as i64,
+                            student_name: format!("Perangkat dipasangkan: {device_name}"),
+                            submission_count: count,
+                        });
+                    }
+                    let _ = req.respond(build_json_response(
+                        200,
+                        &serde_json::to_value(resp_env).unwrap_or_else(|_| json!({ "ok": false })),
+                    ));
+                }
+                Err(msg) => {
+                    let _ = req.respond(build_json_response(status, &json!({ "ok": false, "error": msg })));
+                    if triggered_stop {
+                        ctx.server.unblock();
+                        if let Some(cb) = ctx.on_stop.as_ref() {
+                            cb();
+                        }
+                    }
+                }
+            }
+        }
+        (Method::Get, "/api/sync/students") => {
+            with_authenticated_device(req, ctx, |_req, conn, dev| {
+                let allowed_classes = if dev.role == "counselor" {
+                    match counselor_assigned_class_keys(conn, dev.counselor_id.as_deref(), None) {
+                        Ok(keys) => keys,
+                        Err(m) => return (500, json!({ "ok": false, "error": m })),
+                    }
+                } else {
+                    None
+                };
+                let mut stmt = match conn.prepare(
+                    "SELECT id, COALESCE(sync_uuid, ''), COALESCE(nisn, ''), full_name, class_name,
+                            gender, parent_phone, risk_flag, intervention_status
+                     FROM students
+                     WHERE deleted_at IS NULL AND lower(trim(status)) IN ('active', 'aktif')
+                     ORDER BY class_name ASC, full_name ASC;",
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return (500, json!({ "ok": false, "error": e.to_string() })),
+                };
+                let rows = match stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                    ))
+                }) {
+                    Ok(r) => r,
+                    Err(e) => return (500, json!({ "ok": false, "error": e.to_string() })),
+                };
+                let mut students = Vec::new();
+                for row in rows.flatten() {
+                    let (id, mut suuid, nisn, full_name, class_name, gender, parent_phone, risk_flag, intv) = row;
+                    if let Some(ref allowed) = allowed_classes
+                        && !allowed.contains(&normalize_class_key(&class_name))
+                    {
+                        continue;
+                    }
+                    if suuid.trim().is_empty()
+                        && let Ok(u) = generate_uuid_v4()
+                    {
+                        let _ = conn.execute(
+                            "UPDATE students SET sync_uuid = $1, updated_at = $2 WHERE id = $3;",
+                            params![u, now_utc_iso(), id],
+                        );
+                        suuid = u;
+                    }
+                    if dev.role == "piket" {
+                        // Data minimization untuk piket: hanya UUID, NISN, nama, dan kelas.
+                        students.push(json!({
+                            "studentUuid": suuid,
+                            "nisn": nisn,
+                            "fullName": full_name,
+                            "className": class_name,
+                        }));
+                    } else {
+                        students.push(json!({
+                            "studentId": id,
+                            "studentUuid": suuid,
+                            "nisn": nisn,
+                            "fullName": full_name,
+                            "className": class_name,
+                            "gender": gender,
+                            "parentPhone": parent_phone,
+                            "riskFlag": risk_flag != 0,
+                            "interventionStatus": intv,
+                        }));
+                    }
+                }
+                touch_device_last_sync(conn, &dev.device_id);
+                (200, json!({ "ok": true, "role": dev.role, "students": students }))
+            });
+        }
+        (Method::Get, "/api/sync/attendance") => {
+            with_authenticated_device(req, ctx, |_req, conn, dev| {
+                let cid = if dev.role == "counselor" {
+                    dev.counselor_id.clone()
+                } else {
+                    None
+                };
+                match bk_list_attendance_on_conn(
+                    conn,
+                    ListAttendanceFilter {
+                        counselor_id: cid,
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(items) => {
+                        touch_device_last_sync(conn, &dev.device_id);
+                        (200, json!({ "ok": true, "role": dev.role, "items": items }))
+                    }
+                    Err(m) => (500, json!({ "ok": false, "error": m })),
+                }
+            });
+        }
+        (Method::Post, "/api/sync/attendance") => {
+            with_authenticated_device(req, ctx, |req, conn, dev| {
+                let body = match read_bounded_body(req, MAX_SYNC_BODY_BYTES) {
+                    Ok(b) => b,
+                    Err((code, msg)) => return (code, json!({ "ok": false, "error": msg })),
+                };
+                #[derive(Deserialize)]
+                struct BatchWrap {
+                    items: Vec<AttendanceEntryInput>,
+                }
+                let mut items: Vec<AttendanceEntryInput> =
+                    if let Ok(wrap) = serde_json::from_slice::<BatchWrap>(&body) {
+                        wrap.items
+                    } else if let Ok(list) = serde_json::from_slice::<Vec<AttendanceEntryInput>>(&body) {
+                        list
+                    } else if let Ok(one) = serde_json::from_slice::<AttendanceEntryInput>(&body) {
+                        vec![one]
+                    } else {
+                        return (400, json!({ "ok": false, "error": "Payload absensi tidak valid." }));
+                    };
+                if dev.role == "counselor" {
+                    let allowed = match counselor_assigned_class_keys(conn, dev.counselor_id.as_deref(), None) {
+                        Ok(Some(k)) => k,
+                        Ok(None) => HashSet::new(),
+                        Err(m) => return (500, json!({ "ok": false, "error": m })),
+                    };
+                    for it in &items {
+                        if let Err((code, msg)) = ensure_student_in_allowed_classes(
+                            conn,
+                            it.student_id,
+                            it.student_uuid.as_deref(),
+                            &allowed,
+                        ) {
+                            return (code, json!({ "ok": false, "error": msg }));
+                        }
+                    }
+                }
+                for it in &mut items {
+                    it.recorded_by_device = Some(dev.device_id.clone());
+                    if it.recorded_by_counselor_id.is_none() {
+                        it.recorded_by_counselor_id = dev.counselor_id.clone();
+                    }
+                }
+                match bk_record_attendance_on_conn(conn, items) {
+                    Ok(saved) => {
+                        touch_device_last_sync(conn, &dev.device_id);
+                        let count = ctx.submission_count.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some(cb) = ctx.on_submit.as_ref() {
+                            cb(LanSubmissionEvent {
+                                assessment_type: "SYNC_ATTENDANCE".to_string(),
+                                student_id: saved.len() as i64,
+                                student_name: format!("Absensi LAN ({} entri)", saved.len()),
+                                submission_count: count,
+                            });
+                        }
+                        (200, json!({ "ok": true, "savedCount": saved.len(), "items": saved }))
+                    }
+                    Err(m) => (400, json!({ "ok": false, "error": m })),
+                }
+            });
+        }
+        (Method::Get, "/api/sync/behavior-points") => {
+            with_authenticated_device(req, ctx, |_req, conn, dev| {
+                let cid = if dev.role == "counselor" {
+                    dev.counselor_id.clone()
+                } else {
+                    None
+                };
+                match bk_list_behavior_points_on_conn(
+                    conn,
+                    ListBehaviorPointsFilter {
+                        counselor_id: cid,
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(items) => {
+                        touch_device_last_sync(conn, &dev.device_id);
+                        (200, json!({ "ok": true, "role": dev.role, "items": items }))
+                    }
+                    Err(m) => (500, json!({ "ok": false, "error": m })),
+                }
+            });
+        }
+        (Method::Post, "/api/sync/behavior-points") => {
+            with_authenticated_device(req, ctx, |req, conn, dev| {
+                let body = match read_bounded_body(req, MAX_SYNC_BODY_BYTES) {
+                    Ok(b) => b,
+                    Err((code, msg)) => return (code, json!({ "ok": false, "error": msg })),
+                };
+                #[derive(Deserialize)]
+                struct BatchWrap {
+                    items: Vec<AddBehaviorPointInput>,
+                }
+                let mut items: Vec<AddBehaviorPointInput> =
+                    if let Ok(wrap) = serde_json::from_slice::<BatchWrap>(&body) {
+                        wrap.items
+                    } else if let Ok(list) = serde_json::from_slice::<Vec<AddBehaviorPointInput>>(&body) {
+                        list
+                    } else if let Ok(one) = serde_json::from_slice::<AddBehaviorPointInput>(&body) {
+                        vec![one]
+                    } else {
+                        return (400, json!({ "ok": false, "error": "Payload poin perilaku tidak valid." }));
+                    };
+                if items.is_empty() {
+                    return (400, json!({ "ok": false, "error": "Daftar poin perilaku tidak boleh kosong." }));
+                }
+                if dev.role == "counselor" {
+                    let allowed = match counselor_assigned_class_keys(conn, dev.counselor_id.as_deref(), None) {
+                        Ok(Some(k)) => k,
+                        Ok(None) => HashSet::new(),
+                        Err(m) => return (500, json!({ "ok": false, "error": m })),
+                    };
+                    for it in &items {
+                        if let Err((code, msg)) = ensure_student_in_allowed_classes(
+                            conn,
+                            it.student_id,
+                            it.student_uuid.as_deref(),
+                            &allowed,
+                        ) {
+                            return (code, json!({ "ok": false, "error": msg }));
+                        }
+                    }
+                }
+                let mut saved = Vec::with_capacity(items.len());
+                for mut it in items.drain(..) {
+                    it.recorded_by_device = Some(dev.device_id.clone());
+                    if it.recorded_by_counselor_id.is_none() {
+                        it.recorded_by_counselor_id = dev.counselor_id.clone();
+                    }
+                    match bk_add_behavior_point_on_conn(conn, it) {
+                        Ok(row) => saved.push(row),
+                        Err(m) => return (400, json!({ "ok": false, "error": m })),
+                    }
+                }
+                touch_device_last_sync(conn, &dev.device_id);
+                let count = ctx.submission_count.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(cb) = ctx.on_submit.as_ref() {
+                    cb(LanSubmissionEvent {
+                        assessment_type: "SYNC_POINTS".to_string(),
+                        student_id: saved.len() as i64,
+                        student_name: format!("Poin Perilaku LAN ({} entri)", saved.len()),
+                        submission_count: count,
+                    });
+                }
+                (200, json!({ "ok": true, "savedCount": saved.len(), "items": saved }))
+            });
+        }
+        (Method::Get, "/api/sync/counseling") => {
+            with_authenticated_device(req, ctx, |_req, conn, dev| {
+                handle_sensitive_bk_device_get(conn, &dev, "counseling")
+            });
+        }
+        (Method::Get, "/api/sync/journals") => {
+            with_authenticated_device(req, ctx, |_req, conn, dev| {
+                handle_sensitive_bk_device_get(conn, &dev, "journals")
+            });
+        }
+        (Method::Get, "/api/sync/case-documents") => {
+            with_authenticated_device(req, ctx, |_req, conn, dev| {
+                handle_sensitive_bk_device_get(conn, &dev, "case_documents")
+            });
+        }
+        (Method::Get, "/api/sync/assessments") => {
+            with_authenticated_device(req, ctx, |_req, conn, dev| {
+                handle_sensitive_bk_device_get(conn, &dev, "assessments")
+            });
+        }
+        (Method::Get, "/api/sync/sociometry") => {
+            with_authenticated_device(req, ctx, |_req, conn, dev| {
+                handle_sensitive_bk_device_get(conn, &dev, "sociometry")
+            });
+        }
         (Method::Post, "/api/sync/exchange") => {
             if session.assessment_type != "SYNC" {
                 let _ = req.respond(build_json_response(
@@ -3588,32 +4654,28 @@ fn handle_request(mut req: Request, ctx: &LanRequestCtx) {
                 ));
                 return;
             };
-            let mut body = Vec::new();
-            if req
-                .as_reader()
-                .take(MAX_SYNC_BODY_BYTES as u64 + 1)
-                .read_to_end(&mut body)
-                .is_err()
-            {
-                let _ = req.respond(build_json_response(
-                    400,
-                    &json!({ "ok": false, "error": "Gagal membaca payload sinkronisasi." }),
-                ));
-                return;
-            }
-            if body.len() > MAX_SYNC_BODY_BYTES {
-                let _ = req.respond(build_json_response(
-                    413,
-                    &json!({ "ok": false, "error": "Ukuran delta sinkronisasi melebihi batas 8 MB." }),
-                ));
-                return;
-            }
-            let (status, result, triggered_stop) = auth.exchange(
+            let header_creds = header_value(&req, "X-Device-Id")
+                .zip(header_value(&req, "X-Device-Secret"))
+                .map(|(a, b)| (a.to_string(), b.to_string()));
+            let body = match read_bounded_body(&mut req, MAX_SYNC_BODY_BYTES) {
+                Ok(b) => b,
+                Err((code, msg)) => {
+                    let _ = req.respond(build_json_response(code, &json!({ "ok": false, "error": msg })));
+                    return;
+                }
+            };
+            let creds_ref = header_creds
+                .as_ref()
+                .map(|(a, b)| (a.as_str(), b.as_str()));
+            let (status, result, triggered_stop) = auth.exchange_with_device_ctx(
                 &body,
                 &ctx.server_sk,
                 &ctx.server_pk,
                 &ctx.conn_arc,
                 &ctx.stop_flag,
+                creds_ref,
+                &ctx.target_role,
+                ctx.target_counselor_id.as_deref(),
             );
             match result {
                 Ok((merged_count, resp_env)) => {
@@ -3673,14 +4735,23 @@ fn spawn_lan_server_inner(
     } else if session.assessment_type != "SYNC" && session.questions.is_empty() {
         return Err("Daftar butir soal atau konfigurasi LJD tidak boleh kosong.".to_string());
     }
-    {
+    let (target_role, target_counselor_id) = {
         let guard = conn_arc
             .lock()
             .map_err(|_| "Kunci database internal sedang tidak tersedia.".to_string())?;
-        if guard.is_none() {
+        let Some(conn) = guard.as_ref() else {
             return Err("Buka kunci database terlebih dahulu sebelum menyalakan server.".to_string());
+        };
+        if session.assessment_type == "SYNC" {
+            normalize_device_role_and_counselor(
+                Some(conn),
+                session.role.as_deref(),
+                session.counselor_id.as_deref(),
+            )?
+        } else {
+            (String::new(), None)
         }
-    }
+    };
 
     let (server_sk, server_pk, server_pk_b64) = generate_ephemeral_keypair()?;
     let server = Server::http(format!("0.0.0.0:{PREFERRED_PORT}"))
@@ -3736,6 +4807,8 @@ fn spawn_lan_server_inner(
         server_sk,
         server_pk,
         session: session.clone(),
+        target_role: target_role.clone(),
+        target_counselor_id: target_counselor_id.clone(),
         conn_arc,
         submission_count: Arc::clone(&submission_count),
         sync_auth,
@@ -3795,6 +4868,8 @@ fn spawn_lan_server_inner(
         pairing_code,
         session_token,
         device_name,
+        target_role,
+        counselor_id: target_counselor_id,
         session_meta: session,
         ips,
         stop_flag,
@@ -3903,6 +4978,8 @@ mod tests {
             ],
             vak_recommendations: HashMap::new(),
             riasec_career_map: HashMap::new(),
+            role: None,
+            counselor_id: None,
         }
     }
 
@@ -4231,6 +5308,8 @@ mod tests {
             questions: Vec::new(),
             vak_recommendations: HashMap::new(),
             riasec_career_map: HashMap::new(),
+            role: None,
+            counselor_id: None,
         };
 
         let send = |payload: JsonValue| {
@@ -4330,6 +5409,8 @@ mod tests {
             ],
             vak_recommendations: HashMap::new(),
             riasec_career_map: HashMap::new(),
+            role: None,
+            counselor_id: None,
         };
         let pkt = client_encrypt_for_test(
             &json!({ "studentId": student_id, "assessmentType": "VAK", "scaleAnswers": { "V1": "A", "V2": "A" } }),
@@ -4366,6 +5447,8 @@ mod tests {
             ],
             vak_recommendations: HashMap::new(),
             riasec_career_map: HashMap::new(),
+            role: None,
+            counselor_id: None,
         };
         // A1 positif SL=4, A2 negatif J=0 -> reversed to 4 => total 8/8 = 100%
         let pkt_aum = client_encrypt_for_test(
@@ -4596,6 +5679,8 @@ mod tests {
             questions: Vec::new(),
             vak_recommendations: HashMap::new(),
             riasec_career_map: HashMap::new(),
+            role: None,
+            counselor_id: None,
         };
 
         let stop_notified = Arc::new(AtomicBool::new(false));
@@ -4997,5 +6082,298 @@ mod tests {
                 .unwrap()
                 .contains("terkunci")
         );
+    }
+
+    #[test]
+    fn rbac_piket_counselor_pair_and_revoke_enforced_across_lan_endpoints() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+
+        let dir = TempDirGuard::new("lan_rbac_c3");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+
+        let (sid_xa, suuid_xa, sid_xib) = {
+            let conn = slot.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO bk_counselors (id, name, nip, role, phone, is_active, created_at, updated_at)
+                 VALUES ('cns-1', 'Guru BK Satu', '1990', 'guru_bk', '0811', 1, datetime('now'), datetime('now'));",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bk_class_assignments (id, counselor_id, academic_year, class_name)
+                 VALUES ('asg-1', 'cns-1', '2026/2027', 'X-A');",
+                [],
+            )
+            .unwrap();
+            let u1 = generate_uuid_v4().unwrap();
+            let u2 = generate_uuid_v4().unwrap();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, class_name, parent_phone, risk_flag, status, sync_uuid)
+                 VALUES ('1001', 'Ani X-A', 'X-A', '08123456789', 1, 'active', ?1);",
+                [&u1],
+            )
+            .unwrap();
+            let s1 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, class_name, parent_phone, risk_flag, status, sync_uuid)
+                 VALUES ('1002', 'Budi XI-B', 'XI-B', '08987654321', 0, 'active', ?1);",
+                [&u2],
+            )
+            .unwrap();
+            let s2 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO counseling_records (student_id, session_date, session_number, service_type, summary)
+                 VALUES (?1, '2026-10-10', 1, 'Individu', 'RAHASIA_KONSELING_ANI');",
+                [s1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO counseling_records (student_id, session_date, session_number, service_type, summary)
+                 VALUES (?1, '2026-10-11', 1, 'Individu', 'RAHASIA_KONSELING_BUDI');",
+                [s2],
+            )
+            .unwrap();
+            (s1, u1, s2)
+        };
+
+        let conn_arc = Arc::new(Mutex::new(slot));
+
+        // 1. Validasi role invalid dan counselor tanpa counselor_id ditolak
+        let base_sync = |role: Option<&str>, cid: Option<&str>| StartLanSessionInput {
+            assessment_type: "SYNC".to_string(),
+            academic_year: "2026/2027".to_string(),
+            title: "Sync RBAC".to_string(),
+            target_class: String::new(),
+            school_name: "SMA RBAC".to_string(),
+            package_key: String::new(),
+            instrument_mode: "FULL".to_string(),
+            scale_mode: String::new(),
+            open_questions: Vec::new(),
+            sociometry: None,
+            questions: Vec::new(),
+            vak_recommendations: HashMap::new(),
+            riasec_career_map: HashMap::new(),
+            role: role.map(ToOwned::to_owned),
+            counselor_id: cid.map(ToOwned::to_owned),
+        };
+        assert!(spawn_lan_server_inner(base_sync(Some("superadmin"), None), Arc::clone(&conn_arc), None, None).is_err());
+        assert!(spawn_lan_server_inner(base_sync(Some("counselor"), None), Arc::clone(&conn_arc), None, None).is_err());
+
+        // 2. Jalankan sesi pairing untuk peran 'piket'
+        let piket_srv = spawn_lan_server_inner(
+            base_sync(Some("piket"), Some("should-be-ignored")),
+            Arc::clone(&conn_arc),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(piket_srv.target_role, "piket");
+        assert!(piket_srv.counselor_id.is_none());
+
+        let addr = format!("127.0.0.1:{}", piket_srv.port);
+        let pk_bytes: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&piket_srv.server_pk)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let server_pk = PublicKey::from(pk_bytes);
+
+        let http_call = |target_addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &str| -> (u16, String) {
+            let mut stream = TcpStream::connect(target_addr).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {target_addr}\r\nConnection: close\r\n");
+            for (k, v) in headers {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !body.is_empty() {
+                req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+            }
+            req.push_str("\r\n");
+            req.push_str(body);
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            let status = resp
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let resp_body = resp.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+            (status, resp_body)
+        };
+
+        // Pair perangkat piket via E2EE
+        let (client_sk, _, _) = generate_ephemeral_keypair().unwrap();
+        let pair_env = build_encrypted_sync_request(
+            &client_sk,
+            &server_pk,
+            &piket_srv.pairing_code,
+            br#"{"deviceName":"HP Piket Gerbang","deviceType":"mobile"}"#,
+        )
+        .unwrap();
+        let pair_wire = serde_json::to_string(&json!({
+            "epk": pair_env.epk,
+            "nonce": pair_env.nonce,
+            "ciphertext": pair_env.ciphertext,
+        }))
+        .unwrap();
+        let (st, body) = http_call(&addr, "POST", "/api/sync/pair", &[], &pair_wire);
+        assert_eq!(st, 200, "pair gagal: {body}");
+        let resp_env: SyncResponseEnvelope = serde_json::from_str(&body).unwrap();
+        let plain = decrypt_sync_response(&client_sk, &server_pk, &piket_srv.pairing_code, &resp_env).unwrap();
+        let paired_json: JsonValue = serde_json::from_slice(&plain).unwrap();
+        let piket_id = paired_json["deviceId"].as_str().unwrap().to_string();
+        let piket_secret = paired_json["deviceSecret"].as_str().unwrap().to_string();
+        assert_eq!(paired_json["role"], "piket");
+        assert!(paired_json["counselorId"].is_null());
+
+        let piket_hdrs = [
+            ("X-Device-Id", piket_id.as_str()),
+            ("X-Device-Secret", piket_secret.as_str()),
+        ];
+
+        // Secret salah ditolak 401
+        let (bad_sec_st, _) = http_call(
+            &addr,
+            "GET",
+            "/api/sync/students",
+            &[("X-Device-Id", &piket_id), ("X-Device-Secret", "wrong-secret")],
+            "",
+        );
+        assert_eq!(bad_sec_st, 401);
+
+        // Piket GET /api/sync/students -> hanya data minimal (tanpa parentPhone/riskFlag)
+        let (st_students, body_students) = http_call(&addr, "GET", "/api/sync/students", &piket_hdrs, "");
+        assert_eq!(st_students, 200);
+        assert!(body_students.contains(&suuid_xa));
+        assert!(!body_students.contains("08123456789"));
+        assert!(!body_students.contains("riskFlag"));
+
+        // Piket boleh kirim & baca attendance_logs dan behavior_points
+        let att_body = json!({
+            "items": [{
+                "studentUuid": suuid_xa,
+                "logDate": "2026-10-12",
+                "checkInTime": "06:55:00",
+                "status": "hadir"
+            }]
+        })
+        .to_string();
+        let (st_att_post, _) = http_call(&addr, "POST", "/api/sync/attendance", &piket_hdrs, &att_body);
+        assert_eq!(st_att_post, 200);
+        let (st_att_get, body_att_get) = http_call(&addr, "GET", "/api/sync/attendance", &piket_hdrs, "");
+        assert_eq!(st_att_get, 200);
+        assert!(body_att_get.contains("2026-10-12"));
+
+        let pts_body = json!({
+            "studentUuid": suuid_xa,
+            "category": "pelanggaran",
+            "title": "Terlambat upacara",
+            "points": 10
+        })
+        .to_string();
+        let (st_pts_post, _) = http_call(&addr, "POST", "/api/sync/behavior-points", &piket_hdrs, &pts_body);
+        assert_eq!(st_pts_post, 200);
+
+        // Piket DITOLAK MUTLAK (403 Forbidden) pada semua endpoint BK sensitif & full exchange
+        for path in [
+            "/api/sync/counseling",
+            "/api/sync/journals",
+            "/api/sync/case-documents",
+            "/api/sync/assessments",
+            "/api/sync/sociometry",
+        ] {
+            let (st_sens, _) = http_call(&addr, "GET", path, &piket_hdrs, "");
+            assert_eq!(st_sens, 403, "piket harus ditolak 403 pada {path}");
+        }
+        let ex_env = build_encrypted_sync_request(
+            &client_sk,
+            &server_pk,
+            &piket_srv.pairing_code,
+            serde_json::to_string(&json!({ "deviceId": piket_id, "since": "", "students": [] }))
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        let ex_wire = serde_json::to_string(&json!({
+            "epk": ex_env.epk, "nonce": ex_env.nonce, "ciphertext": ex_env.ciphertext
+        }))
+        .unwrap();
+        let (st_ex, _) = http_call(&addr, "POST", "/api/sync/exchange", &piket_hdrs, &ex_wire);
+        assert_eq!(st_ex, 403);
+
+        // Revoke perangkat piket -> langsung ditolak 403 seketika
+        {
+            let guard = conn_arc.lock().unwrap();
+            crate::bk_admin::bk_revoke_paired_device_on_conn(guard.as_ref().unwrap(), &piket_id)
+                .unwrap();
+        }
+        let (st_revoked_students, _) = http_call(&addr, "GET", "/api/sync/students", &piket_hdrs, "");
+        assert_eq!(st_revoked_students, 403);
+        let (st_revoked_att, _) = http_call(&addr, "POST", "/api/sync/attendance", &piket_hdrs, &att_body);
+        assert_eq!(st_revoked_att, 403);
+        piket_srv.shutdown();
+
+        // 3. Peran 'counselor' dibatasi ke rombel asuh miliknya (X-A saja, tidak boleh XI-B)
+        let cns_srv = spawn_lan_server_inner(
+            base_sync(Some("counselor"), Some("cns-1")),
+            Arc::clone(&conn_arc),
+            None,
+            None,
+        )
+        .unwrap();
+        let cns_addr = format!("127.0.0.1:{}", cns_srv.port);
+        let cns_pk_bytes: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&cns_srv.server_pk)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let cns_server_pk = PublicKey::from(cns_pk_bytes);
+        let (c_sk, _, _) = generate_ephemeral_keypair().unwrap();
+        let c_env = build_encrypted_sync_request(
+            &c_sk,
+            &cns_server_pk,
+            &cns_srv.pairing_code,
+            br#"{"deviceName":"Tablet Guru BK 1","deviceType":"mobile"}"#,
+        )
+        .unwrap();
+        let c_wire = serde_json::to_string(&json!({
+            "epk": c_env.epk, "nonce": c_env.nonce, "ciphertext": c_env.ciphertext
+        }))
+        .unwrap();
+        let (st_cpair, body_cpair) = http_call(&cns_addr, "POST", "/api/sync/pair", &[], &c_wire);
+        assert_eq!(st_cpair, 200);
+        let c_resp: SyncResponseEnvelope = serde_json::from_str(&body_cpair).unwrap();
+        let c_plain = decrypt_sync_response(&c_sk, &cns_server_pk, &cns_srv.pairing_code, &c_resp).unwrap();
+        let c_json: JsonValue = serde_json::from_slice(&c_plain).unwrap();
+        let cns_id = c_json["deviceId"].as_str().unwrap().to_string();
+        let cns_sec = c_json["deviceSecret"].as_str().unwrap().to_string();
+        let cns_hdrs = [("X-Device-Id", cns_id.as_str()), ("X-Device-Secret", cns_sec.as_str())];
+
+        let (st_cs, body_cs) = http_call(&cns_addr, "GET", "/api/sync/students", &cns_hdrs, "");
+        assert_eq!(st_cs, 200);
+        assert!(body_cs.contains("Ani X-A"));
+        assert!(!body_cs.contains("Budi XI-B"));
+
+        let (st_cc, body_cc) = http_call(&cns_addr, "GET", "/api/sync/counseling", &cns_hdrs, "");
+        assert_eq!(st_cc, 200);
+        assert!(body_cc.contains("RAHASIA_KONSELING_ANI"));
+        assert!(!body_cc.contains("RAHASIA_KONSELING_BUDI"));
+
+        let out_of_scope_att = json!({
+            "items": [{
+                "studentId": sid_xib,
+                "logDate": "2026-10-12",
+                "status": "hadir"
+            }]
+        })
+        .to_string();
+        let (st_oos, _) = http_call(&cns_addr, "POST", "/api/sync/attendance", &cns_hdrs, &out_of_scope_att);
+        assert_eq!(st_oos, 403);
+        let _ = sid_xa;
+        cns_srv.shutdown();
     }
 }

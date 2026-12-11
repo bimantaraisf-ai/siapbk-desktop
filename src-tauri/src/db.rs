@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
-const CURRENT_DB_SCHEMA_VERSION: u32 = 13;
+const CURRENT_DB_SCHEMA_VERSION: u32 = 14;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 pub const MAX_LOGO_BYTES: usize = 512 * 1024;
 pub const SYNC_READY_TABLES: &[&str] = &[
@@ -268,19 +268,23 @@ fn verify_hex_key_opens(db_path: &Path, hex_key: &str) -> Result<bool, String> {
     Ok(readable)
 }
 
-fn legacy_pin_digest(pin: &str) -> Zeroizing<String> {
-    let mut input = Zeroizing::new(String::with_capacity(LEGACY_PIN_PREFIX.len() + pin.len()));
-    input.push_str(LEGACY_PIN_PREFIX);
-    input.push_str(pin);
+pub fn sha256_hex_str(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
-    let mut hex = Zeroizing::new(String::with_capacity(64));
+    let mut hex = String::with_capacity(64);
     for byte in digest {
-        let _ = write!(&mut *hex, "{byte:02x}");
+        let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
 }
 
-fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+fn legacy_pin_digest(pin: &str) -> Zeroizing<String> {
+    let mut input = Zeroizing::new(String::with_capacity(LEGACY_PIN_PREFIX.len() + pin.len()));
+    input.push_str(LEGACY_PIN_PREFIX);
+    input.push_str(pin);
+    Zeroizing::new(sha256_hex_str(&input))
+}
+
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -489,6 +493,7 @@ pub fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("sociometry_sessions", "criterion", "ALTER TABLE sociometry_sessions ADD COLUMN criterion TEXT NOT NULL DEFAULT '';"),
         ("sociometry_sessions", "session_date", "ALTER TABLE sociometry_sessions ADD COLUMN session_date TEXT NOT NULL DEFAULT '';"),
         ("sociometry_sessions", "counselor_id", "ALTER TABLE sociometry_sessions ADD COLUMN counselor_id TEXT;"),
+        ("bk_case_documents", "share_with_parent", "ALTER TABLE bk_case_documents ADD COLUMN share_with_parent INTEGER NOT NULL DEFAULT 0;"),
     ];
     for (table, col, sql) in migrations {
         ensure_column(conn, table, col, sql)?;
@@ -574,7 +579,39 @@ fn ensure_sync_ready_schema(conn: &Connection) -> Result<(), String> {
             deleted_at TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_behavior_points_student ON behavior_points(student_id, academic_year, deleted_at);
-        CREATE INDEX IF NOT EXISTS idx_behavior_points_occurred ON behavior_points(occurred_at, category);",
+        CREATE INDEX IF NOT EXISTS idx_behavior_points_occurred ON behavior_points(occurred_at, category);
+
+        CREATE TABLE IF NOT EXISTS paired_devices (
+            device_id TEXT PRIMARY KEY,
+            device_name TEXT NOT NULL,
+            device_type TEXT NOT NULL DEFAULT 'mobile' CHECK (device_type IN ('desktop', 'mobile')),
+            role TEXT NOT NULL CHECK (role IN ('coordinator', 'counselor', 'piket')),
+            counselor_id TEXT,
+            device_secret_hash TEXT NOT NULL,
+            is_revoked INTEGER NOT NULL DEFAULT 0,
+            last_sync_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_paired_devices_role ON paired_devices(role, is_revoked);
+
+        CREATE TABLE IF NOT EXISTS parent_portal_access (
+            student_id INTEGER PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+            student_uuid TEXT NOT NULL UNIQUE,
+            portal_token TEXT NOT NULL UNIQUE,
+            portal_token_hash TEXT NOT NULL UNIQUE,
+            token_prefix TEXT NOT NULL,
+            access_pin TEXT NOT NULL,
+            access_pin_salt TEXT NOT NULL,
+            access_pin_hash TEXT NOT NULL,
+            token_version INTEGER NOT NULL DEFAULT 1,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            shared_parent_note TEXT,
+            share_parent_note INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_parent_portal_active ON parent_portal_access(is_active, student_uuid);",
     )
     .map_err(|err| format!("Gagal membuat tabel absensi dan poin perilaku: {err}"))?;
 
@@ -1843,7 +1880,7 @@ fn bind_json_params(
     Ok(())
 }
 
-const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 27] = [
+const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 29] = [
     (
         "school_settings",
         &[
@@ -2008,7 +2045,7 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 27] = [
         &[
             "id", "doc_type", "document_number", "student_id", "event_date",
             "event_time", "location", "payload_json", "summary", "counselor_id",
-            "created_at", "updated_at", "sync_uuid", "deleted_at",
+            "share_with_parent", "created_at", "updated_at", "sync_uuid", "deleted_at",
         ],
     ),
     (
@@ -2072,6 +2109,21 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 27] = [
             "id", "student_id", "student_uuid", "academic_year", "occurred_at",
             "category", "title", "points", "notes", "recorded_by_counselor_id",
             "recorded_by_device", "share_with_parent", "updated_at", "deleted_at",
+        ],
+    ),
+    (
+        "paired_devices",
+        &[
+            "device_id", "device_name", "device_type", "role", "counselor_id",
+            "device_secret_hash", "is_revoked", "last_sync_at", "created_at", "updated_at",
+        ],
+    ),
+    (
+        "parent_portal_access",
+        &[
+            "student_id", "student_uuid", "portal_token", "portal_token_hash", "token_prefix",
+            "access_pin", "access_pin_salt", "access_pin_hash", "token_version",
+            "is_active", "shared_parent_note", "share_parent_note", "created_at", "updated_at",
         ],
     ),
 ];
@@ -3097,12 +3149,20 @@ mod tests {
 
             let new_tables: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('attendance_logs', 'behavior_points');",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('attendance_logs', 'behavior_points', 'paired_devices', 'parent_portal_access');",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(new_tables, 2);
+            assert_eq!(new_tables, 4);
+
+            let mut share_stmt = conn.prepare("PRAGMA table_info(bk_case_documents);").unwrap();
+            let share_col_exists = share_stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|c| c == "share_with_parent");
+            assert!(share_col_exists);
         }
     }
 }
