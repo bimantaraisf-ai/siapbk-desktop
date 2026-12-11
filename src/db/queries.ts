@@ -10,11 +10,19 @@ import {
   resolveStudentMatch,
 } from '../lib/bkLogic';
 import type {
+  AddBehaviorPointInput,
   AkpdQuestionRow,
   AkpdResponse,
   AlumniTracerRow,
   AlumniTracerSummary,
+  AttendanceEntryInput,
+  AttendanceLog,
+  AttendancePointsSummary,
+  AttendancePointsSummaryFilter,
+  AttendanceStatus,
   BehaviorLog,
+  BehaviorPoint,
+  BehaviorPointCategory,
   BkCaseDocType,
   BkCaseDocument,
   BkClassAssignment,
@@ -22,15 +30,19 @@ import type {
   BkEvaluationEntry,
   BkJournalEntry,
   CaseConferenceDocPayload,
+  ClassAttendancePointSummary,
   ClassAssignmentMatrixRow,
   CounselingRecord,
   CreateSociometrySessionV2Input,
   CustomInstrumentItemRow,
   CustomInstrumentRow,
+  EarlyWarningStudent,
   GeneratedLetter,
   GuestBookEntry,
   HomeVisit,
   HomeVisitDocPayload,
+  ListAttendanceFilter,
+  ListBehaviorPointsFilter,
   OfficialLetterType,
   OtherAssessment,
   PopBkComponent,
@@ -59,6 +71,7 @@ import type {
   StudentInboxItem,
   StudentInboxStatus,
   StudentInterventionStatus,
+  StudentQrCard,
 } from '../types/models';
 import { toTerbilangRupiah } from '../lib/terbilang';
 import {
@@ -2534,6 +2547,7 @@ export async function getPrincipalDashboardSummary(
       rplCompletionPercent:
         filteredRpls.length > 0 ? Math.round((rplTerlaksana / filteredRpls.length) * 1000) / 10 : 0,
       earlyWarningStudentsCount: warnings.length,
+      behaviorEarlyWarningCount: 0,
     },
     counselorWorkloads: counselors.map((c) => {
       const assignedKeys = new Set(assignments.filter((a) => a.counselorId === c.id).map((a) => normalizeClassToken(a.className)));
@@ -3404,4 +3418,721 @@ export async function restoreAllTables(db: SqlExecutor, snapshot: BackupSnapshot
     await writeBackupSnapshot(db, previous).catch(() => {});
     throw err;
   }
+}
+
+// ==================== ABSENSI QR, POIN PERILAKU & KARTU QR (TAHAP C.2) ====================
+
+export const QR_CARD_PREFIX = 'SBKQR:v1:';
+
+export function formatStudentQrPayload(studentUuid: string): string {
+  const clean = studentUuid.trim();
+  if (!clean) {
+    throw new Error('UUID siswa wajib diisi untuk membuat payload Kartu QR.');
+  }
+  return `${QR_CARD_PREFIX}${clean}`;
+}
+
+export function normalizeAttendanceStatusInput(raw: string): AttendanceStatus {
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'hadir' || lower === 'terlambat' || lower === 'izin' || lower === 'sakit') {
+    return lower;
+  }
+  if (lower === 'alpa' || lower === 'alpha') {
+    return 'alpa';
+  }
+  throw new Error(`Status kehadiran '${raw}' tidak valid.`);
+}
+
+export function normalizeBehaviorPointValue(
+  category: string,
+  points: number,
+): { category: BehaviorPointCategory; points: number } {
+  const lower = category.trim().toLowerCase();
+  if (lower !== 'prestasi' && lower !== 'pelanggaran') {
+    throw new Error(`Kategori poin '${category}' harus 'prestasi' atau 'pelanggaran'.`);
+  }
+  const num = Math.trunc(Number(points));
+  if (!Number.isFinite(num) || num === 0) {
+    throw new Error('Nilai poin tidak boleh nol.');
+  }
+  return {
+    category: lower,
+    points: lower === 'prestasi' ? Math.abs(num) : -Math.abs(num),
+  };
+}
+
+function browserUuidV4(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+async function ensureBrowserColumn(
+  db: SqlExecutor,
+  table: string,
+  column: string,
+  alterSql: string,
+): Promise<void> {
+  const cols = await db.select<Array<{ name: string }>>(`PRAGMA table_info(${table});`);
+  if (!cols.some((c) => c.name === column)) {
+    await db.execute(alterSql);
+  }
+}
+
+async function ensureSyncC1BrowserTables(db: SqlExecutor): Promise<void> {
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS attendance_logs (
+      id TEXT PRIMARY KEY,
+      student_id INTEGER NOT NULL,
+      student_uuid TEXT NOT NULL,
+      academic_year TEXT NOT NULL,
+      log_date TEXT NOT NULL,
+      check_in_time TEXT,
+      status TEXT NOT NULL CHECK (status IN ('hadir', 'terlambat', 'izin', 'sakit', 'alpa')),
+      recorded_by_counselor_id TEXT,
+      recorded_by_device TEXT NOT NULL DEFAULT 'desktop',
+      notes TEXT,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT,
+      UNIQUE(student_uuid, log_date)
+    );
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS behavior_points (
+      id TEXT PRIMARY KEY,
+      student_id INTEGER NOT NULL,
+      student_uuid TEXT NOT NULL,
+      academic_year TEXT NOT NULL,
+      occurred_at TEXT NOT NULL,
+      category TEXT NOT NULL CHECK (category IN ('pelanggaran', 'prestasi')),
+      title TEXT NOT NULL,
+      points INTEGER NOT NULL,
+      notes TEXT,
+      recorded_by_counselor_id TEXT,
+      recorded_by_device TEXT NOT NULL DEFAULT 'desktop',
+      share_with_parent INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT
+    );
+  `);
+  await ensureBrowserColumn(db, 'students', 'sync_uuid', 'ALTER TABLE students ADD COLUMN sync_uuid TEXT;');
+  await ensureBrowserColumn(db, 'students', 'deleted_at', 'ALTER TABLE students ADD COLUMN deleted_at TEXT;');
+  await ensureBrowserColumn(
+    db,
+    'bk_class_assignments',
+    'deleted_at',
+    'ALTER TABLE bk_class_assignments ADD COLUMN deleted_at TEXT;',
+  );
+  const missing = await db.select<Array<{ id: number }>>(
+    "SELECT id FROM students WHERE sync_uuid IS NULL OR trim(sync_uuid) = '';",
+  );
+  const now = new Date().toISOString();
+  for (const row of missing) {
+    await db.execute('UPDATE students SET sync_uuid = $1, updated_at = $2 WHERE id = $3;', [
+      browserUuidV4(),
+      now,
+      row.id,
+    ]);
+  }
+}
+
+async function getBrowserActiveYear(db: SqlExecutor): Promise<string> {
+  const rows = await db.select<Array<{ active_academic_year?: string }>>(
+    'SELECT active_academic_year FROM school_settings WHERE id = 1;',
+  );
+  return (rows[0]?.active_academic_year ?? '').trim() || '2025/2026';
+}
+
+async function resolveBrowserStudent(
+  db: SqlExecutor,
+  studentId?: number | null,
+  studentUuid?: string | null,
+): Promise<{
+  id: number;
+  syncUuid: string;
+  fullName: string;
+  nisn: string;
+  className: string;
+  status: string;
+}> {
+  const cleanUuid = (studentUuid ?? '').trim();
+  const rows = cleanUuid
+    ? await db.select<
+        Array<{
+          id: number;
+          sync_uuid: string | null;
+          full_name: string;
+          nisn: string | null;
+          class_name: string;
+          status: string | null;
+        }>
+      >(
+        'SELECT id, sync_uuid, full_name, nisn, class_name, status FROM students WHERE sync_uuid = $1 AND deleted_at IS NULL LIMIT 1;',
+        [cleanUuid],
+      )
+    : await db.select<
+        Array<{
+          id: number;
+          sync_uuid: string | null;
+          full_name: string;
+          nisn: string | null;
+          class_name: string;
+          status: string | null;
+        }>
+      >(
+        'SELECT id, sync_uuid, full_name, nisn, class_name, status FROM students WHERE id = $1 AND deleted_at IS NULL LIMIT 1;',
+        [studentId ?? -1],
+      );
+  const row = rows[0];
+  if (!row) {
+    throw new Error('Data siswa tidak ditemukan atau sudah dihapus.');
+  }
+  let syncUuid = (row.sync_uuid ?? '').trim();
+  if (!syncUuid) {
+    syncUuid = browserUuidV4();
+    await db.execute('UPDATE students SET sync_uuid = $1 WHERE id = $2;', [syncUuid, row.id]);
+  }
+  return {
+    id: row.id,
+    syncUuid,
+    fullName: row.full_name,
+    nisn: row.nisn ?? '',
+    className: row.class_name,
+    status: row.status ?? 'active',
+  };
+}
+
+async function getBrowserCounselorClassKeys(
+  db: SqlExecutor,
+  counselorId?: string | null,
+  academicYear?: string | null,
+): Promise<Set<string> | null> {
+  const cid = (counselorId ?? '').trim();
+  if (!cid) return null;
+  const yr = (academicYear ?? '').trim();
+  const rows = await db.select<Array<{ class_name: string; academic_year: string }>>(
+    'SELECT class_name, academic_year FROM bk_class_assignments WHERE deleted_at IS NULL AND counselor_id = $1;',
+    [cid],
+  );
+  return new Set(
+    rows
+      .filter((r) => !yr || r.academic_year === yr)
+      .map((r) => normalizeClassToken(r.class_name))
+      .filter(Boolean),
+  );
+}
+
+export async function recordAttendance(
+  db: SqlExecutor,
+  items: AttendanceEntryInput[],
+): Promise<AttendanceLog[]> {
+  if (isTauriRuntime()) {
+    return invoke<AttendanceLog[]>('bk_record_attendance', { items });
+  }
+  if (items.length === 0) {
+    throw new Error('Daftar absensi tidak boleh kosong.');
+  }
+  await ensureSyncC1BrowserTables(db);
+  const defaultYear = await getBrowserActiveYear(db);
+  const now = new Date().toISOString();
+  const out: AttendanceLog[] = [];
+
+  for (const item of items) {
+    const logDate = item.logDate.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(logDate)) {
+      throw new Error('Tanggal absensi harus berformat YYYY-MM-DD.');
+    }
+    const status = normalizeAttendanceStatusInput(item.status);
+    const st = await resolveBrowserStudent(db, item.studentId, item.studentUuid);
+    if (['alumni', 'lulus', 'pindah'].includes(st.status.trim().toLowerCase())) {
+      throw new Error(
+        `Siswa '${st.fullName}' berstatus alumni/pindah dan tidak dapat dicatat absensinya.`,
+      );
+    }
+    const academicYear = (item.academicYear ?? '').trim() || defaultYear;
+    const checkInTime = (item.checkInTime ?? '').trim() || null;
+    const counselorId = (item.recordedByCounselorId ?? '').trim() || null;
+    const device = (item.recordedByDevice ?? '').trim() || 'desktop';
+    const notes = (item.notes ?? '').trim() || null;
+    const id = browserUuidV4();
+
+    await db.execute(
+      `INSERT INTO attendance_logs (
+        id, student_id, student_uuid, academic_year, log_date, check_in_time,
+        status, recorded_by_counselor_id, recorded_by_device, notes, updated_at, deleted_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL)
+      ON CONFLICT(student_uuid, log_date) DO UPDATE SET
+        student_id = excluded.student_id,
+        academic_year = excluded.academic_year,
+        check_in_time = excluded.check_in_time,
+        status = excluded.status,
+        recorded_by_counselor_id = excluded.recorded_by_counselor_id,
+        recorded_by_device = excluded.recorded_by_device,
+        notes = excluded.notes,
+        updated_at = excluded.updated_at,
+        deleted_at = NULL;`,
+      [id, st.id, st.syncUuid, academicYear, logDate, checkInTime, status, counselorId, device, notes, now],
+    );
+    const saved = await db.select<Array<{ id: string }>>(
+      'SELECT id FROM attendance_logs WHERE student_uuid = $1 AND log_date = $2;',
+      [st.syncUuid, logDate],
+    );
+    out.push({
+      id: saved[0]?.id ?? id,
+      studentId: st.id,
+      studentUuid: st.syncUuid,
+      studentName: st.fullName,
+      nisn: st.nisn,
+      className: st.className,
+      academicYear,
+      logDate,
+      checkInTime,
+      status,
+      recordedByCounselorId: counselorId,
+      recordedByDevice: device,
+      notes,
+      updatedAt: now,
+    });
+  }
+  return out;
+}
+
+export async function listAttendance(
+  db: SqlExecutor,
+  filter: ListAttendanceFilter = {},
+): Promise<AttendanceLog[]> {
+  if (isTauriRuntime()) {
+    return invoke<AttendanceLog[]>('bk_list_attendance', { filter });
+  }
+  await ensureSyncC1BrowserTables(db);
+  const rows = await db.select<
+    Array<{
+      id: string;
+      student_id: number;
+      student_uuid: string;
+      student_name: string;
+      nisn: string | null;
+      class_name: string;
+      academic_year: string;
+      log_date: string;
+      check_in_time: string | null;
+      status: string;
+      recorded_by_counselor_id: string | null;
+      recorded_by_device: string;
+      notes: string | null;
+      updated_at: string;
+    }>
+  >(
+    `SELECT a.id, a.student_id, a.student_uuid, s.full_name AS student_name, s.nisn,
+            s.class_name, a.academic_year, a.log_date, a.check_in_time, a.status,
+            a.recorded_by_counselor_id, a.recorded_by_device, a.notes, a.updated_at
+     FROM attendance_logs a
+     JOIN students s ON s.id = a.student_id
+     WHERE a.deleted_at IS NULL AND s.deleted_at IS NULL
+     ORDER BY a.log_date DESC, s.class_name ASC, s.full_name ASC;`,
+  );
+  const year = (filter.academicYear ?? '').trim();
+  const logDate = (filter.logDate ?? '').trim();
+  const startDate = (filter.startDate ?? '').trim();
+  const endDate = (filter.endDate ?? '').trim();
+  const classKey = (filter.className ?? '').trim() ? normalizeClassToken(filter.className ?? '') : '';
+  const allowedClasses = await getBrowserCounselorClassKeys(db, filter.counselorId, year || null);
+
+  return rows
+    .filter((r) => {
+      if (year && r.academic_year !== year) return false;
+      if (logDate && r.log_date !== logDate) return false;
+      if (startDate && r.log_date < startDate) return false;
+      if (endDate && r.log_date > endDate) return false;
+      const rKey = normalizeClassToken(r.class_name);
+      if (classKey && rKey !== classKey) return false;
+      if (allowedClasses && !allowedClasses.has(rKey)) return false;
+      return true;
+    })
+    .map((r) => ({
+      id: r.id,
+      studentId: r.student_id,
+      studentUuid: r.student_uuid,
+      studentName: r.student_name,
+      nisn: r.nisn ?? '',
+      className: r.class_name,
+      academicYear: r.academic_year,
+      logDate: r.log_date,
+      checkInTime: r.check_in_time,
+      status: r.status,
+      recordedByCounselorId: r.recorded_by_counselor_id,
+      recordedByDevice: r.recorded_by_device,
+      notes: r.notes,
+      updatedAt: r.updated_at,
+    }));
+}
+
+export async function deleteAttendance(db: SqlExecutor, id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('bk_delete_attendance', { id });
+    return;
+  }
+  await ensureSyncC1BrowserTables(db);
+  const now = new Date().toISOString();
+  await db.execute(
+    'UPDATE attendance_logs SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL;',
+    [now, now, id.trim()],
+  );
+}
+
+export async function addBehaviorPoint(
+  db: SqlExecutor,
+  input: AddBehaviorPointInput,
+): Promise<BehaviorPoint> {
+  if (isTauriRuntime()) {
+    return invoke<BehaviorPoint>('bk_add_behavior_point', { input });
+  }
+  await ensureSyncC1BrowserTables(db);
+  const title = input.title.trim();
+  if (!title) {
+    throw new Error('Judul pelanggaran atau prestasi wajib diisi.');
+  }
+  const { category, points } = normalizeBehaviorPointValue(input.category, input.points);
+  const st = await resolveBrowserStudent(db, input.studentId, input.studentUuid);
+  const academicYear = (input.academicYear ?? '').trim() || (await getBrowserActiveYear(db));
+  const now = new Date().toISOString();
+  const occurredAt = (input.occurredAt ?? '').trim() || now.slice(0, 16).replace('T', ' ');
+  const notes = (input.notes ?? '').trim() || null;
+  const counselorId = (input.recordedByCounselorId ?? '').trim() || null;
+  const device = (input.recordedByDevice ?? '').trim() || 'desktop';
+  const shareWithParent = input.shareWithParent ?? true;
+  const id = browserUuidV4();
+
+  await db.execute(
+    `INSERT INTO behavior_points (
+      id, student_id, student_uuid, academic_year, occurred_at, category, title, points,
+      notes, recorded_by_counselor_id, recorded_by_device, share_with_parent, updated_at, deleted_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL);`,
+    [
+      id,
+      st.id,
+      st.syncUuid,
+      academicYear,
+      occurredAt,
+      category,
+      title,
+      points,
+      notes,
+      counselorId,
+      device,
+      shareWithParent ? 1 : 0,
+      now,
+    ],
+  );
+  return {
+    id,
+    studentId: st.id,
+    studentUuid: st.syncUuid,
+    studentName: st.fullName,
+    nisn: st.nisn,
+    className: st.className,
+    academicYear,
+    occurredAt,
+    category,
+    title,
+    points,
+    notes,
+    recordedByCounselorId: counselorId,
+    recordedByDevice: device,
+    shareWithParent,
+    updatedAt: now,
+  };
+}
+
+export async function listBehaviorPoints(
+  db: SqlExecutor,
+  filter: ListBehaviorPointsFilter = {},
+): Promise<BehaviorPoint[]> {
+  if (isTauriRuntime()) {
+    return invoke<BehaviorPoint[]>('bk_list_behavior_points', { filter });
+  }
+  await ensureSyncC1BrowserTables(db);
+  const rows = await db.select<
+    Array<{
+      id: string;
+      student_id: number;
+      student_uuid: string;
+      student_name: string;
+      nisn: string | null;
+      class_name: string;
+      academic_year: string;
+      occurred_at: string;
+      category: string;
+      title: string;
+      points: number;
+      notes: string | null;
+      recorded_by_counselor_id: string | null;
+      recorded_by_device: string;
+      share_with_parent: number;
+      updated_at: string;
+    }>
+  >(
+    `SELECT b.id, b.student_id, b.student_uuid, s.full_name AS student_name, s.nisn,
+            s.class_name, b.academic_year, b.occurred_at, b.category, b.title, b.points,
+            b.notes, b.recorded_by_counselor_id, b.recorded_by_device,
+            b.share_with_parent, b.updated_at
+     FROM behavior_points b
+     JOIN students s ON s.id = b.student_id
+     WHERE b.deleted_at IS NULL AND s.deleted_at IS NULL
+     ORDER BY b.occurred_at DESC, b.rowid DESC;`,
+  );
+  const year = (filter.academicYear ?? '').trim();
+  const category = (filter.category ?? '').trim().toLowerCase();
+  const classKey = (filter.className ?? '').trim() ? normalizeClassToken(filter.className ?? '') : '';
+  const allowedClasses = await getBrowserCounselorClassKeys(db, filter.counselorId, year || null);
+
+  return rows
+    .filter((r) => {
+      if (year && r.academic_year !== year) return false;
+      if (filter.studentId && r.student_id !== filter.studentId) return false;
+      if (category && r.category.toLowerCase() !== category) return false;
+      const rKey = normalizeClassToken(r.class_name);
+      if (classKey && rKey !== classKey) return false;
+      if (allowedClasses && !allowedClasses.has(rKey)) return false;
+      return true;
+    })
+    .map((r) => ({
+      id: r.id,
+      studentId: r.student_id,
+      studentUuid: r.student_uuid,
+      studentName: r.student_name,
+      nisn: r.nisn ?? '',
+      className: r.class_name,
+      academicYear: r.academic_year,
+      occurredAt: r.occurred_at,
+      category: r.category,
+      title: r.title,
+      points: Number(r.points) || 0,
+      notes: r.notes,
+      recordedByCounselorId: r.recorded_by_counselor_id,
+      recordedByDevice: r.recorded_by_device,
+      shareWithParent: Number(r.share_with_parent) !== 0,
+      updatedAt: r.updated_at,
+    }));
+}
+
+export async function deleteBehaviorPoint(db: SqlExecutor, id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('bk_delete_behavior_point', { id });
+    return;
+  }
+  await ensureSyncC1BrowserTables(db);
+  const now = new Date().toISOString();
+  await db.execute(
+    'UPDATE behavior_points SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL;',
+    [now, now, id.trim()],
+  );
+}
+
+export async function getAttendancePointsSummary(
+  db: SqlExecutor,
+  filter: AttendancePointsSummaryFilter = {},
+): Promise<AttendancePointsSummary> {
+  if (isTauriRuntime()) {
+    return invoke<AttendancePointsSummary>('bk_get_attendance_points_summary', { filter });
+  }
+  await ensureSyncC1BrowserTables(db);
+  const academicYear = (filter.academicYear ?? '').trim() || (await getBrowserActiveYear(db));
+  const referenceDate = (filter.referenceDate ?? '').trim() || new Date().toISOString().slice(0, 10);
+  const cutoffDate = new Date(`${referenceDate}T00:00:00Z`);
+  cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 30);
+  const cutoffYmd = cutoffDate.toISOString().slice(0, 10);
+
+  const classKeyFilter = (filter.className ?? '').trim()
+    ? normalizeClassToken(filter.className ?? '')
+    : '';
+  const allowedClasses = await getBrowserCounselorClassKeys(
+    db,
+    filter.counselorId,
+    academicYear,
+  );
+
+  const students = await db.select<
+    Array<{ id: number; sync_uuid: string | null; full_name: string; class_name: string; status: string | null }>
+  >(
+    'SELECT id, sync_uuid, full_name, class_name, status FROM students WHERE deleted_at IS NULL ORDER BY class_name ASC, full_name ASC;',
+  );
+  const summaryMap = new Map<number, EarlyWarningStudent>();
+  const orderedIds: number[] = [];
+  for (const s of students) {
+    if (!isStudentActive(s)) continue;
+    const rKey = normalizeClassToken(s.class_name);
+    if (classKeyFilter && rKey !== classKeyFilter) continue;
+    if (allowedClasses && !allowedClasses.has(rKey)) continue;
+    orderedIds.push(s.id);
+    summaryMap.set(s.id, {
+      studentId: s.id,
+      studentUuid: s.sync_uuid ?? '',
+      studentName: s.full_name,
+      className: s.class_name,
+      hadirCount: 0,
+      terlambatCount: 0,
+      izinCount: 0,
+      sakitCount: 0,
+      alpaCount: 0,
+      recent30dLateOrAlpa: 0,
+      achievementPoints: 0,
+      violationPoints: 0,
+      netPoints: 0,
+      isEarlyWarning: false,
+      warningReasons: [],
+    });
+  }
+
+  const attLogs = await listAttendance(db, {
+    academicYear,
+    className: filter.className,
+    counselorId: filter.counselorId,
+  });
+  for (const a of attLogs) {
+    const st = summaryMap.get(a.studentId);
+    if (!st) continue;
+    const in30d = a.logDate >= cutoffYmd && a.logDate <= referenceDate;
+    if (a.status === 'hadir') st.hadirCount += 1;
+    else if (a.status === 'terlambat') {
+      st.terlambatCount += 1;
+      if (in30d) st.recent30dLateOrAlpa += 1;
+    } else if (a.status === 'izin') st.izinCount += 1;
+    else if (a.status === 'sakit') st.sakitCount += 1;
+    else if (a.status === 'alpa') {
+      st.alpaCount += 1;
+      if (in30d) st.recent30dLateOrAlpa += 1;
+    }
+  }
+
+  const pointRows = await listBehaviorPoints(db, {
+    academicYear,
+    className: filter.className,
+    counselorId: filter.counselorId,
+  });
+  for (const p of pointRows) {
+    const st = summaryMap.get(p.studentId);
+    if (!st) continue;
+    if (p.category === 'prestasi') st.achievementPoints += Math.abs(p.points);
+    else st.violationPoints += -Math.abs(p.points);
+    st.netPoints = st.achievementPoints + st.violationPoints;
+  }
+
+  const classMap = new Map<string, ClassAttendancePointSummary>();
+  const studentSummaries: EarlyWarningStudent[] = [];
+  const earlyWarningStudents: EarlyWarningStudent[] = [];
+
+  for (const sid of orderedIds) {
+    const st = summaryMap.get(sid);
+    if (!st) continue;
+    if (st.recent30dLateOrAlpa >= 3) {
+      st.warningReasons.push(`Terlambat/Alpa ${st.recent30dLateOrAlpa}x dalam 30 hari terakhir`);
+    }
+    if (st.violationPoints <= -30) {
+      st.warningReasons.push(`Akumulasi poin pelanggaran ${st.violationPoints} poin`);
+    }
+    st.isEarlyWarning = st.warningReasons.length > 0;
+    studentSummaries.push(st);
+    if (st.isEarlyWarning) earlyWarningStudents.push(st);
+
+    const cs = classMap.get(st.className) ?? {
+      className: st.className,
+      studentCount: 0,
+      hadirCount: 0,
+      terlambatCount: 0,
+      izinCount: 0,
+      sakitCount: 0,
+      alpaCount: 0,
+      achievementPoints: 0,
+      violationPoints: 0,
+      earlyWarningCount: 0,
+    };
+    cs.studentCount += 1;
+    cs.hadirCount += st.hadirCount;
+    cs.terlambatCount += st.terlambatCount;
+    cs.izinCount += st.izinCount;
+    cs.sakitCount += st.sakitCount;
+    cs.alpaCount += st.alpaCount;
+    cs.achievementPoints += st.achievementPoints;
+    cs.violationPoints += st.violationPoints;
+    if (st.isEarlyWarning) cs.earlyWarningCount += 1;
+    classMap.set(st.className, cs);
+  }
+
+  return {
+    academicYear,
+    referenceDate,
+    totalStudents: studentSummaries.length,
+    earlyWarningCount: earlyWarningStudents.length,
+    studentSummaries,
+    classSummaries: Array.from(classMap.values()).sort((a, b) =>
+      a.className.localeCompare(b.className, 'id', { numeric: true }),
+    ),
+    earlyWarningStudents,
+  };
+}
+
+export async function listStudentQrCards(
+  db: SqlExecutor,
+  params: {
+    className?: string | null;
+    counselorId?: string | null;
+    academicYear?: string | null;
+  } = {},
+): Promise<StudentQrCard[]> {
+  if (isTauriRuntime()) {
+    return invoke<StudentQrCard[]>('bk_list_student_qr_cards', {
+      className: params.className ?? null,
+      counselorId: params.counselorId ?? null,
+      academicYear: params.academicYear ?? null,
+    });
+  }
+  await ensureSyncC1BrowserTables(db);
+  const classKeyFilter = (params.className ?? '').trim()
+    ? normalizeClassToken(params.className ?? '')
+    : '';
+  const allowedClasses = await getBrowserCounselorClassKeys(
+    db,
+    params.counselorId,
+    params.academicYear,
+  );
+  const rows = await db.select<
+    Array<{
+      id: number;
+      sync_uuid: string | null;
+      nisn: string | null;
+      full_name: string;
+      class_name: string;
+      status: string | null;
+    }>
+  >(
+    'SELECT id, sync_uuid, nisn, full_name, class_name, status FROM students WHERE deleted_at IS NULL ORDER BY class_name ASC, full_name ASC;',
+  );
+  const out: StudentQrCard[] = [];
+  for (const r of rows) {
+    if (!isStudentActive(r)) continue;
+    const rKey = normalizeClassToken(r.class_name);
+    if (classKeyFilter && rKey !== classKeyFilter) continue;
+    if (allowedClasses && !allowedClasses.has(rKey)) continue;
+    let suuid = (r.sync_uuid ?? '').trim();
+    if (!suuid) {
+      suuid = browserUuidV4();
+      await db.execute('UPDATE students SET sync_uuid = $1 WHERE id = $2;', [suuid, r.id]);
+    }
+    out.push({
+      studentId: r.id,
+      studentUuid: suuid,
+      nisn: r.nisn ?? '',
+      fullName: r.full_name,
+      className: r.class_name,
+      qrPayload: formatStudentQrPayload(suuid),
+    });
+  }
+  return out;
 }

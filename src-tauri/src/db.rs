@@ -17,9 +17,56 @@ use zeroize::Zeroizing;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
-const CURRENT_DB_SCHEMA_VERSION: u32 = 12;
+const CURRENT_DB_SCHEMA_VERSION: u32 = 13;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 pub const MAX_LOGO_BYTES: usize = 512 * 1024;
+pub const SYNC_READY_TABLES: &[&str] = &[
+    "students",
+    "bk_counselors",
+    "bk_class_assignments",
+    "rpl_documents",
+    "bk_journals",
+    "bk_case_documents",
+    "sociometry_sessions",
+    "alumni_tracer",
+    "spj_documents",
+];
+
+pub fn now_utc_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    crate::backup::format_utc_iso(secs)
+}
+
+pub fn generate_uuid_v4() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| "Gagal menghasilkan UUIDv4.".to_string())?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    ))
+}
+
+pub fn soft_delete_row(conn: &Connection, table: &str, id_col: &str, id_val: &str) -> Result<usize, String> {
+    if !SYNC_READY_TABLES.contains(&table) && table != "attendance_logs" && table != "behavior_points" {
+        return Err(format!("Tabel {table} tidak mendukung soft-delete."));
+    }
+    let valid_col = matches!(id_col, "id" | "student_id" | "sync_uuid");
+    if !valid_col {
+        return Err(format!("Kolom kunci {id_col} tidak valid untuk soft-delete."));
+    }
+    let now = now_utc_iso();
+    let sql = format!(
+        "UPDATE {table} SET deleted_at = $1, updated_at = $1 WHERE CAST({id_col} AS TEXT) = $2 AND deleted_at IS NULL;"
+    );
+    conn.execute(&sql, rightkit_db::rusqlite::params![now, id_val])
+        .map_err(|err| format!("Gagal melakukan soft-delete pada {table}: {err}"))
+}
 
 #[derive(Clone)]
 pub struct DbPaths {
@@ -343,7 +390,7 @@ fn ensure_column(conn: &Connection, table: &str, col: &str, alter_sql: &str) -> 
     Ok(())
 }
 
-fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
+pub fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
     let migrations = [
         ("akpd_questions", "package_key", "ALTER TABLE akpd_questions ADD COLUMN package_key TEXT NOT NULL DEFAULT '';"),
         ("akpd_questions", "grade_level", "ALTER TABLE akpd_questions ADD COLUMN grade_level TEXT NOT NULL DEFAULT '';"),
@@ -482,9 +529,116 @@ fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
     if current_ver < 12 {
         backfill_tahap4_v12(conn)?;
     }
+    ensure_sync_ready_schema(conn)?;
     if current_ver < CURRENT_DB_SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"))
             .map_err(|err| format!("Gagal memperbarui versi skema database: {err}"))?;
+    }
+    Ok(())
+}
+
+fn ensure_sync_ready_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS attendance_logs (
+            id TEXT PRIMARY KEY,
+            student_id INTEGER NOT NULL,
+            student_uuid TEXT NOT NULL,
+            academic_year TEXT NOT NULL,
+            log_date TEXT NOT NULL,
+            check_in_time TEXT,
+            status TEXT NOT NULL CHECK (status IN ('hadir', 'terlambat', 'izin', 'sakit', 'alpa')),
+            recorded_by_counselor_id TEXT,
+            recorded_by_device TEXT NOT NULL DEFAULT 'desktop',
+            notes TEXT,
+            updated_at TEXT NOT NULL,
+            deleted_at TEXT,
+            UNIQUE(student_uuid, log_date)
+        );
+        CREATE INDEX IF NOT EXISTS idx_attendance_logs_date ON attendance_logs(log_date, academic_year);
+        CREATE INDEX IF NOT EXISTS idx_attendance_logs_student ON attendance_logs(student_id, deleted_at);
+
+        CREATE TABLE IF NOT EXISTS behavior_points (
+            id TEXT PRIMARY KEY,
+            student_id INTEGER NOT NULL,
+            student_uuid TEXT NOT NULL,
+            academic_year TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            category TEXT NOT NULL CHECK (category IN ('pelanggaran', 'prestasi')),
+            title TEXT NOT NULL,
+            points INTEGER NOT NULL,
+            notes TEXT,
+            recorded_by_counselor_id TEXT,
+            recorded_by_device TEXT NOT NULL DEFAULT 'desktop',
+            share_with_parent INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL,
+            deleted_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_behavior_points_student ON behavior_points(student_id, academic_year, deleted_at);
+        CREATE INDEX IF NOT EXISTS idx_behavior_points_occurred ON behavior_points(occurred_at, category);",
+    )
+    .map_err(|err| format!("Gagal membuat tabel absensi dan poin perilaku: {err}"))?;
+
+    let now = now_utc_iso();
+    for table in SYNC_READY_TABLES {
+        ensure_column(
+            conn,
+            table,
+            "sync_uuid",
+            &format!("ALTER TABLE {table} ADD COLUMN sync_uuid TEXT;"),
+        )?;
+        ensure_column(
+            conn,
+            table,
+            "updated_at",
+            &format!("ALTER TABLE {table} ADD COLUMN updated_at TEXT;"),
+        )?;
+        ensure_column(
+            conn,
+            table,
+            "deleted_at",
+            &format!("ALTER TABLE {table} ADD COLUMN deleted_at TEXT;"),
+        )?;
+
+        conn.execute(
+            &format!(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_sync_uuid
+                 ON {table}(sync_uuid) WHERE sync_uuid IS NOT NULL;"
+            ),
+            [],
+        )
+        .map_err(|err| format!("Gagal membuat indeks sync_uuid untuk {table}: {err}"))?;
+
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT rowid FROM {table} WHERE sync_uuid IS NULL OR trim(sync_uuid) = '';"
+            ))
+            .map_err(|err| format!("Gagal memindai sync_uuid kosong pada {table}: {err}"))?;
+        let rowids: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|err| format!("Gagal membaca rowid pada {table}: {err}"))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        if !rowids.is_empty() {
+            let mut upd = conn
+                .prepare(&format!("UPDATE {table} SET sync_uuid = $1 WHERE rowid = $2;"))
+                .map_err(|err| format!("Gagal menyiapkan backfill sync_uuid pada {table}: {err}"))?;
+            for rid in rowids {
+                let uuid = generate_uuid_v4()?;
+                upd.execute(rightkit_db::rusqlite::params![uuid, rid])
+                    .map_err(|err| format!("Gagal mengisi sync_uuid pada {table}: {err}"))?;
+            }
+        }
+
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET updated_at = $1
+                 WHERE updated_at IS NULL OR trim(updated_at) = '';"
+            ),
+            [&now],
+        )
+        .map_err(|err| format!("Gagal mengisi updated_at pada {table}: {err}"))?;
     }
     Ok(())
 }
@@ -1689,7 +1843,7 @@ fn bind_json_params(
     Ok(())
 }
 
-const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 25] = [
+const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 27] = [
     (
         "school_settings",
         &[
@@ -1708,7 +1862,8 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 25] = [
             "id", "nisn", "nis", "full_name", "gender", "class_name", "grade_level",
             "cohort_year", "birth_place_date", "address", "parent_name", "parent_phone",
             "family_condition", "is_kip", "risk_flag", "status", "graduation_year",
-            "intervention_status", "intervention_updated_at", "synced_at", "created_at", "updated_at",
+            "intervention_status", "intervention_updated_at", "synced_at", "created_at",
+            "updated_at", "sync_uuid", "deleted_at",
         ],
     ),
     (
@@ -1733,6 +1888,7 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 25] = [
             "id", "academic_year", "class_name", "title", "criterion", "criteria_question",
             "max_choices", "session_date", "counselor_id", "weighting_mode", "negative_enabled",
             "negative_criteria", "max_negative", "choices_json", "synced_at", "created_at",
+            "sync_uuid", "updated_at", "deleted_at",
         ],
     ),
     (
@@ -1779,7 +1935,7 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 25] = [
             "lingkungan_ruang_virtual", "lingkungan_budaya_belajar", "pemanfaatan_digital",
             "kegiatan_awal", "inti_memahami", "inti_mengaplikasi", "inti_merefleksi",
             "kegiatan_penutup", "asesmen_proses", "asesmen_hasil", "catatan_tindak_lanjut",
-            "counselor_id", "created_at",
+            "counselor_id", "created_at", "sync_uuid", "updated_at", "deleted_at",
         ],
     ),
     (
@@ -1788,7 +1944,7 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 25] = [
             "id", "tanggal", "waktu_jp", "bidang_layanan", "komponen_layanan",
             "jenis_kegiatan", "sasaran", "jumlah_peserta", "jumlah_laki", "jumlah_perempuan",
             "uraian_kegiatan", "hasil_tindak_lanjut", "source_type", "source_id",
-            "counselor_id", "created_at",
+            "counselor_id", "created_at", "sync_uuid", "updated_at", "deleted_at",
         ],
     ),
     (
@@ -1816,7 +1972,7 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 25] = [
         &[
             "id", "student_name", "class_name", "nisn", "nis", "category", "message",
             "urgency", "contact", "reported_at", "preferred_time", "status", "synced_at",
-            "created_at", "updated_at",
+            "created_at", "updated_at", "sync_uuid", "deleted_at",
         ],
     ),
     (
@@ -1852,7 +2008,7 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 25] = [
         &[
             "id", "doc_type", "document_number", "student_id", "event_date",
             "event_time", "location", "payload_json", "summary", "counselor_id",
-            "created_at", "updated_at",
+            "created_at", "updated_at", "sync_uuid", "deleted_at",
         ],
     ),
     (
@@ -1876,19 +2032,21 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 25] = [
         "bk_counselors",
         &[
             "id", "name", "nip", "role", "phone", "is_active", "created_at", "updated_at",
+            "sync_uuid", "deleted_at",
         ],
     ),
     (
         "bk_class_assignments",
         &[
             "id", "counselor_id", "academic_year", "class_name", "created_at",
+            "sync_uuid", "updated_at", "deleted_at",
         ],
     ),
     (
         "alumni_tracer",
         &[
             "student_id", "status", "institution_name", "major_or_role",
-            "city", "relevance", "notes", "updated_at",
+            "city", "relevance", "notes", "updated_at", "sync_uuid", "deleted_at",
         ],
     ),
     (
@@ -1897,6 +2055,23 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 25] = [
             "id", "doc_type", "doc_number", "doc_date", "school_name", "treasurer_name",
             "treasurer_nip", "principal_name", "principal_nip", "package_description",
             "amount_idr", "amount_words", "vendor_name", "notes", "created_at",
+            "sync_uuid", "updated_at", "deleted_at",
+        ],
+    ),
+    (
+        "attendance_logs",
+        &[
+            "id", "student_id", "student_uuid", "academic_year", "log_date",
+            "check_in_time", "status", "recorded_by_counselor_id", "recorded_by_device",
+            "notes", "updated_at", "deleted_at",
+        ],
+    ),
+    (
+        "behavior_points",
+        &[
+            "id", "student_id", "student_uuid", "academic_year", "occurred_at",
+            "category", "title", "points", "notes", "recorded_by_counselor_id",
+            "recorded_by_device", "share_with_parent", "updated_at", "deleted_at",
         ],
     ),
 ];
@@ -2867,5 +3042,67 @@ mod tests {
             )
             .unwrap();
         assert_eq!(assign_count, 2);
+    }
+
+    #[test]
+    fn sync_ready_migration_is_idempotent_and_backfills_without_data_loss() {
+        let dir = TempDirGuard::new("sync_ready_mig");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+
+        {
+            let conn = slot.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, class_name, status, sync_uuid, updated_at)
+                 VALUES ('9901', 'Siswa Lama', 'X-A', 'active', NULL, '');",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO alumni_tracer (student_id, status, institution_name, sync_uuid, updated_at)
+                 VALUES ('9901', 'kuliah', 'ITB', NULL, '');",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO spj_documents (doc_type, doc_number, doc_date, amount_idr, sync_uuid, updated_at)
+                 VALUES ('kuitansi', '099/TEST/2026', '2026-09-01', 500000, NULL, NULL);",
+                [],
+            )
+            .unwrap();
+
+            // Jalankan migrasi dua kali untuk memastikan idempotensi penuh
+            ensure_schema_columns(conn).unwrap();
+            ensure_schema_columns(conn).unwrap();
+
+            for tbl in SYNC_READY_TABLES {
+                let (suuid, uat): (String, String) = conn
+                    .query_row(
+                        &format!("SELECT COALESCE(MAX(sync_uuid), ''), COALESCE(MAX(updated_at), '') FROM {tbl};"),
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or_default();
+                if matches!(*tbl, "students" | "alumni_tracer" | "spj_documents") {
+                    assert!(!suuid.trim().is_empty(), "sync_uuid kosong pada {tbl}");
+                    assert!(!uat.trim().is_empty(), "updated_at kosong pada {tbl}");
+                }
+            }
+
+            let student_name: String = conn
+                .query_row("SELECT full_name FROM students WHERE nisn = '9901';", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(student_name, "Siswa Lama");
+
+            let new_tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('attendance_logs', 'behavior_points');",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(new_tables, 2);
+        }
     }
 }

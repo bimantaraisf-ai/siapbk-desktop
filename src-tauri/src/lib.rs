@@ -23,17 +23,26 @@ mod commands {
         restore_backup_archive_checked,
     };
     use crate::bk_admin::{
-        AlumniTracerRow, AlumniTracerSummary, AssignClassCounselorInput, BkCaseDocument,
-        BkClassAssignment, BkCounselor, BkEvaluationEntry, BkJournalEntry, BulkPromotionInput,
-        BulkPromotionResult, ClassAssignmentMatrixRow, CreateSociometrySessionV2Input,
-        DapodikStudentUpsertRow, DapodikUpsertResult, MarkRplRealizedInput,
+        AddBehaviorPointInput, AlumniTracerRow, AlumniTracerSummary, AssignClassCounselorInput,
+        AttendanceEntryInput, AttendanceLogRow, AttendancePointsSummary,
+        AttendancePointsSummaryFilter, BehaviorPointRow, BkCaseDocument, BkClassAssignment,
+        BkCounselor, BkEvaluationEntry, BkJournalEntry, BulkPromotionInput, BulkPromotionResult,
+        ClassAssignmentMatrixRow, CreateSociometrySessionV2Input, DapodikStudentUpsertRow,
+        DapodikUpsertResult, ListAttendanceFilter, ListBehaviorPointsFilter, MarkRplRealizedInput,
         PrincipalDashboardFilter, PrincipalDashboardSummary, SaveAlumniTracerInput,
         SaveBkCaseDocumentInput, SaveBkCaseDocumentResult, SaveBkCounselorInput,
         SaveBkEvaluationInput, SaveSchoolLetterheadInput, SaveSociometryChoicesV2Input,
         SaveSpjDocumentInput, ServiceActivityReport, SociometryAnalysisResult, SpjDocument,
-        assign_class_counselor, create_sociometry_session_v2, delete_bk_case_document,
-        delete_spj_document, enter_demo_mode, exit_demo_mode, get_alumni_tracer_summary,
-        get_class_assignment_matrix, get_principal_dashboard_summary,
+        StudentQrCard, assign_class_counselor, bk_add_behavior_point as bk_add_behavior_point_svc,
+        bk_delete_attendance as bk_delete_attendance_svc,
+        bk_delete_behavior_point as bk_delete_behavior_point_svc,
+        bk_get_attendance_points_summary as bk_get_attendance_points_summary_svc,
+        bk_list_attendance as bk_list_attendance_svc,
+        bk_list_behavior_points as bk_list_behavior_points_svc,
+        bk_list_student_qr_cards as bk_list_student_qr_cards_svc,
+        bk_record_attendance as bk_record_attendance_svc, create_sociometry_session_v2,
+        delete_bk_case_document, delete_spj_document, enter_demo_mode, exit_demo_mode,
+        get_alumni_tracer_summary, get_class_assignment_matrix, get_principal_dashboard_summary,
         get_service_activity_report, get_sociometry_analysis, list_alumni_tracer,
         list_bk_case_documents, list_bk_class_assignments, list_bk_counselors,
         list_spj_documents, mark_rpl_realized_and_sync_journal, next_case_document_number,
@@ -1027,6 +1036,92 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn bk_record_attendance(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        items: Vec<AttendanceEntryInput>,
+    ) -> Result<Vec<AttendanceLogRow>, String> {
+        let rows = bk_record_attendance_svc(&state, items)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(rows)
+    }
+
+    #[tauri::command]
+    pub fn bk_list_attendance(
+        state: State<'_, DbState>,
+        filter: Option<ListAttendanceFilter>,
+    ) -> Result<Vec<AttendanceLogRow>, String> {
+        bk_list_attendance_svc(&state, filter.unwrap_or_default())
+    }
+
+    #[tauri::command]
+    pub fn bk_delete_attendance(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        id: String,
+    ) -> Result<(), String> {
+        bk_delete_attendance_svc(&state, id)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn bk_add_behavior_point(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: AddBehaviorPointInput,
+    ) -> Result<BehaviorPointRow, String> {
+        let row = bk_add_behavior_point_svc(&state, input)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(row)
+    }
+
+    #[tauri::command]
+    pub fn bk_list_behavior_points(
+        state: State<'_, DbState>,
+        filter: Option<ListBehaviorPointsFilter>,
+    ) -> Result<Vec<BehaviorPointRow>, String> {
+        bk_list_behavior_points_svc(&state, filter.unwrap_or_default())
+    }
+
+    #[tauri::command]
+    pub fn bk_delete_behavior_point(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        id: String,
+    ) -> Result<(), String> {
+        bk_delete_behavior_point_svc(&state, id)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn bk_get_attendance_points_summary(
+        state: State<'_, DbState>,
+        filter: Option<AttendancePointsSummaryFilter>,
+    ) -> Result<AttendancePointsSummary, String> {
+        bk_get_attendance_points_summary_svc(&state, filter.unwrap_or_default())
+    }
+
+    #[tauri::command]
+    pub fn bk_list_student_qr_cards(
+        state: State<'_, DbState>,
+        class_name: Option<String>,
+        counselor_id: Option<String>,
+        academic_year: Option<String>,
+    ) -> Result<Vec<StudentQrCard>, String> {
+        bk_list_student_qr_cards_svc(&state, class_name, counselor_id, academic_year)
+    }
+
+    #[tauri::command]
     pub fn students_promote_and_graduate(
         state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
@@ -1358,6 +1453,14 @@ pub fn run() {
             commands::bk_list_spj_documents,
             commands::bk_save_spj_document,
             commands::bk_delete_spj_document,
+            commands::bk_record_attendance,
+            commands::bk_list_attendance,
+            commands::bk_delete_attendance,
+            commands::bk_add_behavior_point,
+            commands::bk_list_behavior_points,
+            commands::bk_delete_behavior_point,
+            commands::bk_get_attendance_points_summary,
+            commands::bk_list_student_qr_cards,
             commands::students_promote_and_graduate,
             commands::students_upsert_dapodik,
             commands::calendar_list_unified_events,

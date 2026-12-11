@@ -7,8 +7,8 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::backup::{format_utc_iso, now_unix_secs};
 use crate::db::{
-    DbState, ensure_default_counselor_if_empty_on_conn, lock_slot, open_demo_sandbox_conn,
-    validate_logo_data_url,
+    DbState, ensure_default_counselor_if_empty_on_conn, generate_uuid_v4, lock_slot, now_utc_iso,
+    open_demo_sandbox_conn, soft_delete_row, validate_logo_data_url,
 };
 use crate::lan_server::LanServerState;
 use crate::local_ai::ensure_db_unlocked;
@@ -191,7 +191,7 @@ fn count_class_gender(conn: &Connection, target_class: &str) -> (i64, i64) {
             "SELECT
                 COALESCE(SUM(CASE WHEN upper(trim(gender)) = 'L' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN upper(trim(gender)) = 'P' THEN 1 ELSE 0 END), 0)
-             FROM students WHERE lower(trim(status)) IN ('active', 'aktif');",
+             FROM students WHERE deleted_at IS NULL AND lower(trim(status)) IN ('active', 'aktif');",
             [],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )
@@ -200,7 +200,7 @@ fn count_class_gender(conn: &Connection, target_class: &str) -> (i64, i64) {
             "SELECT
                 COALESCE(SUM(CASE WHEN upper(trim(gender)) = 'L' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN upper(trim(gender)) = 'P' THEN 1 ELSE 0 END), 0)
-             FROM students WHERE lower(trim(status)) IN ('active', 'aktif') AND lower(trim(class_name)) = lower(trim($1));",
+             FROM students WHERE deleted_at IS NULL AND lower(trim(status)) IN ('active', 'aktif') AND lower(trim(class_name)) = lower(trim($1));",
             [clean],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )
@@ -218,7 +218,7 @@ fn read_journal_by_source(
                 sasaran, jumlah_peserta, jumlah_laki, jumlah_perempuan, uraian_kegiatan,
                 hasil_tindak_lanjut, source_type, source_id, counselor_id, created_at
          FROM bk_journals
-         WHERE source_type = $1 AND source_id = $2
+         WHERE deleted_at IS NULL AND source_type = $1 AND source_id = $2
          LIMIT 1;",
         params![source_type, source_id],
         |r| {
@@ -651,7 +651,8 @@ pub fn aggregate_service_activity_report_on_conn(
         let mut stmt = conn
             .prepare(
                 "SELECT tanggal, bidang_layanan, komponen_layanan, jumlah_peserta, jumlah_laki, jumlah_perempuan, source_type, source_id
-                 FROM bk_journals;",
+                 FROM bk_journals
+                 WHERE deleted_at IS NULL;",
             )
             .map_err(|err| format!("Gagal membaca Jurnal BK untuk rekapitulasi: {err}"))?;
         let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
@@ -691,7 +692,8 @@ pub fn aggregate_service_activity_report_on_conn(
             .prepare(
                 "SELECT id, academic_year, semester, target_class, service_domain, komponen_pop, service_component,
                         status, tanggal_rencana, tanggal_realisasi, tanggal_pelaksanaan, created_at
-                 FROM rpl_documents;",
+                 FROM rpl_documents
+                 WHERE deleted_at IS NULL;",
             )
             .map_err(|err| format!("Gagal membaca RPL untuk rekapitulasi: {err}"))?;
         let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
@@ -1663,7 +1665,7 @@ fn read_case_document_by_id(conn: &Connection, id: i64) -> Result<BkCaseDocument
         "SELECT id, doc_type, document_number, student_id, event_date, event_time,
                 location, payload_json, summary, counselor_id, created_at, updated_at
          FROM bk_case_documents
-         WHERE id = $1;",
+         WHERE deleted_at IS NULL AND id = $1;",
         [id],
         |r| {
             Ok(BkCaseDocument {
@@ -1699,7 +1701,8 @@ pub fn list_bk_case_documents_on_conn(
             "SELECT id, doc_type, document_number, student_id, event_date, event_time,
                     location, payload_json, summary, counselor_id, created_at, updated_at
              FROM bk_case_documents
-             WHERE ($1 IS NULL OR doc_type = $1)
+             WHERE deleted_at IS NULL
+               AND ($1 IS NULL OR doc_type = $1)
                AND ($2 IS NULL OR student_id = $2)
              ORDER BY event_date DESC, id DESC;",
         )
@@ -2019,8 +2022,7 @@ pub fn delete_bk_case_document_on_conn(conn: &Connection, id: i64) -> Result<(),
     if id <= 0 {
         return Err("ID dokumen kasus tidak valid.".to_string());
     }
-    conn.execute("DELETE FROM bk_case_documents WHERE id = $1;", [id])
-        .map_err(|err| format!("Gagal menghapus dokumen kasus POP BK: {err}"))?;
+    soft_delete_row(conn, "bk_case_documents", "id", &id.to_string())?;
     Ok(())
 }
 
@@ -2113,6 +2115,7 @@ pub struct PrincipalKeyMetrics {
     pub rpl_tertunda: usize,
     pub rpl_completion_percent: f64,
     pub early_warning_students_count: usize,
+    pub behavior_early_warning_count: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2258,7 +2261,7 @@ fn read_counselor_by_id(conn: &Connection, id: &str) -> Result<BkCounselor, Stri
         "SELECT id, name, COALESCE(nip, ''), role, COALESCE(phone, ''),
                 is_active, COALESCE(created_at, ''), COALESCE(updated_at, '')
          FROM bk_counselors
-         WHERE id = $1;",
+         WHERE deleted_at IS NULL AND id = $1;",
         [id],
         |r| {
             Ok(BkCounselor {
@@ -2286,7 +2289,7 @@ pub fn list_bk_counselors_on_conn(
             "SELECT id, name, COALESCE(nip, ''), role, COALESCE(phone, ''),
                     is_active, COALESCE(created_at, ''), COALESCE(updated_at, '')
              FROM bk_counselors
-             WHERE ($1 <> 0 OR is_active = 1)
+             WHERE deleted_at IS NULL AND ($1 <> 0 OR is_active = 1)
              ORDER BY CASE role WHEN 'koordinator' THEN 0 ELSE 1 END, is_active DESC, lower(name) ASC;",
         )
         .map_err(|err| format!("Gagal menyiapkan daftar Guru BK: {err}"))?;
@@ -2442,8 +2445,8 @@ pub fn list_bk_class_assignments_on_conn(
             "SELECT a.id, a.counselor_id, COALESCE(c.name, ''), a.academic_year, a.class_name,
                     COALESCE(a.created_at, '')
              FROM bk_class_assignments a
-             LEFT JOIN bk_counselors c ON c.id = a.counselor_id
-             WHERE ($1 = '' OR a.academic_year = $1)
+             LEFT JOIN bk_counselors c ON c.id = a.counselor_id AND c.deleted_at IS NULL
+             WHERE a.deleted_at IS NULL AND ($1 = '' OR a.academic_year = $1)
              ORDER BY a.class_name ASC;",
         )
         .map_err(|err| format!("Gagal menyiapkan daftar pembagian rombel asuh: {err}"))?;
@@ -2489,7 +2492,8 @@ pub fn get_class_assignment_matrix_on_conn(
             .prepare(
                 "SELECT trim(class_name) AS cls, COALESCE(MAX(NULLIF(trim(grade_level), '')), ''), COUNT(*)
                  FROM students
-                 WHERE lower(trim(status)) IN ('active', 'aktif')
+                 WHERE deleted_at IS NULL
+                   AND lower(trim(status)) IN ('active', 'aktif')
                    AND trim(class_name) <> ''
                  GROUP BY trim(class_name);",
             )
@@ -2761,7 +2765,7 @@ pub fn get_principal_dashboard_summary_on_conn(
             .prepare(
                 "SELECT id, COALESCE(class_name, ''), COALESCE(grade_level, ''), COALESCE(risk_flag, 0)
                  FROM students
-                 WHERE lower(trim(status)) IN ('active', 'aktif');",
+                 WHERE deleted_at IS NULL AND lower(trim(status)) IN ('active', 'aktif');",
             )
             .map_err(|err| format!("Gagal membaca agregat siswa aktif: {err}"))?;
         let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
@@ -2942,7 +2946,8 @@ pub fn get_principal_dashboard_summary_on_conn(
         let mut stmt = conn
             .prepare(
                 "SELECT tanggal, bidang_layanan, komponen_layanan, sasaran, source_type, source_id, counselor_id
-                 FROM bk_journals;",
+                 FROM bk_journals
+                 WHERE deleted_at IS NULL;",
             )
             .map_err(|err| format!("Gagal membaca agregat Jurnal BK: {err}"))?;
         let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
@@ -2993,7 +2998,8 @@ pub fn get_principal_dashboard_summary_on_conn(
             .prepare(
                 "SELECT id, academic_year, semester, target_class, service_domain, komponen_pop,
                         service_component, status, counselor_id
-                 FROM rpl_documents;",
+                 FROM rpl_documents
+                 WHERE deleted_at IS NULL;",
             )
             .map_err(|err| format!("Gagal membaca agregat RPL Deep Learning: {err}"))?;
         let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
@@ -3109,7 +3115,8 @@ pub fn get_principal_dashboard_summary_on_conn(
         let mut stmt = conn
             .prepare(
                 "SELECT doc_type, student_id, event_date, counselor_id
-                 FROM bk_case_documents;",
+                 FROM bk_case_documents
+                 WHERE deleted_at IS NULL;",
             )
             .map_err(|err| format!("Gagal membaca rekap tindak lanjut kasus: {err}"))?;
         let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
@@ -3239,6 +3246,14 @@ pub fn get_principal_dashboard_summary_on_conn(
     let total_follow_ups =
         home_visit_count + case_conference_count + referral_count + informed_consent_count;
 
+    let mut behavior_early_warning_count: usize = 0;
+    if let Ok(ew_rows) = compute_early_warning_students_on_conn(conn, Some(&acad_year), None, None, &today_ymd_utc()) {
+        behavior_early_warning_count = ew_rows.len();
+        for ew in ew_rows {
+            early_warning_ids.insert(ew.student_id);
+        }
+    }
+
     Ok(PrincipalDashboardSummary {
         academic_year: acad_year,
         semester: norm_sem,
@@ -3260,6 +3275,7 @@ pub fn get_principal_dashboard_summary_on_conn(
             rpl_tertunda,
             rpl_completion_percent: round_one_decimal(rpl_terlaksana, rpl_total),
             early_warning_students_count: early_warning_ids.len(),
+            behavior_early_warning_count,
         },
         counselor_workloads,
         grade_level_stats,
@@ -3738,7 +3754,7 @@ pub fn get_sociometry_analysis_on_conn(
                     COALESCE(criteria_question, ''), max_choices, COALESCE(session_date, ''),
                     COALESCE(weighting_mode, 'equal'), COALESCE(choices_json, '[]')
              FROM sociometry_sessions
-             WHERE id = $1;",
+             WHERE deleted_at IS NULL AND id = $1;",
             [session_id],
             |r| {
                 Ok((
@@ -3780,7 +3796,7 @@ pub fn get_sociometry_analysis_on_conn(
             .prepare(
                 "SELECT id, full_name, COALESCE(nisn, ''), class_name
                  FROM students
-                 WHERE lower(trim(status)) IN ('active', 'aktif')
+                 WHERE deleted_at IS NULL AND lower(trim(status)) IN ('active', 'aktif')
                  ORDER BY full_name ASC;",
             )
             .map_err(|err| format!("Gagal membaca daftar siswa kelas sosiometri: {err}"))?;
@@ -4087,8 +4103,8 @@ pub fn list_alumni_tracer_on_conn(
                     COALESCE(t.notes, ''),
                     COALESCE(t.updated_at, '')
              FROM students s
-             LEFT JOIN alumni_tracer t ON t.student_id = CAST(s.id AS TEXT)
-             WHERE lower(trim(s.status)) IN ('alumni', 'lulus', 'pindah')
+             LEFT JOIN alumni_tracer t ON t.student_id = CAST(s.id AS TEXT) AND t.deleted_at IS NULL
+             WHERE s.deleted_at IS NULL AND lower(trim(s.status)) IN ('alumni', 'lulus', 'pindah')
                AND ($1 = '' OR COALESCE(NULLIF(trim(s.graduation_year), ''), NULLIF(trim(s.cohort_year), ''), '') = $1)
              ORDER BY COALESCE(s.graduation_year, '') DESC, s.full_name ASC;",
         )
@@ -4376,6 +4392,7 @@ pub fn list_spj_documents_on_conn(conn: &Connection) -> Result<Vec<SpjDocument>,
                     treasurer_nip, principal_name, principal_nip, package_description,
                     amount_idr, amount_words, vendor_name, notes, created_at
              FROM spj_documents
+             WHERE deleted_at IS NULL
              ORDER BY doc_date DESC, id DESC;",
         )
         .map_err(|err| format!("Gagal menyiapkan daftar dokumen SPJ BOS: {err}"))?;
@@ -4552,8 +4569,7 @@ pub fn delete_spj_document_on_conn(conn: &Connection, id: i64) -> Result<(), Str
     if id <= 0 {
         return Err("ID dokumen SPJ tidak valid.".to_string());
     }
-    conn.execute("DELETE FROM spj_documents WHERE id = $1;", [id])
-        .map_err(|err| format!("Gagal menghapus dokumen SPJ BOS: {err}"))?;
+    soft_delete_row(conn, "spj_documents", "id", &id.to_string())?;
     Ok(())
 }
 
@@ -4564,11 +4580,1001 @@ pub fn delete_spj_document(db_state: &DbState, id: i64) -> Result<(), String> {
     delete_spj_document_on_conn(conn, id)
 }
 
+// ==================== ABSENSI QR & POIN KEDISIPLINAN / PRESTASI ====================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttendanceEntryInput {
+    pub student_id: Option<i64>,
+    pub student_uuid: Option<String>,
+    pub academic_year: Option<String>,
+    pub log_date: String,
+    pub check_in_time: Option<String>,
+    pub status: String,
+    pub recorded_by_counselor_id: Option<String>,
+    pub recorded_by_device: Option<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttendanceLogRow {
+    pub id: String,
+    pub student_id: i64,
+    pub student_uuid: String,
+    pub student_name: String,
+    pub nisn: String,
+    pub class_name: String,
+    pub academic_year: String,
+    pub log_date: String,
+    pub check_in_time: Option<String>,
+    pub status: String,
+    pub recorded_by_counselor_id: Option<String>,
+    pub recorded_by_device: String,
+    pub notes: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListAttendanceFilter {
+    pub academic_year: Option<String>,
+    pub log_date: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub class_name: Option<String>,
+    pub counselor_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddBehaviorPointInput {
+    pub student_id: Option<i64>,
+    pub student_uuid: Option<String>,
+    pub academic_year: Option<String>,
+    pub occurred_at: Option<String>,
+    pub category: String,
+    pub title: String,
+    pub points: i64,
+    pub notes: Option<String>,
+    pub recorded_by_counselor_id: Option<String>,
+    pub recorded_by_device: Option<String>,
+    pub share_with_parent: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BehaviorPointRow {
+    pub id: String,
+    pub student_id: i64,
+    pub student_uuid: String,
+    pub student_name: String,
+    pub nisn: String,
+    pub class_name: String,
+    pub academic_year: String,
+    pub occurred_at: String,
+    pub category: String,
+    pub title: String,
+    pub points: i64,
+    pub notes: Option<String>,
+    pub recorded_by_counselor_id: Option<String>,
+    pub recorded_by_device: String,
+    pub share_with_parent: bool,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListBehaviorPointsFilter {
+    pub academic_year: Option<String>,
+    pub student_id: Option<i64>,
+    pub class_name: Option<String>,
+    pub category: Option<String>,
+    pub counselor_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttendancePointsSummaryFilter {
+    pub academic_year: Option<String>,
+    pub class_name: Option<String>,
+    pub counselor_id: Option<String>,
+    pub reference_date: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudentAttendancePointSummary {
+    pub student_id: i64,
+    pub student_uuid: String,
+    pub student_name: String,
+    pub class_name: String,
+    pub hadir_count: usize,
+    pub terlambat_count: usize,
+    pub izin_count: usize,
+    pub sakit_count: usize,
+    pub alpa_count: usize,
+    pub recent_30d_late_or_alpa: usize,
+    pub achievement_points: i64,
+    pub violation_points: i64,
+    pub net_points: i64,
+    pub is_early_warning: bool,
+    pub warning_reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassAttendancePointSummary {
+    pub class_name: String,
+    pub student_count: usize,
+    pub hadir_count: usize,
+    pub terlambat_count: usize,
+    pub izin_count: usize,
+    pub sakit_count: usize,
+    pub alpa_count: usize,
+    pub achievement_points: i64,
+    pub violation_points: i64,
+    pub early_warning_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttendancePointsSummary {
+    pub academic_year: String,
+    pub reference_date: String,
+    pub total_students: usize,
+    pub early_warning_count: usize,
+    pub student_summaries: Vec<StudentAttendancePointSummary>,
+    pub class_summaries: Vec<ClassAttendancePointSummary>,
+    pub early_warning_students: Vec<StudentAttendancePointSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudentQrCard {
+    pub student_id: i64,
+    pub student_uuid: String,
+    pub nisn: String,
+    pub full_name: String,
+    pub class_name: String,
+    pub qr_payload: String,
+}
+
+fn active_academic_year_on_conn(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT COALESCE(NULLIF(trim(active_academic_year), ''), '2025/2026')
+         FROM school_settings WHERE id = 1;",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .unwrap_or_else(|_| "2025/2026".to_string())
+}
+
+fn validate_ymd_date(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Err(format!("{field} harus berformat YYYY-MM-DD."));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_attendance_status(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hadir" => Ok("hadir"),
+        "terlambat" => Ok("terlambat"),
+        "izin" => Ok("izin"),
+        "sakit" => Ok("sakit"),
+        "alpa" | "alpha" => Ok("alpa"),
+        other => Err(format!("Status kehadiran '{other}' tidak valid.")),
+    }
+}
+
+fn normalize_behavior_category(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pelanggaran" => Ok("pelanggaran"),
+        "prestasi" => Ok("prestasi"),
+        other => Err(format!("Kategori poin '{other}' harus 'pelanggaran' atau 'prestasi'.")),
+    }
+}
+
+fn resolve_student_for_sync_record(
+    conn: &Connection,
+    student_id: Option<i64>,
+    student_uuid: Option<&str>,
+) -> Result<(i64, String, String, String, String, String), String> {
+    let clean_uuid = student_uuid.map(str::trim).filter(|s| !s.is_empty());
+    let row = if let Some(uuid) = clean_uuid {
+        conn.query_row(
+            "SELECT id, COALESCE(sync_uuid, ''), full_name, COALESCE(nisn, ''), class_name, COALESCE(status, 'active')
+             FROM students
+             WHERE sync_uuid = $1 AND deleted_at IS NULL
+             LIMIT 1;",
+            [uuid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+    } else if let Some(sid) = student_id.filter(|&id| id > 0) {
+        conn.query_row(
+            "SELECT id, COALESCE(sync_uuid, ''), full_name, COALESCE(nisn, ''), class_name, COALESCE(status, 'active')
+             FROM students
+             WHERE id = $1 AND deleted_at IS NULL
+             LIMIT 1;",
+            [sid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+    } else {
+        return Err("studentId atau studentUuid wajib diisi.".to_string());
+    };
+
+    let (id, mut suuid, full_name, nisn, class_name, status): (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = row.map_err(|_| "Data siswa tidak ditemukan atau sudah dihapus.".to_string())?;
+    if suuid.trim().is_empty() {
+        suuid = generate_uuid_v4()?;
+        conn.execute(
+            "UPDATE students SET sync_uuid = $1, updated_at = $2 WHERE id = $3;",
+            params![suuid, now_utc_iso(), id],
+        )
+        .map_err(|err| format!("Gagal melengkapi sync_uuid siswa: {err}"))?;
+    }
+    Ok((id, suuid, full_name, nisn, class_name, status))
+}
+
+fn counselor_assigned_class_keys(
+    conn: &Connection,
+    counselor_id: Option<&str>,
+    academic_year: Option<&str>,
+) -> Result<Option<HashSet<String>>, String> {
+    let Some(cid) = counselor_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let year = academic_year.map(str::trim).unwrap_or("");
+    let mut stmt = conn
+        .prepare(
+            "SELECT class_name FROM bk_class_assignments
+             WHERE deleted_at IS NULL AND counselor_id = $1 AND ($2 = '' OR academic_year = $2);",
+        )
+        .map_err(|err| format!("Gagal membaca cakupan rombel Guru BK: {err}"))?;
+    let keys: HashSet<String> = stmt
+        .query_map(params![cid, year], |r| r.get::<_, String>(0))
+        .map_err(|err| err.to_string())?
+        .filter_map(Result::ok)
+        .map(|cls| normalize_class_key(&cls))
+        .filter(|k| !k.is_empty())
+        .collect();
+    Ok(Some(keys))
+}
+
+pub fn bk_record_attendance_on_conn(
+    conn: &Connection,
+    items: Vec<AttendanceEntryInput>,
+) -> Result<Vec<AttendanceLogRow>, String> {
+    if items.is_empty() {
+        return Err("Daftar absensi tidak boleh kosong.".to_string());
+    }
+    let default_year = active_academic_year_on_conn(conn);
+    let now = now_utc_iso();
+
+    conn.execute_batch("SAVEPOINT sp_record_attendance;")
+        .map_err(|err| format!("Gagal memulai transaksi absensi: {err}"))?;
+
+    let res = (|| -> Result<Vec<AttendanceLogRow>, String> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let log_date = validate_ymd_date(&item.log_date, "Tanggal absensi")?;
+            let status = normalize_attendance_status(&item.status)?;
+            let (sid, suuid, full_name, nisn, class_name, st_status) = resolve_student_for_sync_record(
+                conn,
+                item.student_id,
+                item.student_uuid.as_deref(),
+            )?;
+            if matches!(
+                st_status.trim().to_ascii_lowercase().as_str(),
+                "alumni" | "lulus" | "pindah"
+            ) {
+                return Err(format!(
+                    "Siswa '{full_name}' berstatus alumni/pindah dan tidak dapat dicatat absensinya."
+                ));
+            }
+            let year = opt_trimmed(item.academic_year).unwrap_or_else(|| default_year.clone());
+            let check_in_time = opt_trimmed(item.check_in_time);
+            let counselor_id = opt_trimmed(item.recorded_by_counselor_id);
+            let device = opt_trimmed(item.recorded_by_device).unwrap_or_else(|| "desktop".to_string());
+            let notes = opt_trimmed(item.notes);
+            let new_id = generate_uuid_v4()?;
+
+            conn.execute(
+                "INSERT INTO attendance_logs (
+                    id, student_id, student_uuid, academic_year, log_date, check_in_time,
+                    status, recorded_by_counselor_id, recorded_by_device, notes, updated_at, deleted_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL)
+                 ON CONFLICT(student_uuid, log_date) DO UPDATE SET
+                    student_id = excluded.student_id,
+                    academic_year = excluded.academic_year,
+                    check_in_time = excluded.check_in_time,
+                    status = excluded.status,
+                    recorded_by_counselor_id = excluded.recorded_by_counselor_id,
+                    recorded_by_device = excluded.recorded_by_device,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at,
+                    deleted_at = NULL;",
+                params![
+                    new_id,
+                    sid,
+                    suuid,
+                    year,
+                    log_date,
+                    check_in_time,
+                    status,
+                    counselor_id,
+                    device,
+                    notes,
+                    now
+                ],
+            )
+            .map_err(|err| format!("Gagal menyimpan absensi '{full_name}': {err}"))?;
+
+            let actual_id: String = conn
+                .query_row(
+                    "SELECT id FROM attendance_logs WHERE student_uuid = $1 AND log_date = $2;",
+                    params![suuid, log_date],
+                    |r| r.get(0),
+                )
+                .map_err(|err| format!("Gagal membaca ID absensi tersimpan: {err}"))?;
+
+            out.push(AttendanceLogRow {
+                id: actual_id,
+                student_id: sid,
+                student_uuid: suuid,
+                student_name: full_name,
+                nisn,
+                class_name,
+                academic_year: year,
+                log_date,
+                check_in_time,
+                status: status.to_string(),
+                recorded_by_counselor_id: counselor_id,
+                recorded_by_device: device,
+                notes,
+                updated_at: now.clone(),
+            });
+        }
+        Ok(out)
+    })();
+
+    match res {
+        Ok(rows) => {
+            conn.execute_batch("RELEASE SAVEPOINT sp_record_attendance;")
+                .map_err(|err| format!("Gagal menyelesaikan transaksi absensi: {err}"))?;
+            Ok(rows)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT sp_record_attendance; RELEASE SAVEPOINT sp_record_attendance;");
+            Err(err)
+        }
+    }
+}
+
+pub fn bk_record_attendance(
+    db_state: &DbState,
+    items: Vec<AttendanceEntryInput>,
+) -> Result<Vec<AttendanceLogRow>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_record_attendance_on_conn(conn, items)
+}
+
+pub fn bk_list_attendance_on_conn(
+    conn: &Connection,
+    filter: ListAttendanceFilter,
+) -> Result<Vec<AttendanceLogRow>, String> {
+    let year = opt_trimmed(filter.academic_year);
+    let log_date = opt_trimmed(filter.log_date);
+    let start_date = opt_trimmed(filter.start_date);
+    let end_date = opt_trimmed(filter.end_date);
+    let class_key = opt_trimmed(filter.class_name).map(|c| normalize_class_key(&c));
+    let allowed_classes = counselor_assigned_class_keys(
+        conn,
+        filter.counselor_id.as_deref(),
+        year.as_deref(),
+    )?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.student_id, a.student_uuid, s.full_name, COALESCE(s.nisn, ''),
+                    s.class_name, a.academic_year, a.log_date, a.check_in_time, a.status,
+                    a.recorded_by_counselor_id, a.recorded_by_device, a.notes, a.updated_at
+             FROM attendance_logs a
+             JOIN students s ON s.id = a.student_id
+             WHERE a.deleted_at IS NULL
+               AND s.deleted_at IS NULL
+               AND ($1 IS NULL OR a.academic_year = $1)
+               AND ($2 IS NULL OR a.log_date = $2)
+               AND ($3 IS NULL OR a.log_date >= $3)
+               AND ($4 IS NULL OR a.log_date <= $4)
+             ORDER BY a.log_date DESC, s.class_name ASC, s.full_name ASC;",
+        )
+        .map_err(|err| format!("Gagal menyiapkan daftar absensi: {err}"))?;
+
+    let rows = stmt
+        .query_map(params![year, log_date, start_date, end_date], |r| {
+            Ok(AttendanceLogRow {
+                id: r.get(0)?,
+                student_id: r.get(1)?,
+                student_uuid: r.get(2)?,
+                student_name: r.get(3)?,
+                nisn: r.get(4)?,
+                class_name: r.get(5)?,
+                academic_year: r.get(6)?,
+                log_date: r.get(7)?,
+                check_in_time: r.get(8)?,
+                status: r.get(9)?,
+                recorded_by_counselor_id: r.get(10)?,
+                recorded_by_device: r.get(11)?,
+                notes: r.get(12)?,
+                updated_at: r.get(13)?,
+            })
+        })
+        .map_err(|err| format!("Gagal membaca daftar absensi: {err}"))?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        let row = r.map_err(|err| format!("Gagal memindai baris absensi: {err}"))?;
+        let rkey = normalize_class_key(&row.class_name);
+        if let Some(ref ck) = class_key
+            && &rkey != ck
+        {
+            continue;
+        }
+        if let Some(ref allowed) = allowed_classes
+            && !allowed.contains(&rkey)
+        {
+            continue;
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+pub fn bk_list_attendance(
+    db_state: &DbState,
+    filter: ListAttendanceFilter,
+) -> Result<Vec<AttendanceLogRow>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_list_attendance_on_conn(conn, filter)
+}
+
+pub fn bk_delete_attendance_on_conn(conn: &Connection, id: &str) -> Result<(), String> {
+    let clean = id.trim();
+    if clean.is_empty() {
+        return Err("ID absensi tidak valid.".to_string());
+    }
+    soft_delete_row(conn, "attendance_logs", "id", clean)?;
+    Ok(())
+}
+
+pub fn bk_delete_attendance(db_state: &DbState, id: String) -> Result<(), String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_delete_attendance_on_conn(conn, &id)
+}
+
+pub fn bk_add_behavior_point_on_conn(
+    conn: &Connection,
+    input: AddBehaviorPointInput,
+) -> Result<BehaviorPointRow, String> {
+    let category = normalize_behavior_category(&input.category)?;
+    let title = input.title.trim().to_string();
+    if title.is_empty() {
+        return Err("Judul pelanggaran atau prestasi wajib diisi.".to_string());
+    }
+    if input.points == 0 {
+        return Err("Nilai poin tidak boleh nol.".to_string());
+    }
+    let normalized_points = if category == "prestasi" {
+        input.points.abs()
+    } else {
+        -input.points.abs()
+    };
+
+    let (sid, suuid, full_name, nisn, class_name, _) =
+        resolve_student_for_sync_record(conn, input.student_id, input.student_uuid.as_deref())?;
+    let year = opt_trimmed(input.academic_year).unwrap_or_else(|| active_academic_year_on_conn(conn));
+    let now = now_utc_iso();
+    let occurred_at = opt_trimmed(input.occurred_at).unwrap_or_else(|| now[..16].replace('T', " "));
+    let notes = opt_trimmed(input.notes);
+    let counselor_id = opt_trimmed(input.recorded_by_counselor_id);
+    let device = opt_trimmed(input.recorded_by_device).unwrap_or_else(|| "desktop".to_string());
+    let share_with_parent = input.share_with_parent.unwrap_or(true);
+    let id = generate_uuid_v4()?;
+
+    conn.execute(
+        "INSERT INTO behavior_points (
+            id, student_id, student_uuid, academic_year, occurred_at, category, title, points,
+            notes, recorded_by_counselor_id, recorded_by_device, share_with_parent, updated_at, deleted_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL);",
+        params![
+            id,
+            sid,
+            suuid,
+            year,
+            occurred_at,
+            category,
+            title,
+            normalized_points,
+            notes,
+            counselor_id,
+            device,
+            if share_with_parent { 1i64 } else { 0i64 },
+            now
+        ],
+    )
+    .map_err(|err| format!("Gagal menyimpan poin perilaku siswa: {err}"))?;
+
+    Ok(BehaviorPointRow {
+        id,
+        student_id: sid,
+        student_uuid: suuid,
+        student_name: full_name,
+        nisn,
+        class_name,
+        academic_year: year,
+        occurred_at,
+        category: category.to_string(),
+        title,
+        points: normalized_points,
+        notes,
+        recorded_by_counselor_id: counselor_id,
+        recorded_by_device: device,
+        share_with_parent,
+        updated_at: now,
+    })
+}
+
+pub fn bk_add_behavior_point(
+    db_state: &DbState,
+    input: AddBehaviorPointInput,
+) -> Result<BehaviorPointRow, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_add_behavior_point_on_conn(conn, input)
+}
+
+pub fn bk_list_behavior_points_on_conn(
+    conn: &Connection,
+    filter: ListBehaviorPointsFilter,
+) -> Result<Vec<BehaviorPointRow>, String> {
+    let year = opt_trimmed(filter.academic_year);
+    let category = match opt_trimmed(filter.category) {
+        Some(c) => Some(normalize_behavior_category(&c)?.to_string()),
+        None => None,
+    };
+    let class_key = opt_trimmed(filter.class_name).map(|c| normalize_class_key(&c));
+    let allowed_classes = counselor_assigned_class_keys(
+        conn,
+        filter.counselor_id.as_deref(),
+        year.as_deref(),
+    )?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT b.id, b.student_id, b.student_uuid, s.full_name, COALESCE(s.nisn, ''),
+                    s.class_name, b.academic_year, b.occurred_at, b.category, b.title, b.points,
+                    b.notes, b.recorded_by_counselor_id, b.recorded_by_device,
+                    b.share_with_parent, b.updated_at
+             FROM behavior_points b
+             JOIN students s ON s.id = b.student_id
+             WHERE b.deleted_at IS NULL
+               AND s.deleted_at IS NULL
+               AND ($1 IS NULL OR b.academic_year = $1)
+               AND ($2 IS NULL OR b.student_id = $2)
+               AND ($3 IS NULL OR b.category = $3)
+             ORDER BY b.occurred_at DESC, b.rowid DESC;",
+        )
+        .map_err(|err| format!("Gagal menyiapkan daftar poin perilaku: {err}"))?;
+
+    let rows = stmt
+        .query_map(params![year, filter.student_id, category], |r| {
+            Ok(BehaviorPointRow {
+                id: r.get(0)?,
+                student_id: r.get(1)?,
+                student_uuid: r.get(2)?,
+                student_name: r.get(3)?,
+                nisn: r.get(4)?,
+                class_name: r.get(5)?,
+                academic_year: r.get(6)?,
+                occurred_at: r.get(7)?,
+                category: r.get(8)?,
+                title: r.get(9)?,
+                points: r.get(10)?,
+                notes: r.get(11)?,
+                recorded_by_counselor_id: r.get(12)?,
+                recorded_by_device: r.get(13)?,
+                share_with_parent: r.get::<_, i64>(14).unwrap_or(1) != 0,
+                updated_at: r.get(15)?,
+            })
+        })
+        .map_err(|err| format!("Gagal membaca daftar poin perilaku: {err}"))?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        let row = r.map_err(|err| format!("Gagal memindai baris poin perilaku: {err}"))?;
+        let rkey = normalize_class_key(&row.class_name);
+        if let Some(ref ck) = class_key
+            && &rkey != ck
+        {
+            continue;
+        }
+        if let Some(ref allowed) = allowed_classes
+            && !allowed.contains(&rkey)
+        {
+            continue;
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+pub fn bk_list_behavior_points(
+    db_state: &DbState,
+    filter: ListBehaviorPointsFilter,
+) -> Result<Vec<BehaviorPointRow>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_list_behavior_points_on_conn(conn, filter)
+}
+
+pub fn bk_delete_behavior_point_on_conn(conn: &Connection, id: &str) -> Result<(), String> {
+    let clean = id.trim();
+    if clean.is_empty() {
+        return Err("ID poin perilaku tidak valid.".to_string());
+    }
+    soft_delete_row(conn, "behavior_points", "id", clean)?;
+    Ok(())
+}
+
+pub fn bk_delete_behavior_point(db_state: &DbState, id: String) -> Result<(), String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_delete_behavior_point_on_conn(conn, &id)
+}
+
+fn compute_early_warning_students_on_conn(
+    conn: &Connection,
+    academic_year: Option<&str>,
+    class_name: Option<&str>,
+    counselor_id: Option<&str>,
+    reference_date: &str,
+) -> Result<Vec<StudentAttendancePointSummary>, String> {
+    let summary = bk_get_attendance_points_summary_on_conn(
+        conn,
+        AttendancePointsSummaryFilter {
+            academic_year: academic_year.map(ToOwned::to_owned),
+            class_name: class_name.map(ToOwned::to_owned),
+            counselor_id: counselor_id.map(ToOwned::to_owned),
+            reference_date: Some(reference_date.to_string()),
+        },
+    )?;
+    Ok(summary.early_warning_students)
+}
+
+pub fn bk_get_attendance_points_summary_on_conn(
+    conn: &Connection,
+    filter: AttendancePointsSummaryFilter,
+) -> Result<AttendancePointsSummary, String> {
+    let acad_year = opt_trimmed(filter.academic_year).unwrap_or_else(|| active_academic_year_on_conn(conn));
+    let ref_date = match opt_trimmed(filter.reference_date) {
+        Some(d) => validate_ymd_date(&d, "Tanggal referensi")?,
+        None => today_ymd_utc(),
+    };
+    let class_key_filter = opt_trimmed(filter.class_name).map(|c| normalize_class_key(&c));
+    let allowed_classes = counselor_assigned_class_keys(
+        conn,
+        filter.counselor_id.as_deref(),
+        Some(&acad_year),
+    )?;
+
+    let mut students_map: HashMap<i64, StudentAttendancePointSummary> = HashMap::new();
+    let mut ordered_ids: Vec<i64> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, COALESCE(sync_uuid, ''), full_name, class_name
+                 FROM students
+                 WHERE deleted_at IS NULL AND lower(trim(status)) IN ('active', 'aktif')
+                 ORDER BY class_name ASC, full_name ASC;",
+            )
+            .map_err(|err| format!("Gagal membaca daftar siswa untuk rekap absensi: {err}"))?;
+        let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let sid: i64 = r.get(0).unwrap_or(0);
+            let suuid: String = r.get(1).unwrap_or_default();
+            let full_name: String = r.get(2).unwrap_or_default();
+            let class_name: String = r.get(3).unwrap_or_default();
+            let rkey = normalize_class_key(&class_name);
+            if let Some(ref ck) = class_key_filter
+                && &rkey != ck
+            {
+                continue;
+            }
+            if let Some(ref allowed) = allowed_classes
+                && !allowed.contains(&rkey)
+            {
+                continue;
+            }
+            ordered_ids.push(sid);
+            students_map.insert(
+                sid,
+                StudentAttendancePointSummary {
+                    student_id: sid,
+                    student_uuid: suuid,
+                    student_name: full_name,
+                    class_name,
+                    hadir_count: 0,
+                    terlambat_count: 0,
+                    izin_count: 0,
+                    sakit_count: 0,
+                    alpa_count: 0,
+                    recent_30d_late_or_alpa: 0,
+                    achievement_points: 0,
+                    violation_points: 0,
+                    net_points: 0,
+                    is_early_warning: false,
+                    warning_reasons: Vec::new(),
+                },
+            );
+        }
+    }
+
+    {
+        let cutoff_30d: String = conn
+            .query_row("SELECT date($1, '-30 days');", [&ref_date], |r| r.get(0))
+            .unwrap_or_else(|_| ref_date.clone());
+        let mut stmt = conn
+            .prepare(
+                "SELECT student_id, status, log_date
+                 FROM attendance_logs
+                 WHERE deleted_at IS NULL AND academic_year = $1;",
+            )
+            .map_err(|err| format!("Gagal membaca rekap absensi siswa: {err}"))?;
+        let mut rows = stmt.query([&acad_year]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let sid: i64 = r.get(0).unwrap_or(0);
+            let status: String = r.get(1).unwrap_or_default();
+            let log_date: String = r.get(2).unwrap_or_default();
+            let in_30d = log_date >= cutoff_30d && log_date <= ref_date;
+            let Some(st) = students_map.get_mut(&sid) else {
+                continue;
+            };
+            match status.as_str() {
+                "hadir" => st.hadir_count += 1,
+                "terlambat" => {
+                    st.terlambat_count += 1;
+                    if in_30d {
+                        st.recent_30d_late_or_alpa += 1;
+                    }
+                }
+                "izin" => st.izin_count += 1,
+                "sakit" => st.sakit_count += 1,
+                "alpa" => {
+                    st.alpa_count += 1;
+                    if in_30d {
+                        st.recent_30d_late_or_alpa += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT student_id, category, points
+                 FROM behavior_points
+                 WHERE deleted_at IS NULL AND academic_year = $1;",
+            )
+            .map_err(|err| format!("Gagal membaca rekap poin perilaku siswa: {err}"))?;
+        let mut rows = stmt.query([&acad_year]).map_err(|err| err.to_string())?;
+        while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+            let sid: i64 = r.get(0).unwrap_or(0);
+            let category: String = r.get(1).unwrap_or_default();
+            let pts: i64 = r.get(2).unwrap_or(0);
+            let Some(st) = students_map.get_mut(&sid) else {
+                continue;
+            };
+            if category == "prestasi" {
+                st.achievement_points += pts.abs();
+            } else {
+                st.violation_points += -pts.abs();
+            }
+            st.net_points = st.achievement_points + st.violation_points;
+        }
+    }
+
+    let mut class_map: HashMap<String, ClassAttendancePointSummary> = HashMap::new();
+    let mut student_summaries = Vec::with_capacity(ordered_ids.len());
+    let mut early_warning_students = Vec::new();
+
+    for sid in ordered_ids {
+        let Some(mut st) = students_map.remove(&sid) else {
+            continue;
+        };
+        if st.recent_30d_late_or_alpa >= 3 {
+            st.warning_reasons.push(format!(
+                "Terlambat/Alpa {}x dalam 30 hari terakhir",
+                st.recent_30d_late_or_alpa
+            ));
+        }
+        if st.violation_points <= -30 {
+            st.warning_reasons.push(format!(
+                "Akumulasi poin pelanggaran {} poin",
+                st.violation_points
+            ));
+        }
+        st.is_early_warning = !st.warning_reasons.is_empty();
+
+        let cls_entry = class_map
+            .entry(st.class_name.clone())
+            .or_insert_with(|| ClassAttendancePointSummary {
+                class_name: st.class_name.clone(),
+                student_count: 0,
+                hadir_count: 0,
+                terlambat_count: 0,
+                izin_count: 0,
+                sakit_count: 0,
+                alpa_count: 0,
+                achievement_points: 0,
+                violation_points: 0,
+                early_warning_count: 0,
+            });
+        cls_entry.student_count += 1;
+        cls_entry.hadir_count += st.hadir_count;
+        cls_entry.terlambat_count += st.terlambat_count;
+        cls_entry.izin_count += st.izin_count;
+        cls_entry.sakit_count += st.sakit_count;
+        cls_entry.alpa_count += st.alpa_count;
+        cls_entry.achievement_points += st.achievement_points;
+        cls_entry.violation_points += st.violation_points;
+        if st.is_early_warning {
+            cls_entry.early_warning_count += 1;
+            early_warning_students.push(st.clone());
+        }
+        student_summaries.push(st);
+    }
+
+    let mut class_summaries: Vec<ClassAttendancePointSummary> = class_map.into_values().collect();
+    class_summaries.sort_by(|a, b| a.class_name.cmp(&b.class_name));
+    early_warning_students.sort_by(|a, b| {
+        a.violation_points
+            .cmp(&b.violation_points)
+            .then_with(|| b.recent_30d_late_or_alpa.cmp(&a.recent_30d_late_or_alpa))
+    });
+
+    Ok(AttendancePointsSummary {
+        academic_year: acad_year,
+        reference_date: ref_date,
+        total_students: student_summaries.len(),
+        early_warning_count: early_warning_students.len(),
+        student_summaries,
+        class_summaries,
+        early_warning_students,
+    })
+}
+
+pub fn bk_get_attendance_points_summary(
+    db_state: &DbState,
+    filter: AttendancePointsSummaryFilter,
+) -> Result<AttendancePointsSummary, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_get_attendance_points_summary_on_conn(conn, filter)
+}
+
+pub fn bk_list_student_qr_cards_on_conn(
+    conn: &Connection,
+    class_name: Option<&str>,
+    counselor_id: Option<&str>,
+    academic_year: Option<&str>,
+) -> Result<Vec<StudentQrCard>, String> {
+    let class_key_filter = class_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_class_key);
+    let allowed_classes = counselor_assigned_class_keys(conn, counselor_id, academic_year)?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, COALESCE(sync_uuid, ''), COALESCE(nisn, ''), full_name, class_name
+             FROM students
+             WHERE deleted_at IS NULL
+               AND lower(trim(status)) IN ('active', 'aktif')
+             ORDER BY class_name ASC, full_name ASC;",
+        )
+        .map_err(|err| format!("Gagal menyiapkan kartu QR siswa: {err}"))?;
+
+    let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next().map_err(|err| err.to_string())? {
+        let sid: i64 = r.get(0).unwrap_or(0);
+        let mut suuid: String = r.get(1).unwrap_or_default();
+        let nisn: String = r.get(2).unwrap_or_default();
+        let full_name: String = r.get(3).unwrap_or_default();
+        let cls: String = r.get(4).unwrap_or_default();
+        let rkey = normalize_class_key(&cls);
+        if let Some(ref ck) = class_key_filter
+            && &rkey != ck
+        {
+            continue;
+        }
+        if let Some(ref allowed) = allowed_classes
+            && !allowed.contains(&rkey)
+        {
+            continue;
+        }
+        if suuid.trim().is_empty() {
+            suuid = generate_uuid_v4()?;
+            conn.execute(
+                "UPDATE students SET sync_uuid = $1, updated_at = $2 WHERE id = $3;",
+                params![suuid, now_utc_iso(), sid],
+            )
+            .map_err(|err| format!("Gagal melengkapi sync_uuid kartu QR siswa: {err}"))?;
+        }
+        out.push(StudentQrCard {
+            student_id: sid,
+            qr_payload: format!("SBKQR:v1:{suuid}"),
+            student_uuid: suuid,
+            nisn,
+            full_name,
+            class_name: cls,
+        });
+    }
+    Ok(out)
+}
+
+pub fn bk_list_student_qr_cards(
+    db_state: &DbState,
+    class_name: Option<String>,
+    counselor_id: Option<String>,
+    academic_year: Option<String>,
+) -> Result<Vec<StudentQrCard>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    bk_list_student_qr_cards_on_conn(
+        conn,
+        class_name.as_deref(),
+        counselor_id.as_deref(),
+        academic_year.as_deref(),
+    )
+}
+
 // --- Mode Data Demo Terisolasi (demo_sandbox.db) ---
 
 pub fn seed_demo_sandbox_on_conn(conn: &Connection, reset_existing: bool) -> Result<(), String> {
     if reset_existing {
         for tbl in [
+            "attendance_logs",
+            "behavior_points",
             "sociometry_choices",
             "sociometry_sessions",
             "alumni_tracer",
@@ -4858,6 +5864,167 @@ pub fn seed_demo_sandbox_on_conn(conn: &Connection, reset_existing: bool) -> Res
             notes: "Contoh kuitansi SPJ BOS/RKAS pada Mode Demo.".to_string(),
         },
     )?;
+
+    // Isi sync_uuid siswa demo agar absensi & poin demo konsisten.
+    let demo_students: Vec<(i64, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, full_name, COALESCE(sync_uuid, '')
+                 FROM students
+                 WHERE deleted_at IS NULL AND lower(trim(status)) IN ('active', 'aktif')
+                 ORDER BY id ASC;",
+            )
+            .map_err(|err| err.to_string())?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|err| err.to_string())?
+            .filter_map(Result::ok)
+            .collect()
+    };
+    for (sid, _, suuid) in &demo_students {
+        if suuid.trim().is_empty() {
+            let uuid = generate_uuid_v4()?;
+            conn.execute(
+                "UPDATE students SET sync_uuid = $1, updated_at = $2 WHERE id = $3;",
+                params![uuid, now_utc_iso(), sid],
+            )
+            .map_err(|err| err.to_string())?;
+        }
+    }
+
+    let today = today_ymd_utc();
+    let d_minus_1: String = conn
+        .query_row("SELECT date($1, '-1 days');", [&today], |r| r.get(0))
+        .unwrap_or_else(|_| today.clone());
+    let d_minus_2: String = conn
+        .query_row("SELECT date($1, '-2 days');", [&today], |r| r.get(0))
+        .unwrap_or_else(|_| today.clone());
+    let d_minus_3: String = conn
+        .query_row("SELECT date($1, '-3 days');", [&today], |r| r.get(0))
+        .unwrap_or_else(|_| today.clone());
+
+    if let Some((sid_ew1, _, _)) = demo_students.iter().find(|(_, n, _)| n.contains("Dimas")) {
+        let _ = bk_record_attendance_on_conn(
+            conn,
+            vec![
+                AttendanceEntryInput {
+                    student_id: Some(*sid_ew1),
+                    student_uuid: None,
+                    academic_year: Some("2026/2027".to_string()),
+                    log_date: d_minus_3.clone(),
+                    check_in_time: Some("07:25:00".to_string()),
+                    status: "terlambat".to_string(),
+                    recorded_by_counselor_id: Some("demo-cns-1".to_string()),
+                    recorded_by_device: Some("desktop".to_string()),
+                    notes: Some("Terlambat masuk jam pertama (Demo)".to_string()),
+                },
+                AttendanceEntryInput {
+                    student_id: Some(*sid_ew1),
+                    student_uuid: None,
+                    academic_year: Some("2026/2027".to_string()),
+                    log_date: d_minus_2.clone(),
+                    check_in_time: Some("07:32:00".to_string()),
+                    status: "terlambat".to_string(),
+                    recorded_by_counselor_id: Some("demo-cns-1".to_string()),
+                    recorded_by_device: Some("desktop".to_string()),
+                    notes: Some("Terlambat apel pagi (Demo)".to_string()),
+                },
+                AttendanceEntryInput {
+                    student_id: Some(*sid_ew1),
+                    student_uuid: None,
+                    academic_year: Some("2026/2027".to_string()),
+                    log_date: d_minus_1.clone(),
+                    check_in_time: None,
+                    status: "alpa".to_string(),
+                    recorded_by_counselor_id: Some("demo-cns-1".to_string()),
+                    recorded_by_device: Some("desktop".to_string()),
+                    notes: Some("Tanpa keterangan (Demo)".to_string()),
+                },
+            ],
+        )?;
+        let _ = bk_add_behavior_point_on_conn(
+            conn,
+            AddBehaviorPointInput {
+                student_id: Some(*sid_ew1),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                occurred_at: Some(format!("{d_minus_2} 08:00")),
+                category: "pelanggaran".to_string(),
+                title: "Terlambat berulang & tidak membawa tugas".to_string(),
+                points: 20,
+                notes: Some("Perlu tindak lanjut pembinaan disiplin".to_string()),
+                recorded_by_counselor_id: Some("demo-cns-1".to_string()),
+                recorded_by_device: Some("desktop".to_string()),
+                share_with_parent: Some(true),
+            },
+        )?;
+        let _ = bk_add_behavior_point_on_conn(
+            conn,
+            AddBehaviorPointInput {
+                student_id: Some(*sid_ew1),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                occurred_at: Some(format!("{d_minus_1} 09:30")),
+                category: "pelanggaran".to_string(),
+                title: "Alpa tanpa keterangan wali".to_string(),
+                points: 15,
+                notes: Some("Memicu ambang Early Warning poin".to_string()),
+                recorded_by_counselor_id: Some("demo-cns-1".to_string()),
+                recorded_by_device: Some("desktop".to_string()),
+                share_with_parent: Some(true),
+            },
+        )?;
+    }
+
+    if let Some((sid_ew2, _, _)) = demo_students.iter().find(|(_, n, _)| !n.contains("Dimas")) {
+        let _ = bk_record_attendance_on_conn(
+            conn,
+            vec![AttendanceEntryInput {
+                student_id: Some(*sid_ew2),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                log_date: today.clone(),
+                check_in_time: Some("06:50:00".to_string()),
+                status: "hadir".to_string(),
+                recorded_by_counselor_id: Some("demo-cns-1".to_string()),
+                recorded_by_device: Some("desktop".to_string()),
+                notes: Some("Scan QR tepat waktu (Demo)".to_string()),
+            }],
+        )?;
+        let _ = bk_add_behavior_point_on_conn(
+            conn,
+            AddBehaviorPointInput {
+                student_id: Some(*sid_ew2),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                occurred_at: Some(format!("{today} 10:00")),
+                category: "prestasi".to_string(),
+                title: "Juara Lomba Karya Ilmiah Remaja Tingkat Kota".to_string(),
+                points: 25,
+                notes: Some("Apresiasi prestasi akademik siswa".to_string()),
+                recorded_by_counselor_id: Some("demo-cns-1".to_string()),
+                recorded_by_device: Some("desktop".to_string()),
+                share_with_parent: Some(true),
+            },
+        )?;
+    }
+    if let Some((sid_ew3, _, _)) = demo_students.get(2) {
+        let _ = bk_add_behavior_point_on_conn(
+            conn,
+            AddBehaviorPointInput {
+                student_id: Some(*sid_ew3),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                occurred_at: Some(format!("{d_minus_1} 11:00")),
+                category: "pelanggaran".to_string(),
+                title: "Pelanggaran tata tertib seragam berulang".to_string(),
+                points: 30,
+                notes: Some("Sampel Early Warning kedua pada Mode Demo".to_string()),
+                recorded_by_counselor_id: Some("demo-cns-1".to_string()),
+                recorded_by_device: Some("desktop".to_string()),
+                share_with_parent: Some(true),
+            },
+        )?;
+    }
 
     Ok(())
 }
@@ -6583,5 +7750,267 @@ mod tests {
         assert!(list_alumni_tracer(&locked, None).unwrap_err().contains("terkunci"));
         assert!(list_spj_documents(&locked).unwrap_err().contains("terkunci"));
         assert!(reset_demo_mode(&locked).unwrap_err().contains("Mode Demo"));
+    }
+
+    #[test]
+    fn attendance_upsert_alumni_rejection_points_sign_soft_delete_and_early_warning() {
+        let (_dir, state) = setup_unlocked("c1_att_points");
+        let guard = state.lock_conn().unwrap();
+        let conn = guard.as_ref().unwrap();
+
+        conn.execute(
+            "INSERT INTO students (nisn, full_name, class_name, status)
+             VALUES ('3001', 'Andi Aktif', 'X-A', 'active'),
+                    ('3002', 'Budi Alumni', 'XII-A', 'alumni'),
+                    ('3003', 'Citra Poin', 'X-A', 'active');",
+            [],
+        )
+        .unwrap();
+        crate::db::ensure_schema_columns(conn).unwrap();
+
+        let s_andi: i64 = conn
+            .query_row("SELECT id FROM students WHERE nisn = '3001';", [], |r| r.get(0))
+            .unwrap();
+        let s_budi: i64 = conn
+            .query_row("SELECT id FROM students WHERE nisn = '3002';", [], |r| r.get(0))
+            .unwrap();
+        let s_citra: i64 = conn
+            .query_row("SELECT id FROM students WHERE nisn = '3003';", [], |r| r.get(0))
+            .unwrap();
+
+        // 1. Upsert absensi pada tanggal yang sama tidak menduplikasi baris
+        let r1 = bk_record_attendance_on_conn(
+            conn,
+            vec![AttendanceEntryInput {
+                student_id: Some(s_andi),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                log_date: "2026-10-10".to_string(),
+                check_in_time: Some("07:20:00".to_string()),
+                status: "terlambat".to_string(),
+                recorded_by_counselor_id: None,
+                recorded_by_device: None,
+                notes: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].status, "terlambat");
+
+        let r2 = bk_record_attendance_on_conn(
+            conn,
+            vec![AttendanceEntryInput {
+                student_id: Some(s_andi),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                log_date: "2026-10-10".to_string(),
+                check_in_time: Some("06:55:00".to_string()),
+                status: "hadir".to_string(),
+                recorded_by_counselor_id: None,
+                recorded_by_device: None,
+                notes: Some("Koreksi scan".to_string()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(r2[0].id, r1[0].id);
+        assert_eq!(r2[0].status, "hadir");
+
+        // 2. Tolak siswa alumni
+        let err_alumni = bk_record_attendance_on_conn(
+            conn,
+            vec![AttendanceEntryInput {
+                student_id: Some(s_budi),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                log_date: "2026-10-10".to_string(),
+                check_in_time: None,
+                status: "hadir".to_string(),
+                recorded_by_counselor_id: None,
+                recorded_by_device: None,
+                notes: None,
+            }],
+        )
+        .unwrap_err();
+        assert!(err_alumni.contains("alumni"));
+
+        // 3. Rekam 3x terlambat/alpa dalam 30 hari untuk Andi -> Early Warning
+        bk_record_attendance_on_conn(
+            conn,
+            vec![
+                AttendanceEntryInput {
+                    student_id: Some(s_andi),
+                    student_uuid: None,
+                    academic_year: Some("2026/2027".to_string()),
+                    log_date: "2026-10-11".to_string(),
+                    check_in_time: None,
+                    status: "terlambat".to_string(),
+                    recorded_by_counselor_id: None,
+                    recorded_by_device: None,
+                    notes: None,
+                },
+                AttendanceEntryInput {
+                    student_id: Some(s_andi),
+                    student_uuid: None,
+                    academic_year: Some("2026/2027".to_string()),
+                    log_date: "2026-10-12".to_string(),
+                    check_in_time: None,
+                    status: "alpa".to_string(),
+                    recorded_by_counselor_id: None,
+                    recorded_by_device: None,
+                    notes: None,
+                },
+                AttendanceEntryInput {
+                    student_id: Some(s_andi),
+                    student_uuid: None,
+                    academic_year: Some("2026/2027".to_string()),
+                    log_date: "2026-10-13".to_string(),
+                    check_in_time: None,
+                    status: "terlambat".to_string(),
+                    recorded_by_counselor_id: None,
+                    recorded_by_device: None,
+                    notes: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        // 4. Normalisasi tanda poin: prestasi selalu > 0, pelanggaran selalu < 0
+        let ach = bk_add_behavior_point_on_conn(
+            conn,
+            AddBehaviorPointInput {
+                student_id: Some(s_andi),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                occurred_at: Some("2026-10-13 09:00".to_string()),
+                category: "prestasi".to_string(),
+                title: "Juara Kebersihan".to_string(),
+                points: -15,
+                notes: None,
+                recorded_by_counselor_id: None,
+                recorded_by_device: None,
+                share_with_parent: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(ach.points, 15);
+
+        let vio = bk_add_behavior_point_on_conn(
+            conn,
+            AddBehaviorPointInput {
+                student_id: Some(s_citra),
+                student_uuid: None,
+                academic_year: Some("2026/2027".to_string()),
+                occurred_at: Some("2026-10-13 10:00".to_string()),
+                category: "pelanggaran".to_string(),
+                title: "Pelanggaran Berat".to_string(),
+                points: 35,
+                notes: None,
+                recorded_by_counselor_id: None,
+                recorded_by_device: None,
+                share_with_parent: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(vio.points, -35);
+
+        // 5. Deteksi Early Warning
+        let summary = bk_get_attendance_points_summary_on_conn(
+            conn,
+            AttendancePointsSummaryFilter {
+                academic_year: Some("2026/2027".to_string()),
+                class_name: None,
+                counselor_id: None,
+                reference_date: Some("2026-10-15".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            summary.early_warning_count, 2,
+            "students={:?}",
+            summary.student_summaries
+        );
+
+        // 6. Kartu QR siswa aktif hanya berisi siswa aktif (tidak termasuk alumni)
+        let cards = bk_list_student_qr_cards_on_conn(conn, None, None, None).unwrap();
+        assert_eq!(cards.len(), 2);
+        assert!(cards.iter().all(|c| c.qr_payload == format!("SBKQR:v1:{}", c.student_uuid)));
+
+        // 7. Soft-delete tombstone
+        bk_delete_attendance_on_conn(conn, &r1[0].id).unwrap();
+        bk_delete_behavior_point_on_conn(conn, &vio.id).unwrap();
+
+        let att_list = bk_list_attendance_on_conn(conn, ListAttendanceFilter::default()).unwrap();
+        assert!(att_list.iter().all(|a| a.id != r1[0].id));
+        let pts_list = bk_list_behavior_points_on_conn(conn, ListBehaviorPointsFilter::default()).unwrap();
+        assert!(pts_list.iter().all(|p| p.id != vio.id));
+
+        let att_del: Option<String> = conn
+            .query_row("SELECT deleted_at FROM attendance_logs WHERE id = $1;", [&r1[0].id], |r| r.get(0))
+            .unwrap();
+        assert!(att_del.is_some());
+    }
+
+    #[test]
+    fn rejects_sync_c1_commands_when_locked_and_demo_mode_never_marks_dirty() {
+        let locked = DbState::new();
+        assert!(bk_record_attendance(&locked, vec![]).unwrap_err().contains("terkunci"));
+        assert!(bk_list_attendance(&locked, ListAttendanceFilter::default()).unwrap_err().contains("terkunci"));
+        assert!(bk_delete_attendance(&locked, "x".to_string()).unwrap_err().contains("terkunci"));
+        assert!(
+            bk_add_behavior_point(
+                &locked,
+                AddBehaviorPointInput {
+                    student_id: Some(1),
+                    student_uuid: None,
+                    academic_year: None,
+                    occurred_at: None,
+                    category: "prestasi".to_string(),
+                    title: "Test".to_string(),
+                    points: 10,
+                    notes: None,
+                    recorded_by_counselor_id: None,
+                    recorded_by_device: None,
+                    share_with_parent: None,
+                },
+            )
+            .unwrap_err()
+            .contains("terkunci")
+        );
+        assert!(bk_list_behavior_points(&locked, ListBehaviorPointsFilter::default()).unwrap_err().contains("terkunci"));
+        assert!(bk_delete_behavior_point(&locked, "x".to_string()).unwrap_err().contains("terkunci"));
+        assert!(bk_get_attendance_points_summary(&locked, AttendancePointsSummaryFilter::default()).unwrap_err().contains("terkunci"));
+        assert!(bk_list_student_qr_cards(&locked, None, None, None).unwrap_err().contains("terkunci"));
+
+        // Mode Demo: enter_demo_mode mengisi absensi & poin demo, dan is_demo_mode() == true
+        // sehingga wrapper Tauri tidak pernah memanggil gdrive_state.mark_dirty().
+        let dir = TempDirGuard::new("c1_demo_dirty");
+        let demo_state = DbState::new();
+        let lan_state = LanServerState::new();
+        let gdrive_state = crate::gdrive::GdriveState::new();
+        enter_demo_mode(&dir.0, &demo_state, &lan_state).unwrap();
+        assert!(demo_state.is_demo_mode());
+        let summary = bk_get_attendance_points_summary(&demo_state, AttendancePointsSummaryFilter::default()).unwrap();
+        assert!(summary.early_warning_count >= 1);
+
+        let first_card = bk_list_student_qr_cards(&demo_state, None, None, None).unwrap().into_iter().next().unwrap();
+        let _ = bk_record_attendance(
+            &demo_state,
+            vec![AttendanceEntryInput {
+                student_id: Some(first_card.student_id),
+                student_uuid: Some(first_card.student_uuid),
+                academic_year: None,
+                log_date: today_ymd_utc(),
+                check_in_time: Some("07:00:00".to_string()),
+                status: "hadir".to_string(),
+                recorded_by_counselor_id: None,
+                recorded_by_device: None,
+                notes: None,
+            }],
+        )
+        .unwrap();
+        if !demo_state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        assert!(!gdrive_state.is_dirty());
     }
 }

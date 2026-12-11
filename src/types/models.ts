@@ -9,6 +9,7 @@ import type {
 export type NavKey =
   | 'beranda'
   | 'siswa'
+  | 'absensi'
   | 'asesmen'
   | 'program'
   | 'kalender'
@@ -72,6 +73,7 @@ export interface PrincipalKeyMetrics {
   rplTertunda: number;
   rplCompletionPercent: number;
   earlyWarningStudentsCount: number;
+  behaviorEarlyWarningCount?: number;
 }
 
 export interface CounselorWorkloadStat {
@@ -947,4 +949,143 @@ export interface SaveSpjDocumentInput {
   amountWords?: string;
   vendorName: string;
   notes: string;
+}
+
+export type AttendanceStatus = 'hadir' | 'terlambat' | 'izin' | 'sakit' | 'alpa';
+export type BehaviorPointCategory = 'pelanggaran' | 'prestasi';
+
+export interface AttendanceEntryInput {
+  studentId?: number | null;
+  studentUuid?: string | null;
+  academicYear?: string | null;
+  logDate: string;
+  checkInTime?: string | null;
+  status: AttendanceStatus | string;
+  recordedByCounselorId?: string | null;
+  recordedByDevice?: string | null;
+  notes?: string | null;
+}
+
+export interface AttendanceLog {
+  id: string;
+  studentId: number;
+  studentUuid: string;
+  studentName: string;
+  nisn: string;
+  className: string;
+  academicYear: string;
+  logDate: string;
+  checkInTime?: string | null;
+  status: AttendanceStatus | string;
+  recordedByCounselorId?: string | null;
+  recordedByDevice: string;
+  notes?: string | null;
+  updatedAt: string;
+}
+
+export interface ListAttendanceFilter {
+  academicYear?: string | null;
+  logDate?: string | null;
+  startDate?: string | null;
+  endDate?: string | null;
+  className?: string | null;
+  counselorId?: string | null;
+}
+
+export interface AddBehaviorPointInput {
+  studentId?: number | null;
+  studentUuid?: string | null;
+  academicYear?: string | null;
+  occurredAt?: string | null;
+  category: BehaviorPointCategory | string;
+  title: string;
+  points: number;
+  notes?: string | null;
+  recordedByCounselorId?: string | null;
+  recordedByDevice?: string | null;
+  shareWithParent?: boolean;
+}
+
+export interface BehaviorPoint {
+  id: string;
+  studentId: number;
+  studentUuid: string;
+  studentName: string;
+  nisn: string;
+  className: string;
+  academicYear: string;
+  occurredAt: string;
+  category: BehaviorPointCategory | string;
+  title: string;
+  points: number;
+  notes?: string | null;
+  recordedByCounselorId?: string | null;
+  recordedByDevice: string;
+  shareWithParent: boolean;
+  updatedAt: string;
+}
+
+export interface ListBehaviorPointsFilter {
+  academicYear?: string | null;
+  studentId?: number | null;
+  className?: string | null;
+  category?: BehaviorPointCategory | string | null;
+  counselorId?: string | null;
+}
+
+export interface AttendancePointsSummaryFilter {
+  academicYear?: string | null;
+  className?: string | null;
+  counselorId?: string | null;
+  referenceDate?: string | null;
+}
+
+export interface EarlyWarningStudent {
+  studentId: number;
+  studentUuid: string;
+  studentName: string;
+  className: string;
+  hadirCount: number;
+  terlambatCount: number;
+  izinCount: number;
+  sakitCount: number;
+  alpaCount: number;
+  recent30dLateOrAlpa: number;
+  achievementPoints: number;
+  violationPoints: number;
+  netPoints: number;
+  isEarlyWarning: boolean;
+  warningReasons: string[];
+}
+
+export interface ClassAttendancePointSummary {
+  className: string;
+  studentCount: number;
+  hadirCount: number;
+  terlambatCount: number;
+  izinCount: number;
+  sakitCount: number;
+  alpaCount: number;
+  achievementPoints: number;
+  violationPoints: number;
+  earlyWarningCount: number;
+}
+
+export interface AttendancePointsSummary {
+  academicYear: string;
+  referenceDate: string;
+  totalStudents: number;
+  earlyWarningCount: number;
+  studentSummaries: EarlyWarningStudent[];
+  classSummaries: ClassAttendancePointSummary[];
+  earlyWarningStudents: EarlyWarningStudent[];
+}
+
+export interface StudentQrCard {
+  studentId: number;
+  studentUuid: string;
+  nisn: string;
+  fullName: string;
+  className: string;
+  qrPayload: string;
 }

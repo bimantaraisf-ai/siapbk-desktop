@@ -10,7 +10,8 @@ use url::{Host, Url};
 
 use crate::backup::{format_utc_iso, now_unix_secs};
 use crate::bk_admin::{
-    PrincipalDashboardFilter, get_alumni_tracer_summary_on_conn,
+    AttendancePointsSummaryFilter, PrincipalDashboardFilter,
+    bk_get_attendance_points_summary_on_conn, get_alumni_tracer_summary_on_conn,
     get_class_assignment_matrix_on_conn, get_principal_dashboard_summary_on_conn,
     get_sociometry_analysis_on_conn, list_bk_counselors_on_conn,
 };
@@ -1896,6 +1897,23 @@ pub(crate) fn build_grounded_context_block(
             "lulus",
         ],
     );
+    let wants_attendance_or_points = contains_any_keyword(
+        &msg_lower,
+        &[
+            "absensi",
+            "kehadiran",
+            "terlambat",
+            "alpa",
+            "izin",
+            "sakit",
+            "qr",
+            "poin",
+            "pelanggaran",
+            "prestasi",
+            "kedisiplinan",
+            "early warning",
+        ],
+    );
     let wants_students_kw = contains_any_keyword(
         &msg_lower,
         &[
@@ -2366,6 +2384,109 @@ pub(crate) fn build_grounded_context_block(
         }
     }
 
+    if wants_attendance_or_points
+        && let Ok(att_sum) = bk_get_attendance_points_summary_on_conn(
+            conn,
+            AttendancePointsSummaryFilter {
+                reference_date: Some(today_ymd.to_string()),
+                ..Default::default()
+            },
+        )
+    {
+        if wants_team_or_school {
+            let mut tot_hadir = 0usize;
+            let mut tot_late = 0usize;
+            let mut tot_alpa = 0usize;
+            let mut tot_ach = 0i64;
+            let mut tot_vio = 0i64;
+            for cs in &att_sum.class_summaries {
+                tot_hadir += cs.hadir_count;
+                tot_late += cs.terlambat_count;
+                tot_alpa += cs.alpa_count;
+                tot_ach += cs.achievement_points;
+                tot_vio += cs.violation_points;
+            }
+            let _ = writeln!(
+                out,
+                "\nRingkasan Agregat Absensi & Poin Sekolah (TA {}, Ref {}):",
+                att_sum.academic_year, att_sum.reference_date
+            );
+            let _ = writeln!(
+                out,
+                "- Total Siswa Aktif: {} | Early Warning Absensi/Poin: {} | Hadir: {} | Terlambat: {} | Alpa: {} | Poin Prestasi: +{} | Poin Pelanggaran: {}",
+                att_sum.total_students,
+                att_sum.early_warning_count,
+                tot_hadir,
+                tot_late,
+                tot_alpa,
+                tot_ach,
+                tot_vio
+            );
+            for cs in att_sum.class_summaries.iter().take(6) {
+                let _ = writeln!(
+                    out,
+                    "  * Kelas {}: {} siswa | Hadir {} | Terlambat {} | Alpa {} | EW {}",
+                    cs.class_name,
+                    cs.student_count,
+                    cs.hadir_count,
+                    cs.terlambat_count,
+                    cs.alpa_count,
+                    cs.early_warning_count
+                );
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "\nRingkasan Absensi & Poin Kedisiplinan/Prestasi (TA {}, Early Warning: {} siswa):",
+                att_sum.academic_year, att_sum.early_warning_count
+            );
+            let mut shown = 0usize;
+            for st in &att_sum.early_warning_students {
+                if shown >= 6 {
+                    break;
+                }
+                let _ = writeln!(
+                    out,
+                    "- [EW] {} ({}): Hadir {} | Terlambat {} | Alpa {} | 30h Terlambat/Alpa {}x | Prestasi +{} | Pelanggaran {} ({})",
+                    st.student_name,
+                    st.class_name,
+                    st.hadir_count,
+                    st.terlambat_count,
+                    st.alpa_count,
+                    st.recent_30d_late_or_alpa,
+                    st.achievement_points,
+                    st.violation_points,
+                    st.warning_reasons.join("; ")
+                );
+                shown += 1;
+            }
+            if shown < 6 {
+                for st in att_sum
+                    .student_summaries
+                    .iter()
+                    .filter(|s| !s.is_early_warning && (s.achievement_points > 0 || s.violation_points < 0 || s.terlambat_count > 0 || s.alpa_count > 0))
+                    .take(6 - shown)
+                {
+                    let _ = writeln!(
+                        out,
+                        "- {} ({}): Hadir {} | Terlambat {} | Alpa {} | Prestasi +{} | Pelanggaran {}",
+                        st.student_name,
+                        st.class_name,
+                        st.hadir_count,
+                        st.terlambat_count,
+                        st.alpa_count,
+                        st.achievement_points,
+                        st.violation_points
+                    );
+                    shown += 1;
+                }
+            }
+            if shown == 0 {
+                let _ = writeln!(out, "- Belum ada catatan absensi atau poin perilaku yang terekam.");
+            }
+        }
+    }
+
     if !wants_agenda
         && !wants_students
         && !wants_rpl
@@ -2374,6 +2495,7 @@ pub(crate) fn build_grounded_context_block(
         && !wants_team_or_school
         && !wants_sociometry
         && !wants_tracer
+        && !wants_attendance_or_points
         && let Ok(summary) = tool_get_app_summary(conn)
     {
         let st_active = summary["students"]["active"].as_i64().unwrap_or(0);

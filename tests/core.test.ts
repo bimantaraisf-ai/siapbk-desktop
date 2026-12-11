@@ -48,6 +48,7 @@ import {
 import { createBrowserLocalDb, formatInvokeError, type SqlExecutor } from '../src/lib/db.ts';
 import { toTerbilangRupiah } from '../src/lib/terbilang.ts';
 import {
+  addBehaviorPoint,
   archiveCohortStudents,
   assignClassCounselor,
   buildDapodikImportPreview,
@@ -55,11 +56,15 @@ import {
   createSociometrySession,
   createSociometrySessionV2,
   createStudentInboxItem,
+  deleteAttendance,
+  deleteBehaviorPoint,
   deleteSpjDocument,
   deleteStudent,
   deleteBkCaseDocument,
   exportAllTables,
+  formatStudentQrPayload,
   getAlumniTracerSummary,
+  getAttendancePointsSummary,
   getClassAssignmentMatrix,
   getPrincipalDashboardSummary,
   getSchoolSettings,
@@ -71,7 +76,9 @@ import {
   listAkpdQuestions,
   listAkpdResponses,
   listAlumniTracer,
+  listAttendance,
   listBehaviorLogs,
+  listBehaviorPoints,
   listBkCaseDocuments,
   listBkClassAssignments,
   listBkCounselors,
@@ -87,10 +94,13 @@ import {
   listSociometrySessions,
   listSpjDocuments,
   listStudentInbox,
+  listStudentQrCards,
   listStudents,
   markRplRealizedAndSyncJournal,
   nextBkCaseDocumentNumber,
+  normalizeBehaviorPointValue,
   promoteAndGraduateStudents,
+  recordAttendance,
   restoreAllTables,
   saveAkpdResponse,
   saveAlumniTracer,
@@ -3147,4 +3157,145 @@ test('Tahap 4 Komersialisasi: Terbilang, Kop Surat, Sosiometri v2, Tracer Study,
   assert.equal((await listSpjDocuments(db)).length, 1);
   await deleteSpjDocument(db, spj.id);
   assert.equal((await listSpjDocuments(db)).length, 0);
+});
+
+test('Tahap C.2 Absensi Harian, Normalisasi Poin Prestasi/Pelanggaran, Early Warning & Payload Kartu QR', async () => {
+  // 1. Validasi normalisasi poin dan format payload Kartu QR
+  assert.deepEqual(normalizeBehaviorPointValue('prestasi', -20), {
+    category: 'prestasi',
+    points: 20,
+  });
+  assert.deepEqual(normalizeBehaviorPointValue('pelanggaran', 15), {
+    category: 'pelanggaran',
+    points: -15,
+  });
+  assert.throws(() => normalizeBehaviorPointValue('prestasi', 0), /nol/);
+  assert.equal(
+    formatStudentQrPayload('11111111-2222-4333-8444-555555555555'),
+    'SBKQR:v1:11111111-2222-4333-8444-555555555555',
+  );
+  assert.throws(() => formatStudentQrPayload('   '), /UUID/);
+
+  const { db, raw } = createSqliteTestExecutor();
+  try {
+    await db.execute(
+      "INSERT OR IGNORE INTO school_settings (id, school_name, active_academic_year) VALUES (1, 'SMA Demo', '2026/2027');",
+    );
+    const activeId = await saveStudent(db, {
+      nisn: '7001',
+      full_name: 'Nadia Aktif',
+      gender: 'P',
+      class_name: 'XI-A',
+      grade_level: '11',
+      birth_place_date: '',
+      address: '',
+      parent_name: '',
+      parent_phone: '',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'active',
+    });
+    const alumniId = await saveStudent(db, {
+      nisn: '7002',
+      full_name: 'Rama Alumni',
+      gender: 'L',
+      class_name: 'XII-A',
+      grade_level: '12',
+      birth_place_date: '',
+      address: '',
+      parent_name: '',
+      parent_phone: '',
+      family_condition: '',
+      is_kip: 0,
+      risk_flag: 0,
+      status: 'alumni',
+    });
+
+    // 2. Tolak absensi untuk alumni
+    await assert.rejects(
+      () =>
+        recordAttendance(db, [
+          {
+            studentId: alumniId,
+            academicYear: '2026/2027',
+            logDate: '2026-11-05',
+            status: 'hadir',
+          },
+        ]),
+      /alumni/,
+    );
+
+    // 3. Upsert atomik pada tanggal yang sama & deteksi Early Warning (>= 3x terlambat/alpa dalam 30 hari)
+    const saved1 = await recordAttendance(db, [
+      {
+        studentId: activeId,
+        academicYear: '2026/2027',
+        logDate: '2026-11-01',
+        checkInTime: '07:20:00',
+        status: 'terlambat',
+      },
+    ]);
+    const saved1Update = await recordAttendance(db, [
+      {
+        studentId: activeId,
+        academicYear: '2026/2027',
+        logDate: '2026-11-01',
+        checkInTime: '07:22:00',
+        status: 'terlambat',
+        notes: 'Koreksi jam',
+      },
+    ]);
+    assert.equal(saved1Update[0].id, saved1[0].id);
+
+    await recordAttendance(db, [
+      { studentId: activeId, academicYear: '2026/2027', logDate: '2026-11-02', status: 'alpa' },
+      { studentId: activeId, academicYear: '2026/2027', logDate: '2026-11-03', status: 'terlambat' },
+    ]);
+    const attRows = await listAttendance(db, { academicYear: '2026/2027', className: 'XI-A' });
+    assert.equal(attRows.length, 3);
+
+    // 4. Tambah poin prestasi & pelanggaran, cek normalisasi & soft-delete
+    const ach = await addBehaviorPoint(db, {
+      studentId: activeId,
+      academicYear: '2026/2027',
+      category: 'prestasi',
+      title: 'Juara Lomba',
+      points: -25,
+      shareWithParent: true,
+    });
+    assert.equal(ach.points, 25);
+
+    const vio = await addBehaviorPoint(db, {
+      studentId: activeId,
+      academicYear: '2026/2027',
+      category: 'pelanggaran',
+      title: 'Terlambat > 15 menit',
+      points: 30,
+      shareWithParent: true,
+    });
+    assert.equal(vio.points, -30);
+
+    const summary = await getAttendancePointsSummary(db, {
+      academicYear: '2026/2027',
+      referenceDate: '2026-11-10',
+    });
+    assert.equal(summary.earlyWarningCount, 1);
+    assert.equal(summary.earlyWarningStudents[0].recent30dLateOrAlpa, 3);
+    assert.equal(summary.earlyWarningStudents[0].violationPoints, -30);
+
+    // 5. Kartu QR hanya untuk siswa aktif dengan format SBKQR:v1:<studentUuid>
+    const cards = await listStudentQrCards(db, { academicYear: '2026/2027' });
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].studentId, activeId);
+    assert.equal(cards[0].qrPayload, `SBKQR:v1:${cards[0].studentUuid}`);
+
+    // 6. Soft-delete absensi dan poin
+    await deleteAttendance(db, saved1[0].id);
+    await deleteBehaviorPoint(db, vio.id);
+    assert.equal((await listAttendance(db, { academicYear: '2026/2027' })).length, 2);
+    assert.equal((await listBehaviorPoints(db, { academicYear: '2026/2027' })).length, 1);
+  } finally {
+    raw.close();
+  }
 });

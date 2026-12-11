@@ -18,6 +18,7 @@ import {
   Mail,
   MessageSquareHeart,
   Moon,
+  QrCode,
   RotateCcw,
   Settings,
   ShieldCheck,
@@ -67,6 +68,7 @@ import {
   type AvailableAppUpdate,
 } from './lib/updater';
 import {
+  getAttendancePointsSummary,
   getClassAssignmentMatrix,
   getSchoolSettings,
   listAkpdQuestions,
@@ -98,6 +100,9 @@ import type { PrefillCounselingRequest } from './pages/ServicesCasesPage';
 import type { PrefillCaseDocRequest } from './components/CaseDocumentsPanel';
 
 const AboutPage = lazy(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
+const AttendancePointsPage = lazy(() =>
+  import('./pages/AttendancePointsPage').then((m) => ({ default: m.AttendancePointsPage })),
+);
 const AssessmentsPage = lazy(() =>
   import('./pages/AssessmentsPage').then((m) => ({ default: m.AssessmentsPage })),
 );
@@ -163,6 +168,7 @@ const SIDEBAR_ITEMS: Array<{
 }> = [
   { key: 'beranda', label: 'Beranda', icon: Home },
   { key: 'siswa', label: 'Data Siswa', icon: Users },
+  { key: 'absensi', label: 'Absensi QR & Poin', icon: QrCode },
   { key: 'asesmen', label: 'Asesmen', icon: ClipboardCheck },
   { key: 'program', label: 'Program & RPL', icon: BookOpenCheck },
   { key: 'kalender', label: 'Kalender & Agenda', icon: CalendarDays },
@@ -220,6 +226,7 @@ export function App() {
   const [bkCounselors, setBkCounselors] = useState<BkCounselor[]>([]);
   const [classAssignments, setClassAssignments] = useState<BkClassAssignment[]>([]);
   const [assignmentMatrix, setAssignmentMatrix] = useState<ClassAssignmentMatrixRow[]>([]);
+  const [attendanceEarlyWarningCount, setAttendanceEarlyWarningCount] = useState(0);
   const [activeCounselorId, setActiveCounselorId] = useState<string>(() => {
     try {
       return localStorage.getItem(ACTIVE_COUNSELOR_STORAGE_KEY) || 'ALL';
@@ -808,6 +815,24 @@ export function App() {
     () => scopedStudents.filter((s) => isStudentActive(s)).length,
     [scopedStudents],
   );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!db || locked) return;
+    void getAttendancePointsSummary(db, {
+      academicYear,
+      counselorId: activeCounselor?.id ?? null,
+    })
+      .then((res) => {
+        if (!cancelled) setAttendanceEarlyWarningCount(res.earlyWarningCount);
+      })
+      .catch(() => {
+        if (!cancelled) setAttendanceEarlyWarningCount(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [db, locked, academicYear, activeCounselor?.id, students, behaviorLogs]);
   const classCount = useMemo(
     () => new Set(scopedStudents.filter((s) => isStudentActive(s)).map((s) => s.class_name)).size,
     [scopedStudents],
@@ -970,6 +995,16 @@ export function App() {
                       }`}
                     >
                       {newInboxCount}
+                    </span>
+                  )}
+                  {item.key === 'absensi' && attendanceEarlyWarningCount > 0 && (
+                    <span
+                      aria-label={`${attendanceEarlyWarningCount} siswa early warning absensi/poin`}
+                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                        active ? 'bg-white/25 text-white' : 'bg-[#FEF2F2] text-[#DC2626]'
+                      }`}
+                    >
+                      {attendanceEarlyWarningCount}
                     </span>
                   )}
                 </button>
@@ -1222,6 +1257,7 @@ export function App() {
               akpdCount={activeAkpdCount}
               rplCount={scopedRplDocuments.length}
               warnings={warnings}
+              attendanceEarlyWarningCount={attendanceEarlyWarningCount}
               counselingRecords={scopedCounselingRecords}
               studentInbox={scopedInbox}
               onNavigate={setActiveTab}
@@ -1254,6 +1290,19 @@ export function App() {
               selectedStudentId={selectedStudentId}
               onClearSelectedStudent={() => setSelectedStudentId(null)}
               onNavigate={setActiveTab}
+              onReload={reloadAll}
+              notify={notify}
+            />
+          )}
+
+          {activeTab === 'absensi' && (
+            <AttendancePointsPage
+              db={db}
+              settings={effectiveSettings ?? settings}
+              students={scopedStudents}
+              academicYear={academicYear}
+              activeCounselorId={activeCounselor?.id ?? null}
+              isDemoMode={Boolean(dbStatus?.isDemoMode)}
               onReload={reloadAll}
               notify={notify}
             />

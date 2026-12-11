@@ -272,8 +272,11 @@ export function PrincipalDashboardPage({
               <p className="mt-2 text-2xl font-bold text-[#0F172A] tabular-nums">
                 {km.earlyWarningStudentsCount}
               </p>
-              <p className="mt-1 text-xs text-[#64748B]">
-                Siswa dalam pendampingan prioritas
+              <p className="mt-1 text-xs text-[#64748B] tabular-nums">
+                Siswa pendampingan prioritas
+                {(km.behaviorEarlyWarningCount ?? 0) > 0
+                  ? ` (${km.behaviorEarlyWarningCount} absensi/poin)`
+                  : ''}
               </p>
             </Card>
           </div>

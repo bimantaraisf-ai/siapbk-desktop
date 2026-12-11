@@ -33,6 +33,7 @@ export function BerandaPage({
   akpdCount,
   rplCount,
   warnings,
+  attendanceEarlyWarningCount = 0,
   counselingRecords,
   studentInbox,
   onNavigate,
@@ -45,6 +46,7 @@ export function BerandaPage({
   akpdCount: number;
   rplCount: number;
   warnings: EarlyWarningItem[];
+  attendanceEarlyWarningCount?: number;
   counselingRecords: CounselingRecord[];
   studentInbox: StudentInboxItem[];
   onNavigate: (tab: NavKey) => void;
@@ -99,7 +101,22 @@ export function BerandaPage({
             <ShieldAlert className="h-4 w-4 text-[#DC2626]" aria-hidden="true" />
           </div>
           <p className="mt-2 text-2xl font-bold text-[#0F172A] tabular-nums">{warnings.length}</p>
-          <p className="mt-1 text-xs text-[#64748B]">{highCount} siswa butuh perhatian segera</p>
+          <p className="mt-1 text-xs text-[#64748B]">
+            {highCount} siswa butuh perhatian segera
+            {attendanceEarlyWarningCount > 0 && (
+              <>
+                {' '}
+                •{' '}
+                <button
+                  type="button"
+                  onClick={() => onNavigate('absensi')}
+                  className="font-semibold text-[#DC2626] hover:underline"
+                >
+                  {attendanceEarlyWarningCount} Absensi/Poin
+                </button>
+              </>
+            )}
+          </p>
         </Card>
 
         <Card className="p-4">
