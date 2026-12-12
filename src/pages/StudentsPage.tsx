@@ -7,6 +7,7 @@ import {
   Download,
   Eye,
   GraduationCap,
+  KeyRound,
   MessageCircle,
   Pencil,
   Plus,
@@ -21,10 +22,13 @@ import {
 import { PrintLetterhead } from '../components/PrintLetterhead';
 import type { LanSessionStatus } from '../components/LanQrModal';
 import {
+  AlumniRestoreModal,
+  CohortGraduateConfirmModal,
   DapodikImportPreviewModal,
   PromotionWizardModal,
 } from '../components/StudentPromotionAndImportModals';
 import { StudentProfile360Modal, type Profile360Tab } from '../components/StudentProfile360Modal';
+import { ParentPortalCardsPanel } from '../components/ParentPortalCardsPanel';
 import { WifiSyncModal } from '../components/WifiSyncModal';
 import { WHATSAPP_TEMPLATES } from '../data/bkInstruments';
 import {
@@ -43,13 +47,17 @@ import {
 import type { SqlExecutor } from '../db/client';
 import { formatInvokeError } from '../lib/db';
 import {
-  archiveCohortStudents,
   buildDapodikImportPreview,
   deleteStudent,
+  getAlumniRestorePreview,
   getAlumniTracerSummary,
   getStudent360Detail,
+  graduateCohortStudents,
   listAlumniTracer,
+  listPromotionBatches,
   promoteAndGraduateStudents,
+  restoreAlumniStudents,
+  rollbackPromotionBatch,
   saveAlumniTracer,
   saveStudent,
   updateConfirmStudentDeletePref,
@@ -58,29 +66,39 @@ import {
 } from '../db/queries';
 import {
   INTERVENTION_STATUS_OPTIONS,
+  STUDENT_CONDITION_FILTERS,
   buildDuplicateNameClassSet,
   buildWhatsAppUrl,
+  composeBirthPlaceDate,
+  countStudentConditionFilters,
   fillWhatsAppTemplate,
   formatStudentReportWhatsApp,
   getVisibleStudentBadges,
   inferCohortYear,
   isStudentActive,
+  matchesStudentConditionFilters,
   normalizeClassToken,
   normalizeStudentNameToken,
+  resolvePrimaryParentContact,
+  splitBirthPlaceDate,
+  type StudentConditionFilterKey,
 } from '../lib/bkLogic';
 import type { DapodikParsePreviewResult } from '../lib/excel';
 import { openExternalUrl, pickAndReadBinaryFile, saveBinaryFile } from '../lib/files';
 import type {
   AkpdQuestionRow,
+  AlumniRestorePreviewItem,
   AlumniTracerRow,
   AlumniTracerStatus,
   AlumniTracerSummary,
   EarlyWarningItem,
   NavKey,
+  RestoreAlumniItemInput,
   SchoolSettings,
   Student,
   Student360Detail,
   StudentInterventionStatus,
+  StudentPromotionBatch,
 } from '../types/models';
 
 const EMPTY_FORM: Omit<Student, 'id' | 'created_at' | 'updated_at'> = {
@@ -92,9 +110,17 @@ const EMPTY_FORM: Omit<Student, 'id' | 'created_at' | 'updated_at'> = {
   grade_level: '',
   cohort_year: '',
   birth_place_date: '',
+  birth_place: '',
+  birth_date: '',
   address: '',
   parent_name: '',
   parent_phone: '',
+  father_or_guardian_name: '',
+  mother_name: '',
+  father_or_guardian_wa: '',
+  mother_wa: '',
+  parent_status: '',
+  living_with: '',
   family_condition: '',
   is_kip: 0,
   risk_flag: 0,
@@ -118,6 +144,7 @@ export function StudentsPage({
   students,
   questions,
   academicYear,
+  activeCounselorId = null,
   isDemoMode = false,
   onChangeAcademicYear,
   warnings,
@@ -134,6 +161,7 @@ export function StudentsPage({
   students: Student[];
   questions: AkpdQuestionRow[];
   academicYear: string;
+  activeCounselorId?: string | null;
   isDemoMode?: boolean;
   onChangeAcademicYear?: (year: string) => Promise<void>;
   warnings: EarlyWarningItem[];
@@ -146,10 +174,12 @@ export function StudentsPage({
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [search, setSearch] = useState('');
-  const [cohortView, setCohortView] = useState<'active' | 'history'>('active');
+  const [cohortView, setCohortView] = useState<'active' | 'history' | 'portal_wali'>('active');
+  const [portalStudentId, setPortalStudentId] = useState<number | null>(null);
   const [cohortFilter, setCohortFilter] = useState('ALL');
   const [classFilter, setClassFilter] = useState('ALL');
   const [onlyEws, setOnlyEws] = useState(false);
+  const [conditionFilters, setConditionFilters] = useState<StudentConditionFilterKey[]>([]);
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | undefined>(undefined);
@@ -161,6 +191,8 @@ export function StudentsPage({
   const [savingIntervention, setSavingIntervention] = useState(false);
 
   const [waStudent, setWaStudent] = useState<Student | null>(null);
+  const [waTargetPhone, setWaTargetPhone] = useState('');
+  const [waTargetName, setWaTargetName] = useState('');
   const [waTemplateId, setWaTemplateId] = useState(WHATSAPP_TEMPLATES[0].id);
   const [waDate, setWaDate] = useState('Senin, 1 Desember 2026');
   const [waTime, setWaTime] = useState('09.00');
@@ -173,6 +205,10 @@ export function StudentsPage({
 
   const [wifiSyncOpen, setWifiSyncOpen] = useState(false);
   const [promotionWizardOpen, setPromotionWizardOpen] = useState(false);
+  const [promotionBatches, setPromotionBatches] = useState<StudentPromotionBatch[]>([]);
+  const [cohortGraduateOpen, setCohortGraduateOpen] = useState(false);
+  const [selectedAlumniIds, setSelectedAlumniIds] = useState<number[]>([]);
+  const [alumniRestoreItems, setAlumniRestoreItems] = useState<AlumniRestorePreviewItem[] | null>(null);
   const [academicYearDraft, setAcademicYearDraft] = useState(academicYear);
   const [savingYear, setSavingYear] = useState(false);
   const [dapodikPreview, setDapodikPreview] = useState<{
@@ -184,6 +220,19 @@ export function StudentsPage({
     ambiguousRows: string[];
     duplicateNamesInFile: string[];
   } | null>(null);
+
+  async function refreshPromotionBatches() {
+    try {
+      const list = await listPromotionBatches(db);
+      setPromotionBatches(list);
+    } catch {
+      // Keep UI resilient on older browser mock DBs
+    }
+  }
+
+  useEffect(() => {
+    void refreshPromotionBatches();
+  }, [db, students.length]);
 
   useEffect(() => {
     setAcademicYearDraft(academicYear);
@@ -289,6 +338,14 @@ export function StudentsPage({
     }
   }
 
+  const activeClasses = useMemo(
+    () =>
+      Array.from(new Set(students.filter((s) => isStudentActive(s)).map((s) => s.class_name))).sort(
+        (a, b) => a.localeCompare(b, 'id', { numeric: true }),
+      ),
+    [students],
+  );
+
   const classes = useMemo(
     () =>
       Array.from(new Set(viewStudents.map((s) => s.class_name))).sort((a, b) =>
@@ -297,14 +354,54 @@ export function StudentsPage({
     [viewStudents],
   );
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+  const baseScopedStudents = useMemo(() => {
     return viewStudents.filter((s) => {
       const groupYr = cohortView === 'history' ? resolveStudentGradYear(s) : resolveStudentCohort(s);
       if (cohortFilter !== 'ALL' && groupYr !== cohortFilter) return false;
       if (classFilter !== 'ALL' && s.class_name !== classFilter) return false;
+      return true;
+    });
+  }, [viewStudents, cohortView, cohortFilter, classFilter]);
+
+  const conditionCounts = useMemo(
+    () => countStudentConditionFilters(baseScopedStudents),
+    [baseScopedStudents],
+  );
+
+  const ewsScopedCount = useMemo(
+    () => baseScopedStudents.filter((s) => warningByStudent.has(s.id)).length,
+    [baseScopedStudents, warningByStudent],
+  );
+
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      cohortFilter !== 'ALL' ||
+      classFilter !== 'ALL' ||
+      onlyEws ||
+      conditionFilters.length > 0,
+  );
+
+  function toggleConditionFilter(key: StudentConditionFilterKey) {
+    setConditionFilters((prev) =>
+      prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key],
+    );
+  }
+
+  function resetAllFilters() {
+    setSearch('');
+    setCohortFilter('ALL');
+    setClassFilter('ALL');
+    setOnlyEws(false);
+    setConditionFilters([]);
+  }
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return baseScopedStudents.filter((s) => {
       if (onlyEws && !warningByStudent.has(s.id)) return false;
+      if (!matchesStudentConditionFilters(s, conditionFilters)) return false;
       if (!q) return true;
+      const contact = resolvePrimaryParentContact(s);
       return (
         s.full_name.toLowerCase().includes(q) ||
         s.nisn.toLowerCase().includes(q) ||
@@ -312,10 +409,12 @@ export function StudentsPage({
         s.class_name.toLowerCase().includes(q) ||
         resolveStudentCohort(s).includes(q) ||
         (s.graduation_year ?? '').toLowerCase().includes(q) ||
+        contact.fatherName.toLowerCase().includes(q) ||
+        contact.motherName.toLowerCase().includes(q) ||
         s.parent_name.toLowerCase().includes(q)
       );
     });
-  }, [viewStudents, cohortView, cohortFilter, classFilter, onlyEws, search, warningByStudent]);
+  }, [baseScopedStudents, onlyEws, conditionFilters, search, warningByStudent]);
 
   const dapodikUpsertPreview = useMemo(() => {
     if (!dapodikPreview) return null;
@@ -325,6 +424,7 @@ export function StudentsPage({
   useEffect(() => {
     setCohortFilter('ALL');
     setClassFilter('ALL');
+    setSelectedAlumniIds([]);
   }, [cohortView]);
 
   useEffect(() => {
@@ -337,9 +437,10 @@ export function StudentsPage({
   useEffect(() => {
     if (!waStudent || waCustomReportMode) return;
     const tpl = WHATSAPP_TEMPLATES.find((t) => t.id === waTemplateId) ?? WHATSAPP_TEMPLATES[0];
+    const contact = resolvePrimaryParentContact(waStudent);
     setWaText(
       fillWhatsAppTemplate(tpl.template, {
-        nama_ortu: waStudent.parent_name || 'Orang Tua/Wali',
+        nama_ortu: waTargetName || contact.primaryName || 'Orang Tua/Wali',
         nama_siswa: waStudent.full_name,
         kelas: waStudent.class_name,
         nama_sekolah: settings.school_name,
@@ -347,7 +448,7 @@ export function StudentsPage({
         jam: waTime,
       }),
     );
-  }, [waStudent, waTemplateId, waDate, waTime, settings.school_name, waCustomReportMode]);
+  }, [waStudent, waTargetName, waTemplateId, waDate, waTime, settings.school_name, waCustomReportMode]);
 
   const profileReqIdRef = useRef(0);
 
@@ -464,7 +565,18 @@ export function StudentsPage({
     }
     setSaving(true);
     try {
-      await saveStudent(db, { ...form, id: editingId });
+      const fatherName = (form.father_or_guardian_name ?? '').trim();
+      const motherName = (form.mother_name ?? '').trim();
+      const fatherWa = (form.father_or_guardian_wa ?? '').trim();
+      const motherWa = (form.mother_wa ?? '').trim();
+      const payload: Omit<Student, 'id' | 'created_at' | 'updated_at'> & { id?: number } = {
+        ...form,
+        id: editingId,
+        birth_place_date: composeBirthPlaceDate(form.birth_place, form.birth_date, form.birth_place_date),
+        parent_name: fatherName || motherName || form.parent_name.trim(),
+        parent_phone: fatherWa || motherWa || form.parent_phone.trim(),
+      };
+      await saveStudent(db, payload);
       await onReload();
       setFormOpen(false);
       notify('success', editingId ? 'Data siswa berhasil diperbarui.' : 'Siswa baru berhasil ditambahkan.');
@@ -505,19 +617,77 @@ export function StudentsPage({
     setDeleteCandidate(student);
   }
 
-  async function handleArchiveCohort(cohortYear: string, targetStatus: 'Lulus' | 'Aktif') {
-    const count = await archiveCohortStudents(db, cohortYear, targetStatus);
-    await onReload();
-    if (count === 0) {
-      notify('info', `Tidak ada siswa Angkatan ${cohortYear} yang perlu diubah statusnya.`);
-      return;
+  const cohortActiveStudents = useMemo(() => {
+    if (cohortFilter === 'ALL') return [];
+    return students.filter((s) => isStudentActive(s) && resolveStudentCohort(s) === cohortFilter);
+  }, [students, cohortFilter]);
+
+  async function handleConfirmCohortGraduate(graduationYear: string) {
+    try {
+      const res = await graduateCohortStudents(db, {
+        cohortYear: cohortFilter,
+        graduationYear,
+        studentIds: cohortActiveStudents.map((s) => s.id),
+      });
+      setCohortGraduateOpen(false);
+      await Promise.all([onReload(), refreshPromotionBatches()]);
+      if (res.graduatedCount === 0) {
+        notify('info', `Tidak ada siswa Angkatan ${cohortFilter} yang perlu diluluskan.`);
+      } else {
+        notify(
+          'success',
+          `${res.graduatedCount} siswa Angkatan ${cohortFilter} dipindahkan ke Alumni (snapshot rollback tersimpan).`,
+        );
+      }
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal meluluskan angkatan siswa.'));
     }
-    notify(
-      'success',
-      targetStatus === 'Lulus'
-        ? `${count} siswa Angkatan ${cohortYear} dipindahkan ke Riwayat Angkatan (Lulus).`
-        : `${count} siswa Angkatan ${cohortYear} diaktifkan kembali.`,
-    );
+  }
+
+  async function handleOpenAlumniRestore(studentIds: number[]) {
+    if (studentIds.length === 0) return;
+    try {
+      const preview = await getAlumniRestorePreview(db, studentIds);
+      setAlumniRestoreItems(preview);
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal memuat pratinjau pemulihan alumni.'));
+    }
+  }
+
+  async function handleConfirmAlumniRestore(items: RestoreAlumniItemInput[]) {
+    try {
+      const res = await restoreAlumniStudents(db, items);
+      setAlumniRestoreItems(null);
+      setSelectedAlumniIds([]);
+      await Promise.all([onReload(), refreshPromotionBatches()]);
+      notify(
+        'success',
+        `${res.restoredCount} siswa berhasil dipulihkan ke kelas aktif dan ditandai untuk Pro Sync.`,
+      );
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal memulihkan siswa dari alumni.'));
+    }
+  }
+
+  async function handleRollbackBatch(batchId: string) {
+    try {
+      const res = await rollbackPromotionBatch(db, batchId);
+      await Promise.all([onReload(), refreshPromotionBatches()]);
+      notify(
+        'success',
+        `Rollback selesai: ${res.restoredCount} siswa dikembalikan ke kelas & status semula (TP ${res.restoredAcademicYear || academicYear}).`,
+      );
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal melakukan rollback batch kenaikan kelas.'));
+    }
+  }
+
+  function openWhatsAppComposer(student: Student, targetPhone?: string, targetName?: string) {
+    const contact = resolvePrimaryParentContact(student);
+    setWaCustomReportMode(false);
+    setWaTargetPhone(targetPhone ?? contact.primaryPhone);
+    setWaTargetName(targetName ?? contact.primaryName);
+    setWaStudent(student);
   }
 
   async function handleDownloadStudentReportPdf(detail: Student360Detail) {
@@ -534,18 +704,22 @@ export function StudentsPage({
 
   function handleOpenWaReportFrom360(detail: Student360Detail) {
     if (!detail.student) return;
+    const contact = resolvePrimaryParentContact(detail.student);
     const reportText = formatStudentReportWhatsApp(detail, settings, questions);
     setWaCustomReportMode(true);
+    setWaTargetPhone(contact.primaryPhone);
+    setWaTargetName(contact.primaryName);
     setWaStudent(detail.student);
     setWaText(reportText);
   }
 
   return (
     <div className="space-y-5">
-      <SectionHeader
-        title="Data Siswa Binaan & Profil 360°"
-        subtitle="Modul 2 — Manajemen per Angkatan, Riwayat Alumni, Impor Dapodik/Excel, Laporan Siswa, & Sinkronisasi Wi-Fi."
-        actions={
+      <div className="print:hidden">
+        <SectionHeader
+          title="Data Siswa Binaan & Profil 360°"
+          subtitle="Modul 2 — Manajemen per Angkatan, Riwayat Alumni, Impor Dapodik/Excel, Laporan Siswa, & Sinkronisasi Wi-Fi."
+          actions={
           <>
             <button
               type="button"
@@ -595,14 +769,18 @@ export function StudentsPage({
           </>
         }
       />
+      </div>
 
-      {/* Navigasi Siswa Aktif vs Alumni + Pengaturan Tahun Pelajaran Aktif */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Navigasi Siswa Aktif vs Alumni vs Kartu Akses Wali Murid + Pengaturan Tahun Pelajaran Aktif */}
+      <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
         <div className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex rounded-xl border border-[#E2E8F0] bg-white p-1">
+          <div className="inline-flex flex-wrap rounded-xl border border-[#E2E8F0] bg-white p-1">
             <button
               type="button"
-              onClick={() => setCohortView('active')}
+              onClick={() => {
+                setPortalStudentId(null);
+                setCohortView('active');
+              }}
               className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
                 cohortView === 'active'
                   ? 'bg-[#0F766E] text-white'
@@ -614,7 +792,10 @@ export function StudentsPage({
             </button>
             <button
               type="button"
-              onClick={() => setCohortView('history')}
+              onClick={() => {
+                setPortalStudentId(null);
+                setCohortView('history');
+              }}
               className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
                 cohortView === 'history'
                   ? 'bg-[#0F766E] text-white'
@@ -623,6 +804,21 @@ export function StudentsPage({
             >
               <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Alumni ({historyCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPortalStudentId(null);
+                setCohortView('portal_wali');
+              }}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                cohortView === 'portal_wali'
+                  ? 'bg-[#0F766E] text-white'
+                  : 'text-[#475569] hover:bg-slate-100'
+              }`}
+            >
+              <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Kartu Akses Wali Murid</span>
             </button>
           </div>
 
@@ -657,7 +853,8 @@ export function StudentsPage({
         {cohortFilter !== 'ALL' && cohortView === 'active' && (
           <button
             type="button"
-            onClick={() => void handleArchiveCohort(cohortFilter, 'Lulus')}
+            disabled={cohortActiveStudents.length === 0}
+            onClick={() => setCohortGraduateOpen(true)}
             className={btnSecondary}
           >
             <Archive className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
@@ -665,16 +862,29 @@ export function StudentsPage({
           </button>
         )}
 
-        {cohortFilter !== 'ALL' && cohortView === 'history' && (
-          <button
-            type="button"
-            onClick={() => void handleArchiveCohort(cohortFilter, 'Aktif')}
-            className={btnSecondary}
-          >
-            <RotateCcw className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
-            <span>Aktifkan Kembali ({cohortFilter})</span>
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {cohortView === 'history' && selectedAlumniIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleOpenAlumniRestore(selectedAlumniIds)}
+              className={btnPrimary}
+            >
+              <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              <span>Pulihkan dari Alumni ({selectedAlumniIds.length})</span>
+            </button>
+          )}
+          {cohortFilter !== 'ALL' && cohortView === 'history' && (
+            <button
+              type="button"
+              disabled={filtered.length === 0}
+              onClick={() => void handleOpenAlumniRestore(filtered.map((s) => s.id))}
+              className={btnSecondary}
+            >
+              <RotateCcw className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+              <span>Pulihkan Angkatan ({cohortFilter})</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Ringkasan Tahun Lulus & Tracer Study Lulusan di Tab Alumni */}
@@ -752,7 +962,21 @@ export function StudentsPage({
         </div>
       )}
 
-      <Card className="p-4">
+      {cohortView === 'portal_wali' ? (
+        <ParentPortalCardsPanel
+          settings={settings}
+          academicYear={academicYear}
+          activeCounselorId={activeCounselorId}
+          classOptions={activeClasses}
+          isDemoMode={isDemoMode}
+          initialStudentId={portalStudentId}
+          onClearInitialStudentId={() => setPortalStudentId(null)}
+          onReload={onReload}
+          notify={notify}
+        />
+      ) : (
+        <>
+          <Card className="p-4">
         <div className="flex flex-wrap items-center gap-3">
           <div className="relative min-w-[220px] flex-1">
             <Search
@@ -799,16 +1023,62 @@ export function StudentsPage({
               </option>
             ))}
           </select>
+        </div>
 
-          <button
-            type="button"
-            aria-pressed={onlyEws}
-            onClick={() => setOnlyEws((v) => !v)}
-            className={onlyEws ? btnDanger : btnSecondary}
-          >
-            <AlertTriangle className="h-4 w-4" aria-hidden="true" />
-            <span>Early Warning ({warnings.length})</span>
-          </button>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter cepat kondisi siswa">
+            <button
+              type="button"
+              aria-pressed={onlyEws}
+              onClick={() => setOnlyEws((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none ${
+                onlyEws
+                  ? 'border-[#FECACA] bg-[#FEF2F2] font-semibold text-[#B91C1C] ring-1 ring-[#DC2626]'
+                  : 'border-[#CBD5E1] bg-white text-[#334155] hover:bg-slate-50'
+              }`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="tabular-nums">Early Warning ({ewsScopedCount})</span>
+            </button>
+
+            {STUDENT_CONDITION_FILTERS.map((chip) => {
+              const active = conditionFilters.includes(chip.key);
+              const count = conditionCounts[chip.key];
+              return (
+                <button
+                  key={chip.key}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => toggleConditionFilter(chip.key)}
+                  className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs transition focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none ${
+                    active
+                      ? 'border-[#0F766E] bg-[#F0FDFA] font-semibold text-[#0F766E] ring-1 ring-[#0F766E]'
+                      : 'border-[#CBD5E1] bg-white font-medium text-[#334155] hover:bg-slate-50'
+                  }`}
+                >
+                  <span className="tabular-nums">
+                    {chip.label} ({count})
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {hasActiveFilters && (
+            <div className="flex items-center gap-2.5">
+              <span className="text-xs text-[#475569] tabular-nums">
+                Menampilkan {filtered.length} dari {viewStudents.length} siswa
+              </span>
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1 text-xs font-medium text-[#334155] transition hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-[#0F766E] focus-visible:outline-none"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                <span>Reset Filter</span>
+              </button>
+            </div>
+          )}
         </div>
       </Card>
 
@@ -846,17 +1116,26 @@ export function StudentsPage({
         <EmptyState
           icon={<Users className="h-6 w-6" />}
           title={
-            cohortView === 'history'
-              ? 'Belum Ada Siswa di Riwayat Angkatan'
-              : 'Belum Ada Data Siswa yang Ditampilkan'
+            hasActiveFilters
+              ? 'Tidak Ada Siswa yang Cocok dengan Filter'
+              : cohortView === 'history'
+                ? 'Belum Ada Siswa di Riwayat Angkatan'
+                : 'Belum Ada Data Siswa yang Ditampilkan'
           }
           description={
-            cohortView === 'history'
-              ? 'Arsip siswa yang telah lulus atau pindah akan muncul di sini, terpisah dari angkatan aktif.'
-              : 'Tambahkan siswa secara manual atau impor daftar siswa sekaligus dari file Excel/CSV Dapodik.'
+            hasActiveFilters
+              ? 'Coba ubah atau reset filter kondisi, kelas, angkatan, atau kata kunci pencarian.'
+              : cohortView === 'history'
+                ? 'Arsip siswa yang telah lulus atau pindah akan muncul di sini, terpisah dari angkatan aktif.'
+                : 'Tambahkan siswa secara manual atau impor daftar siswa sekaligus dari file Excel/CSV Dapodik.'
           }
           action={
-            cohortView === 'active' ? (
+            hasActiveFilters ? (
+              <button type="button" onClick={resetAllFilters} className={btnSecondary}>
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                <span>Reset Filter</span>
+              </button>
+            ) : cohortView === 'active' ? (
               <button type="button" onClick={handleImportExcel} className={btnPrimary}>
                 Impor Excel / Dapodik
               </button>
@@ -869,6 +1148,26 @@ export function StudentsPage({
             <table className="w-full border-collapse text-left text-sm">
               <thead className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-xs font-semibold text-[#475569]">
                 <tr>
+                  {cohortView === 'history' && (
+                    <th className="w-10 px-3 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label="Pilih semua alumni yang ditampilkan"
+                        checked={
+                          filtered.length > 0 &&
+                          filtered.every((s) => selectedAlumniIds.includes(s.id))
+                        }
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setSelectedAlumniIds(filtered.map((s) => s.id));
+                          } else {
+                            setSelectedAlumniIds([]);
+                          }
+                        }}
+                        className="h-4 w-4 accent-[#0F766E]"
+                      />
+                    </th>
+                  )}
                   <th className="px-4 py-3">Siswa & NISN</th>
                   <th className="px-4 py-3">Kelas & Angkatan</th>
                   <th className="px-4 py-3">Orang Tua & WA</th>
@@ -880,11 +1179,30 @@ export function StudentsPage({
                 {filtered.map((s) => {
                   const warn = warningByStudent.get(s.id);
                   const cohort = resolveStudentCohort(s);
+                  const contact = resolvePrimaryParentContact(s);
                   const isDupTwin = duplicateNameClassSet.has(
                     `${normalizeStudentNameToken(s.full_name)}|${normalizeClassToken(s.class_name)}`,
                   );
+                  const isAlumniChecked = selectedAlumniIds.includes(s.id);
                   return (
                     <tr key={s.id} className="hover:bg-slate-50/70">
+                      {cohortView === 'history' && (
+                        <td className="px-3 py-3">
+                          <input
+                            type="checkbox"
+                            aria-label={`Pilih ${s.full_name}`}
+                            checked={isAlumniChecked}
+                            onChange={(e) => {
+                              setSelectedAlumniIds((prev) =>
+                                e.target.checked
+                                  ? [...prev, s.id]
+                                  : prev.filter((id) => id !== s.id),
+                              );
+                            }}
+                            className="h-4 w-4 accent-[#0F766E]"
+                          />
+                        </td>
+                      )}
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="font-semibold text-[#0F172A]">{s.full_name}</p>
@@ -913,12 +1231,12 @@ export function StudentsPage({
                         </div>
                       </td>
                       <td className="px-4 py-3">
-                        <p className="text-xs font-medium text-[#0F172A]">{s.parent_name || '-'}</p>
-                        <p className="text-xs text-[#475569] tabular-nums">{s.parent_phone || 'Belum ada nomor'}</p>
+                        <p className="text-xs font-medium text-[#0F172A]">{contact.primaryName || '-'}</p>
+                        <p className="text-xs text-[#475569] tabular-nums">{contact.primaryPhone || 'Belum ada nomor'}</p>
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap gap-1.5">
-                          {getVisibleStudentBadges(s, warn).map((badge) => (
+                          {getVisibleStudentBadges(s, warn, conditionFilters).map((badge) => (
                             <StatusBadge
                               key={`${badge.kind}-${badge.label}`}
                               tone={badge.tone}
@@ -944,6 +1262,17 @@ export function StudentsPage({
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex justify-end gap-1.5">
+                          {cohortView === 'history' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenAlumniRestore([s.id])}
+                              className={`${btnSecondary} px-2.5 py-1.5 text-xs text-[#0F766E]`}
+                              title="Pulihkan siswa dari Alumni ke kelas aktif"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Pulihkan</span>
+                            </button>
+                          )}
                           {cohortView === 'history' && (
                             <button
                               type="button"
@@ -973,6 +1302,20 @@ export function StudentsPage({
                               <span>Tracer</span>
                             </button>
                           )}
+                          {cohortView === 'active' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPortalStudentId(s.id);
+                                setCohortView('portal_wali');
+                              }}
+                              className={`${btnSecondary} px-2.5 py-1.5 text-xs text-[#0F766E]`}
+                              aria-label={`Kartu Akses Wali Murid ${s.full_name}`}
+                              title="Kartu Akses Portal Wali Murid"
+                            >
+                              <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => void openProfile360(s.id)}
@@ -984,10 +1327,7 @@ export function StudentsPage({
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              setWaCustomReportMode(false);
-                              setWaStudent(s);
-                            }}
+                            onClick={() => openWhatsAppComposer(s)}
                             className={`${btnSecondary} px-2.5 py-1.5 text-xs text-[#047857]`}
                             aria-label={`Kirim WhatsApp ke orang tua ${s.full_name}`}
                             title="WhatsApp Orang Tua"
@@ -997,6 +1337,11 @@ export function StudentsPage({
                           <button
                             type="button"
                             onClick={() => {
+                              const split =
+                                !(s.birth_place ?? '').trim() && !(s.birth_date ?? '').trim()
+                                  ? splitBirthPlaceDate(s.birth_place_date)
+                                  : null;
+                              const contactInfo = resolvePrimaryParentContact(s);
                               setEditingId(s.id);
                               setForm({
                                 nisn: s.nisn,
@@ -1007,9 +1352,17 @@ export function StudentsPage({
                                 grade_level: s.grade_level,
                                 cohort_year: resolveStudentCohort(s),
                                 birth_place_date: s.birth_place_date,
+                                birth_place: (s.birth_place ?? '').trim() || split?.birthPlace || '',
+                                birth_date: (s.birth_date ?? '').trim() || split?.birthDate || '',
                                 address: s.address,
                                 parent_name: s.parent_name,
                                 parent_phone: s.parent_phone,
+                                father_or_guardian_name: contactInfo.fatherName,
+                                mother_name: contactInfo.motherName,
+                                father_or_guardian_wa: contactInfo.fatherWa,
+                                mother_wa: contactInfo.motherWa,
+                                parent_status: s.parent_status ?? '',
+                                living_with: s.living_with ?? '',
                                 family_condition: s.family_condition,
                                 is_kip: s.is_kip,
                                 risk_flag: s.risk_flag,
@@ -1040,6 +1393,8 @@ export function StudentsPage({
             </table>
           </div>
         </Card>
+      )}
+        </>
       )}
 
       {/* Modal Konfirmasi Hapus Siswa + Opsi Jangan Tampilkan Lagi */}
@@ -1096,97 +1451,104 @@ export function StudentsPage({
         open={formOpen}
         onClose={() => setFormOpen(false)}
         title={editingId ? 'Edit Data Siswa Binaan' : 'Tambah Siswa Binaan Baru'}
+        maxWidthClass="max-w-3xl"
       >
         <form onSubmit={handleSaveForm} className="space-y-4">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label htmlFor="st-name" className={labelCls}>Nama Lengkap *</label>
-              <input
-                id="st-name"
-                required
-                className={inputCls}
-                value={form.full_name}
-                onChange={(e) => setForm({ ...form, full_name: e.target.value })}
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
+          {/* Kelompok 1: Identitas & Tempat Tanggal Lahir */}
+          <fieldset className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/70 p-3.5">
+            <legend className="px-1.5 text-xs font-bold tracking-wide text-[#0F766E] uppercase">
+              Identitas & Tempat Tanggal Lahir
+            </legend>
+            <div className="mt-1 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label htmlFor="st-nisn" className={labelCls}>NISN</label>
+                <label htmlFor="st-name" className={labelCls}>Nama Lengkap *</label>
                 <input
-                  id="st-nisn"
-                  className={`${inputCls} tabular-nums`}
-                  value={form.nisn}
-                  onChange={(e) => setForm({ ...form, nisn: e.target.value })}
-                />
-              </div>
-              <div>
-                <label htmlFor="st-nis" className={labelCls}>NIS / NIPD</label>
-                <input
-                  id="st-nis"
-                  className={`${inputCls} tabular-nums`}
-                  value={form.nis ?? ''}
-                  onChange={(e) => setForm({ ...form, nis: e.target.value })}
-                />
-              </div>
-            </div>
-            <div>
-              <label htmlFor="st-class" className={labelCls}>Kelas / Rombel *</label>
-              <input
-                id="st-class"
-                required
-                className={inputCls}
-                placeholder="Misal: X-A / VIII-B"
-                value={form.class_name}
-                onChange={(e) => setForm({ ...form, class_name: e.target.value })}
-              />
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <label htmlFor="st-cohort" className={labelCls}>Angkatan</label>
-                <input
-                  id="st-cohort"
-                  className={`${inputCls} tabular-nums`}
-                  placeholder="2026"
-                  value={form.cohort_year ?? ''}
-                  onChange={(e) => setForm({ ...form, cohort_year: e.target.value })}
-                />
-              </div>
-              <div>
-                <label htmlFor="st-gender" className={labelCls}>L/P</label>
-                <select
-                  id="st-gender"
+                  id="st-name"
+                  required
                   className={inputCls}
-                  value={form.gender}
-                  onChange={(e) => setForm({ ...form, gender: e.target.value as 'L' | 'P' })}
-                >
-                  <option value="L">Laki-laki</option>
-                  <option value="P">Perempuan</option>
-                </select>
+                  value={form.full_name}
+                  onChange={(e) => setForm({ ...form, full_name: e.target.value })}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label htmlFor="st-nisn" className={labelCls}>NISN</label>
+                  <input
+                    id="st-nisn"
+                    className={`${inputCls} tabular-nums`}
+                    value={form.nisn}
+                    onChange={(e) => setForm({ ...form, nisn: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="st-nis" className={labelCls}>NIS / NIPD</label>
+                  <input
+                    id="st-nis"
+                    className={`${inputCls} tabular-nums`}
+                    value={form.nis ?? ''}
+                    onChange={(e) => setForm({ ...form, nis: e.target.value })}
+                  />
+                </div>
               </div>
               <div>
-                <label htmlFor="st-status" className={labelCls}>Status</label>
-                <select
-                  id="st-status"
+                <label htmlFor="st-class" className={labelCls}>Kelas / Rombel *</label>
+                <input
+                  id="st-class"
+                  required
                   className={inputCls}
-                  value={isStudentActive(form) ? 'active' : 'alumni'}
-                  onChange={(e) => {
-                    const nextStatus = e.target.value as 'active' | 'alumni';
-                    setForm({
-                      ...form,
-                      status: nextStatus,
-                      graduation_year:
-                        nextStatus === 'alumni'
-                          ? form.graduation_year || String(new Date().getFullYear())
-                          : null,
-                    });
-                  }}
-                >
-                  <option value="active">Siswa Aktif</option>
-                  <option value="alumni">Alumni</option>
-                </select>
+                  placeholder="Misal: X-A / VIII-B"
+                  value={form.class_name}
+                  onChange={(e) => setForm({ ...form, class_name: e.target.value })}
+                />
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label htmlFor="st-cohort" className={labelCls}>Angkatan</label>
+                  <input
+                    id="st-cohort"
+                    className={`${inputCls} tabular-nums`}
+                    placeholder="2026"
+                    value={form.cohort_year ?? ''}
+                    onChange={(e) => setForm({ ...form, cohort_year: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="st-gender" className={labelCls}>Jenis Kelamin</label>
+                  <select
+                    id="st-gender"
+                    className={inputCls}
+                    value={form.gender}
+                    onChange={(e) => setForm({ ...form, gender: e.target.value as 'L' | 'P' })}
+                  >
+                    <option value="L">Laki-laki</option>
+                    <option value="P">Perempuan</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="st-status" className={labelCls}>Status</label>
+                  <select
+                    id="st-status"
+                    className={inputCls}
+                    value={isStudentActive(form) ? 'active' : 'alumni'}
+                    onChange={(e) => {
+                      const nextStatus = e.target.value as 'active' | 'alumni';
+                      setForm({
+                        ...form,
+                        status: nextStatus,
+                        graduation_year:
+                          nextStatus === 'alumni'
+                            ? form.graduation_year || String(new Date().getFullYear())
+                            : null,
+                      });
+                    }}
+                  >
+                    <option value="active">Siswa Aktif</option>
+                    <option value="alumni">Alumni</option>
+                  </select>
+                </div>
               </div>
               {!isStudentActive(form) && (
-                <div>
+                <div className="sm:col-span-2">
                   <label htmlFor="st-grad-year" className={labelCls}>Tahun Lulus</label>
                   <input
                     id="st-grad-year"
@@ -1197,68 +1559,168 @@ export function StudentsPage({
                   />
                 </div>
               )}
+              <div>
+                <label htmlFor="st-birth-place" className={labelCls}>Tempat Lahir</label>
+                <input
+                  id="st-birth-place"
+                  className={inputCls}
+                  placeholder="Misal: Surabaya"
+                  value={form.birth_place ?? ''}
+                  onChange={(e) => setForm({ ...form, birth_place: e.target.value })}
+                />
+              </div>
+              <div>
+                <label htmlFor="st-birth-date" className={labelCls}>Tanggal Lahir</label>
+                <input
+                  id="st-birth-date"
+                  type="date"
+                  className={`${inputCls} tabular-nums`}
+                  value={form.birth_date ?? ''}
+                  onChange={(e) => setForm({ ...form, birth_date: e.target.value })}
+                />
+              </div>
             </div>
-            <div>
-              <label htmlFor="st-ttl" className={labelCls}>Tempat, Tanggal Lahir</label>
-              <input
-                id="st-ttl"
-                className={inputCls}
-                placeholder="Sleman, 2011-01-19"
-                value={form.birth_place_date}
-                onChange={(e) => setForm({ ...form, birth_place_date: e.target.value })}
-              />
-            </div>
-            <div>
-              <label htmlFor="st-ortu" className={labelCls}>Nama Orang Tua / Wali</label>
-              <input
-                id="st-ortu"
-                className={inputCls}
-                value={form.parent_name}
-                onChange={(e) => setForm({ ...form, parent_name: e.target.value })}
-              />
-            </div>
-            <div>
-              <label htmlFor="st-wa" className={labelCls}>No. WhatsApp Ortu</label>
-              <input
-                id="st-wa"
-                className={`${inputCls} tabular-nums`}
-                placeholder="0812xxxxxxxx"
-                value={form.parent_phone}
-                onChange={(e) => setForm({ ...form, parent_phone: e.target.value })}
-              />
-            </div>
-            <div>
-              <label htmlFor="st-addr" className={labelCls}>Alamat Rumah</label>
-              <input
-                id="st-addr"
-                className={inputCls}
-                value={form.address}
-                onChange={(e) => setForm({ ...form, address: e.target.value })}
-              />
-            </div>
-            <div className="sm:col-span-2">
-              <label htmlFor="st-fam" className={labelCls}>Kondisi Sosial-Ekonomi / Keluarga</label>
-              <input
-                id="st-fam"
-                className={inputCls}
-                placeholder="Misal: Tinggal dengan nenek / Orang tua buruh harian"
-                value={form.family_condition}
-                onChange={(e) => setForm({ ...form, family_condition: e.target.value })}
-              />
-            </div>
-          </div>
+          </fieldset>
 
-          <div className="flex flex-wrap gap-5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
-            <label className="inline-flex cursor-pointer items-center gap-2 text-sm text-[#0F172A]">
-              <input
-                type="checkbox"
-                checked={form.is_kip === 1}
-                onChange={(e) => setForm({ ...form, is_kip: e.target.checked ? 1 : 0 })}
-                className="h-4 w-4 accent-[#0F766E]"
-              />
-              <span>Penerima KIP / Bantuan Sosial</span>
-            </label>
-            <label className="inline-flex cursor-pointer items-center gap-2 text-sm text-[#B91C1C]">
+          {/* Kelompok 2: Alamat & Tempat Tinggal */}
+          <fieldset className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/70 p-3.5">
+            <legend className="px-1.5 text-xs font-bold tracking-wide text-[#0F766E] uppercase">
+              Alamat & Tempat Tinggal
+            </legend>
+            <div className="mt-1 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="sm:col-span-2">
+                <label htmlFor="st-addr" className={labelCls}>Alamat Tinggal</label>
+                <input
+                  id="st-addr"
+                  className={inputCls}
+                  placeholder="Jalan, RT/RW, Desa/Kelurahan, Kecamatan"
+                  value={form.address}
+                  onChange={(e) => setForm({ ...form, address: e.target.value })}
+                />
+              </div>
+              <div>
+                <label htmlFor="st-living-with" className={labelCls}>Tinggal Bersama</label>
+                <select
+                  id="st-living-with"
+                  className={inputCls}
+                  value={form.living_with ?? ''}
+                  onChange={(e) => setForm({ ...form, living_with: e.target.value })}
+                >
+                  <option value="">- Pilih -</option>
+                  <option value="Orang Tua">Orang Tua</option>
+                  <option value="Wali">Wali</option>
+                  <option value="Kost">Kost</option>
+                </select>
+              </div>
+            </div>
+          </fieldset>
+
+          {/* Kelompok 3: Data Orang Tua / Wali */}
+          <fieldset className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/70 p-3.5">
+            <legend className="px-1.5 text-xs font-bold tracking-wide text-[#0F766E] uppercase">
+              Data Orang Tua / Wali
+            </legend>
+            <div className="mt-1 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="st-father-name" className={labelCls}>Nama Ayah / Wali</label>
+                <input
+                  id="st-father-name"
+                  className={inputCls}
+                  value={form.father_or_guardian_name ?? ''}
+                  onChange={(e) => setForm({ ...form, father_or_guardian_name: e.target.value })}
+                />
+              </div>
+              <div>
+                <label htmlFor="st-father-wa" className={labelCls}>No. WA Ayah / Wali</label>
+                <input
+                  id="st-father-wa"
+                  className={`${inputCls} tabular-nums`}
+                  placeholder="0812xxxxxxxx"
+                  value={form.father_or_guardian_wa ?? ''}
+                  onChange={(e) => setForm({ ...form, father_or_guardian_wa: e.target.value })}
+                />
+              </div>
+              <div>
+                <label htmlFor="st-mother-name" className={labelCls}>Nama Ibu</label>
+                <input
+                  id="st-mother-name"
+                  className={inputCls}
+                  value={form.mother_name ?? ''}
+                  onChange={(e) => setForm({ ...form, mother_name: e.target.value })}
+                />
+              </div>
+              <div>
+                <label htmlFor="st-mother-wa" className={labelCls}>No. WA Ibu</label>
+                <input
+                  id="st-mother-wa"
+                  className={`${inputCls} tabular-nums`}
+                  placeholder="0813xxxxxxxx"
+                  value={form.mother_wa ?? ''}
+                  onChange={(e) => setForm({ ...form, mother_wa: e.target.value })}
+                />
+              </div>
+            </div>
+          </fieldset>
+
+          {/* Kelompok 4: Kondisi Sosial-Ekonomi & KIP */}
+          <fieldset className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC]/70 p-3.5">
+            <legend className="px-1.5 text-xs font-bold tracking-wide text-[#0F766E] uppercase">
+              Kondisi Sosial-Ekonomi & Bantuan
+            </legend>
+            <div className="mt-1 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="st-parent-status" className={labelCls}>Status Orang Tua</label>
+                <select
+                  id="st-parent-status"
+                  className={inputCls}
+                  value={form.parent_status ?? ''}
+                  onChange={(e) => setForm({ ...form, parent_status: e.target.value })}
+                >
+                  <option value="">- Pilih Status Orang Tua -</option>
+                  <option value="Lengkap">Lengkap</option>
+                  <option value="Pisah">Pisah</option>
+                  <option value="Meninggal">Meninggal</option>
+                </select>
+              </div>
+              <div>
+                <span className={labelCls}>Mendapatkan KIP</span>
+                <div role="radiogroup" aria-label="Mendapatkan KIP" className="grid grid-cols-2 gap-2">
+                  {[
+                    { label: 'Ya', val: 1 },
+                    { label: 'Tidak', val: 0 },
+                  ].map((opt) => {
+                    const active = form.is_kip === opt.val;
+                    return (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => setForm({ ...form, is_kip: opt.val })}
+                        className={`rounded-lg border px-3 py-2 text-sm font-medium transition ${
+                          active
+                            ? 'border-[#0F766E] bg-[#F0FDFA] text-[#0F766E] ring-1 ring-[#0F766E]'
+                            : 'border-[#CBD5E1] bg-white text-[#475569] hover:bg-slate-50'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="sm:col-span-2">
+                <label htmlFor="st-fam" className={labelCls}>Catatan Kondisi Sosial-Ekonomi / Keluarga (Opsional)</label>
+                <input
+                  id="st-fam"
+                  className={inputCls}
+                  placeholder="Misal: Tinggal dengan nenek / Orang tua buruh harian"
+                  value={form.family_condition}
+                  onChange={(e) => setForm({ ...form, family_condition: e.target.value })}
+                />
+              </div>
+            </div>
+            <label className="mt-3 inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-[#B91C1C]">
               <input
                 type="checkbox"
                 checked={form.risk_flag === 1}
@@ -1267,9 +1729,9 @@ export function StudentsPage({
               />
               <span>Tandai Prioritas Early Warning (Manual)</span>
             </label>
-          </div>
+          </fieldset>
 
-          <div className="flex justify-end gap-2">
+          <div className="flex justify-end gap-2 pt-1">
             <button type="button" onClick={() => setFormOpen(false)} className={btnSecondary}>
               Batal
             </button>
@@ -1293,6 +1755,7 @@ export function StudentsPage({
         onClose={() => setDetail360(null)}
         onDownloadPdf={handleDownloadStudentReportPdf}
         onOpenWaReport={handleOpenWaReportFrom360}
+        onOpenWaParent={(st, phone, label) => openWhatsAppComposer(st, phone, label)}
         onChangeInterventionStatus={handleChangeInterventionStatus}
         onNavigate={onNavigate}
         notify={notify}
@@ -1304,7 +1767,10 @@ export function StudentsPage({
         onClose={() => setWaStudent(null)}
         title={`Kirim Pesan / Laporan WhatsApp — ${waStudent?.full_name ?? ''}`}
       >
-        {waStudent && (
+        {waStudent && (() => {
+          const contact = resolvePrimaryParentContact(waStudent);
+          const activePhone = waTargetPhone || contact.primaryPhone;
+          return (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex gap-2">
@@ -1328,6 +1794,44 @@ export function StudentsPage({
                 </button>
               </div>
             </div>
+
+            {(contact.fatherWa || contact.motherWa) && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 text-xs">
+                <span className="font-semibold text-[#475569]">Tujuan WA:</span>
+                {contact.fatherWa && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWaTargetPhone(contact.fatherWa);
+                      setWaTargetName(contact.fatherName || 'Ayah/Wali');
+                    }}
+                    className={`rounded-md border px-2.5 py-1 font-medium transition ${
+                      activePhone === contact.fatherWa
+                        ? 'border-[#0F766E] bg-[#0F766E] text-white'
+                        : 'border-[#CBD5E1] bg-white text-[#334155]'
+                    }`}
+                  >
+                    Ayah/Wali ({contact.fatherWa})
+                  </button>
+                )}
+                {contact.motherWa && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWaTargetPhone(contact.motherWa);
+                      setWaTargetName(contact.motherName || 'Ibu');
+                    }}
+                    className={`rounded-md border px-2.5 py-1 font-medium transition ${
+                      activePhone === contact.motherWa
+                        ? 'border-[#0F766E] bg-[#0F766E] text-white'
+                        : 'border-[#CBD5E1] bg-white text-[#334155]'
+                    }`}
+                  >
+                    Ibu ({contact.motherWa})
+                  </button>
+                )}
+              </div>
+            )}
 
             {!waCustomReportMode && (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -1359,7 +1863,7 @@ export function StudentsPage({
 
             <div>
               <label htmlFor="wa-body" className={labelCls}>
-                Pratinjau Pesan ke {waStudent.parent_phone || '(nomor belum diisi)'}
+                Pratinjau Pesan ke {activePhone || '(nomor belum diisi)'}
               </label>
               <textarea
                 id="wa-body"
@@ -1385,7 +1889,7 @@ export function StudentsPage({
               <button
                 type="button"
                 onClick={() => {
-                  const url = buildWhatsAppUrl(waStudent.parent_phone, waText);
+                  const url = buildWhatsAppUrl(activePhone, waText);
                   if (!url) {
                     notify('error', 'Nomor WhatsApp orang tua/wali siswa ini belum diisi.');
                     return;
@@ -1399,24 +1903,47 @@ export function StudentsPage({
               </button>
             </div>
           </div>
-        )}
+          );
+        })()}
       </Modal>
 
-      {/* Modal Wizard Kenaikan Kelas & Kelulusan Massal */}
+      {/* Modal Wizard Kenaikan Kelas & Kelulusan Massal + Riwayat Rollback */}
       <PromotionWizardModal
         open={promotionWizardOpen}
         onClose={() => setPromotionWizardOpen(false)}
         students={students}
         academicYear={academicYear}
+        batches={promotionBatches}
         onConfirm={async (payload) => {
           const res = await promoteAndGraduateStudents(db, payload);
           setPromotionWizardOpen(false);
-          await onReload();
+          await Promise.all([onReload(), refreshPromotionBatches()]);
           notify(
             'success',
             `Kenaikan & kelulusan selesai: ${res.promotedCount} naik kelas, ${res.graduatedCount} lulus (Alumni), ${res.retainedCount} bertahan.`,
           );
         }}
+        onRollbackBatch={handleRollbackBatch}
+      />
+
+      {/* Modal Konfirmasi Dua Tahap Luluskan Angkatan */}
+      <CohortGraduateConfirmModal
+        open={cohortGraduateOpen}
+        onClose={() => setCohortGraduateOpen(false)}
+        cohortYear={cohortFilter}
+        students={cohortActiveStudents}
+        academicYear={academicYear}
+        batches={promotionBatches}
+        onConfirm={handleConfirmCohortGraduate}
+      />
+
+      {/* Modal Pulihkan Siswa dari Alumni */}
+      <AlumniRestoreModal
+        open={Boolean(alumniRestoreItems)}
+        onClose={() => setAlumniRestoreItems(null)}
+        items={alumniRestoreItems ?? []}
+        activeClasses={activeClasses}
+        onConfirm={handleConfirmAlumniRestore}
       />
 
       {/* Modal Pratinjau Smart Impor Dapodik */}

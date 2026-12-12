@@ -41,9 +41,17 @@ CREATE TABLE IF NOT EXISTS students (
   grade_level TEXT NOT NULL DEFAULT '',
   cohort_year TEXT NOT NULL DEFAULT '',
   birth_place_date TEXT NOT NULL DEFAULT '',
+  birth_place TEXT NOT NULL DEFAULT '',
+  birth_date TEXT NOT NULL DEFAULT '',
   address TEXT NOT NULL DEFAULT '',
   parent_name TEXT NOT NULL DEFAULT '',
   parent_phone TEXT NOT NULL DEFAULT '',
+  father_or_guardian_name TEXT NOT NULL DEFAULT '',
+  mother_name TEXT NOT NULL DEFAULT '',
+  father_or_guardian_wa TEXT NOT NULL DEFAULT '',
+  mother_wa TEXT NOT NULL DEFAULT '',
+  parent_status TEXT NOT NULL DEFAULT '',
+  living_with TEXT NOT NULL DEFAULT '',
   family_condition TEXT NOT NULL DEFAULT '',
   is_kip INTEGER NOT NULL DEFAULT 0,
   risk_flag INTEGER NOT NULL DEFAULT 0,
@@ -479,3 +487,32 @@ CREATE TABLE IF NOT EXISTS spj_documents (
   notes TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS student_promotion_batches (
+  id TEXT PRIMARY KEY,
+  action_type TEXT NOT NULL CHECK (action_type IN ('promote', 'graduate')),
+  academic_year_before TEXT NOT NULL DEFAULT '',
+  academic_year_after TEXT NOT NULL DEFAULT '',
+  summary_label TEXT NOT NULL DEFAULT '',
+  affected_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  rolled_back_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS student_promotion_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id TEXT NOT NULL REFERENCES student_promotion_batches(id) ON DELETE CASCADE,
+  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  previous_class TEXT NOT NULL DEFAULT '',
+  previous_grade_level TEXT NOT NULL DEFAULT '',
+  previous_status TEXT NOT NULL DEFAULT 'active',
+  previous_academic_year TEXT NOT NULL DEFAULT '',
+  previous_graduation_year TEXT,
+  new_class TEXT NOT NULL DEFAULT '',
+  new_status TEXT NOT NULL DEFAULT 'active',
+  new_graduation_year TEXT,
+  previous_portal_active INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_promotion_snapshots_batch ON student_promotion_snapshots(batch_id);
+CREATE INDEX IF NOT EXISTS idx_promotion_snapshots_student ON student_promotion_snapshots(student_id, id DESC);

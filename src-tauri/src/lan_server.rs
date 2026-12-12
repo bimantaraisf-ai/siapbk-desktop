@@ -624,7 +624,7 @@ pub fn decrypt_assessment_packet(
     )
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct SyncStudentDto {
     nisn: String,
     #[serde(default)]
@@ -639,11 +639,27 @@ struct SyncStudentDto {
     #[serde(default)]
     birth_place_date: String,
     #[serde(default)]
+    birth_place: String,
+    #[serde(default)]
+    birth_date: String,
+    #[serde(default)]
     address: String,
     #[serde(default)]
     parent_name: String,
     #[serde(default)]
     parent_phone: String,
+    #[serde(default)]
+    father_or_guardian_name: String,
+    #[serde(default)]
+    mother_name: String,
+    #[serde(default)]
+    father_or_guardian_wa: String,
+    #[serde(default)]
+    mother_wa: String,
+    #[serde(default)]
+    parent_status: String,
+    #[serde(default)]
+    living_with: String,
     #[serde(default)]
     family_condition: String,
     #[serde(default)]
@@ -1131,7 +1147,9 @@ fn extract_sync_delta_from_conn_scoped(
         let mut stmt = conn
             .prepare(
                 "SELECT id, nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
-                        birth_place_date, address, parent_name, parent_phone, family_condition,
+                        birth_place_date, birth_place, birth_date, address, parent_name, parent_phone,
+                        father_or_guardian_name, mother_name, father_or_guardian_wa, mother_wa,
+                        parent_status, living_with, family_condition,
                         is_kip, risk_flag, status, intervention_status, intervention_updated_at,
                         created_at, updated_at
                  FROM students;",
@@ -1150,17 +1168,25 @@ fn extract_sync_delta_from_conn_scoped(
                         grade_level: r.get(6)?,
                         cohort_year: r.get(7)?,
                         birth_place_date: r.get(8)?,
-                        address: r.get(9)?,
-                        parent_name: r.get(10)?,
-                        parent_phone: r.get(11)?,
-                        family_condition: r.get(12)?,
-                        is_kip: r.get(13)?,
-                        risk_flag: r.get(14)?,
-                        status: r.get(15)?,
-                        intervention_status: r.get(16)?,
-                        intervention_updated_at: r.get(17)?,
-                        created_at: r.get(18)?,
-                        updated_at: r.get(19)?,
+                        birth_place: r.get(9)?,
+                        birth_date: r.get(10)?,
+                        address: r.get(11)?,
+                        parent_name: r.get(12)?,
+                        parent_phone: r.get(13)?,
+                        father_or_guardian_name: r.get(14)?,
+                        mother_name: r.get(15)?,
+                        father_or_guardian_wa: r.get(16)?,
+                        mother_wa: r.get(17)?,
+                        parent_status: r.get(18)?,
+                        living_with: r.get(19)?,
+                        family_condition: r.get(20)?,
+                        is_kip: r.get(21)?,
+                        risk_flag: r.get(22)?,
+                        status: r.get(23)?,
+                        intervention_status: r.get(24)?,
+                        intervention_updated_at: r.get(25)?,
+                        created_at: r.get(26)?,
+                        updated_at: r.get(27)?,
                     },
                 ))
             })
@@ -1679,7 +1705,9 @@ fn apply_sync_delta_to_conn(
             let mut stmt = conn
                 .prepare(
                     "SELECT id, nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
-                            birth_place_date, address, parent_name, parent_phone, family_condition,
+                            birth_place_date, birth_place, birth_date, address, parent_name, parent_phone,
+                            father_or_guardian_name, mother_name, father_or_guardian_wa, mother_wa,
+                            parent_status, living_with, family_condition,
                             is_kip, risk_flag, status, intervention_status, intervention_updated_at,
                             created_at, updated_at
                      FROM students;",
@@ -1698,17 +1726,25 @@ fn apply_sync_delta_to_conn(
                             grade_level: r.get(6)?,
                             cohort_year: r.get(7)?,
                             birth_place_date: r.get(8)?,
-                            address: r.get(9)?,
-                            parent_name: r.get(10)?,
-                            parent_phone: r.get(11)?,
-                            family_condition: r.get(12)?,
-                            is_kip: r.get(13)?,
-                            risk_flag: r.get(14)?,
-                            status: r.get(15)?,
-                            intervention_status: r.get(16)?,
-                            intervention_updated_at: r.get(17)?,
-                            created_at: r.get(18)?,
-                            updated_at: r.get(19)?,
+                            birth_place: r.get(9)?,
+                            birth_date: r.get(10)?,
+                            address: r.get(11)?,
+                            parent_name: r.get(12)?,
+                            parent_phone: r.get(13)?,
+                            father_or_guardian_name: r.get(14)?,
+                            mother_name: r.get(15)?,
+                            father_or_guardian_wa: r.get(16)?,
+                            mother_wa: r.get(17)?,
+                            parent_status: r.get(18)?,
+                            living_with: r.get(19)?,
+                            family_condition: r.get(20)?,
+                            is_kip: r.get(21)?,
+                            risk_flag: r.get(22)?,
+                            status: r.get(23)?,
+                            intervention_status: r.get(24)?,
+                            intervention_updated_at: r.get(25)?,
+                            created_at: r.get(26)?,
+                            updated_at: r.get(27)?,
                         },
                     ))
                 })
@@ -1825,7 +1861,10 @@ fn apply_sync_delta_to_conn(
                            parent_phone = ?11, family_condition = ?12, is_kip = ?13, risk_flag = ?14,
                            status = ?15, intervention_status = ?16, intervention_updated_at = ?17,
                            updated_at = CASE WHEN trim(?18) <> '' THEN ?18 ELSE datetime('now') END,
-                           synced_at = datetime('now')
+                           synced_at = datetime('now'),
+                           birth_place = ?20, birth_date = ?21, father_or_guardian_name = ?22,
+                           mother_name = ?23, father_or_guardian_wa = ?24, mother_wa = ?25,
+                           parent_status = ?26, living_with = ?27
                          WHERE id = ?19;",
                         params![
                             next_nisn,
@@ -1847,6 +1886,14 @@ fn apply_sync_delta_to_conn(
                             next_intv_ts,
                             inc_ts,
                             eid,
+                            pick_nonempty(&inc.birth_place, &prev.birth_place),
+                            pick_nonempty(&inc.birth_date, &prev.birth_date),
+                            pick_nonempty(&inc.father_or_guardian_name, &prev.father_or_guardian_name),
+                            pick_nonempty(&inc.mother_name, &prev.mother_name),
+                            pick_nonempty(&inc.father_or_guardian_wa, &prev.father_or_guardian_wa),
+                            pick_nonempty(&inc.mother_wa, &prev.mother_wa),
+                            pick_nonempty(&inc.parent_status, &prev.parent_status),
+                            pick_nonempty(&inc.living_with, &prev.living_with),
                         ],
                     )
                     .map_err(|_| "Gagal memperbarui data siswa sinkronisasi.".to_string())?;
@@ -1862,11 +1909,13 @@ fn apply_sync_delta_to_conn(
                 conn.execute(
                     "INSERT INTO students (
                        nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
-                       birth_place_date, address, parent_name, parent_phone, family_condition,
+                       birth_place_date, birth_place, birth_date, address, parent_name, parent_phone,
+                       father_or_guardian_name, mother_name, father_or_guardian_wa, mother_wa,
+                       parent_status, living_with, family_condition,
                        is_kip, risk_flag, status, intervention_status, intervention_updated_at,
                        updated_at, synced_at
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
-                       CASE WHEN trim(?18) <> '' THEN ?18 ELSE datetime('now') END,
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,
+                       CASE WHEN trim(?26) <> '' THEN ?26 ELSE datetime('now') END,
                        datetime('now'));",
                     params![
                         inc.nisn.trim(),
@@ -1877,9 +1926,17 @@ fn apply_sync_delta_to_conn(
                         inc.grade_level.trim(),
                         inc.cohort_year.trim(),
                         inc.birth_place_date.trim(),
+                        inc.birth_place.trim(),
+                        inc.birth_date.trim(),
                         inc.address.trim(),
                         inc.parent_name.trim(),
                         inc.parent_phone.trim(),
+                        inc.father_or_guardian_name.trim(),
+                        inc.mother_name.trim(),
+                        inc.father_or_guardian_wa.trim(),
+                        inc.mother_wa.trim(),
+                        inc.parent_status.trim(),
+                        inc.living_with.trim(),
                         inc.family_condition.trim(),
                         inc.is_kip,
                         inc.risk_flag,
@@ -4380,7 +4437,7 @@ fn handle_request(mut req: Request, ctx: &LanRequestCtx) {
                     "SELECT id, COALESCE(sync_uuid, ''), COALESCE(nisn, ''), full_name, class_name,
                             gender, parent_phone, risk_flag, intervention_status
                      FROM students
-                     WHERE deleted_at IS NULL AND lower(trim(status)) IN ('active', 'aktif')
+                     WHERE deleted_at IS NULL AND lower(trim(COALESCE(status, 'active'))) IN ('active', 'aktif', '')
                      ORDER BY class_name ASC, full_name ASC;",
                 ) {
                     Ok(s) => s,
@@ -5896,6 +5953,7 @@ mod tests {
                     intervention_updated_at: String::new(),
                     created_at: String::new(),
                     updated_at: "2026-11-30 12:00:00".to_string(),
+                    ..Default::default()
                 },
                 SyncStudentDto {
                     nisn: "0082222222".to_string(),
@@ -5917,6 +5975,7 @@ mod tests {
                     intervention_updated_at: String::new(),
                     created_at: String::new(),
                     updated_at: "2026-11-30 12:00:00".to_string(),
+                    ..Default::default()
                 },
             ],
             akpd_responses: vec![],
@@ -5984,6 +6043,7 @@ mod tests {
                 intervention_updated_at: String::new(),
                 created_at: String::new(),
                 updated_at: "2026-11-30 13:00:00".to_string(),
+                ..Default::default()
             }],
             akpd_responses: vec![],
             sociometry_sessions: vec![],

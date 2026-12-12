@@ -10,8 +10,9 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::backup::{format_utc_iso, now_unix_secs};
 use crate::db::{
-    DbState, ensure_default_counselor_if_empty_on_conn, generate_uuid_v4, lock_slot, now_utc_iso,
-    open_demo_sandbox_conn, sha256_hex_str, soft_delete_row, validate_logo_data_url,
+    DbState, ensure_default_counselor_if_empty_on_conn, generate_uuid_v4, lock_slot,
+    normalize_birth_date_str, now_utc_iso, open_demo_sandbox_conn, sha256_hex_str,
+    soft_delete_row, split_birth_place_date_str, validate_logo_data_url,
 };
 use crate::lan_server::LanServerState;
 use crate::local_ai::ensure_db_unlocked;
@@ -1103,13 +1104,77 @@ pub struct BulkPromotionInput {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkPromotionResult {
+    pub batch_id: Option<String>,
     pub promoted_count: usize,
     pub graduated_count: usize,
     pub retained_count: usize,
     pub active_academic_year: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StudentPromotionBatch {
+    pub id: String,
+    pub action_type: String,
+    pub academic_year_before: String,
+    pub academic_year_after: String,
+    pub summary_label: String,
+    pub affected_count: i64,
+    pub created_at: String,
+    pub rolled_back_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraduateCohortInput {
+    pub cohort_year: String,
+    pub graduation_year: Option<String>,
+    #[serde(default)]
+    pub student_ids: Option<Vec<i64>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GraduateCohortResult {
+    pub batch_id: Option<String>,
+    pub graduated_count: usize,
+    pub cohort_year: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackPromotionResult {
+    pub batch_id: String,
+    pub restored_count: usize,
+    pub restored_academic_year: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AlumniRestorePreviewItem {
+    pub student_id: i64,
+    pub full_name: String,
+    pub current_class: String,
+    pub previous_class: Option<String>,
+    pub previous_grade_level: Option<String>,
+    pub has_snapshot: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreAlumniItemInput {
+    pub student_id: i64,
+    pub target_class: Option<String>,
+    pub target_grade_level: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreAlumniResult {
+    pub restored_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DapodikStudentUpsertRow {
     pub nisn: String,
@@ -1126,11 +1191,27 @@ pub struct DapodikStudentUpsertRow {
     #[serde(default)]
     pub birth_place_date: String,
     #[serde(default)]
+    pub birth_place: String,
+    #[serde(default)]
+    pub birth_date: String,
+    #[serde(default)]
     pub address: String,
     #[serde(default)]
     pub parent_name: String,
     #[serde(default)]
     pub parent_phone: String,
+    #[serde(default)]
+    pub father_or_guardian_name: String,
+    #[serde(default)]
+    pub mother_name: String,
+    #[serde(default)]
+    pub father_or_guardian_wa: String,
+    #[serde(default)]
+    pub mother_wa: String,
+    #[serde(default)]
+    pub parent_status: String,
+    #[serde(default)]
+    pub living_with: String,
     #[serde(default)]
     pub family_condition: String,
     #[serde(default)]
@@ -1155,14 +1236,31 @@ pub fn promote_and_graduate_students_on_conn(
         .map_err(|err| format!("Gagal memulai transaksi kenaikan kelas: {err}"))?;
 
     let work = (|| -> Result<BulkPromotionResult, String> {
-        // Resolve every rombel's active student IDs upfront to prevent chain collisions
+        let academic_year_before: String = conn
+            .query_row(
+                "SELECT COALESCE(active_academic_year, '') FROM school_settings WHERE id = 1;",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+
+        // Resolve every rombel's active student rows upfront to prevent chain collisions
         // (e.g. X-A -> XI-A and XI-A -> XII-A in the same batch).
+        struct SnapshotCandidate {
+            student_id: i64,
+            previous_class: String,
+            previous_grade_level: String,
+            previous_status: String,
+            previous_graduation_year: Option<String>,
+            previous_portal_active: Option<i64>,
+        }
         struct ResolvedPlan {
+            source_class: String,
             action: String,
             target_class: String,
             target_grade_level: String,
             graduation_year: String,
-            target_ids: Vec<i64>,
+            targets: Vec<SnapshotCandidate>,
             retained: usize,
         }
         let mut resolved = Vec::with_capacity(input.plans.len());
@@ -1198,120 +1296,241 @@ pub fn promote_and_graduate_students_on_conn(
 
             let mut stmt = conn
                 .prepare(
-                    "SELECT id FROM students
-                     WHERE lower(trim(class_name)) = lower(trim($1))
-                       AND lower(trim(status)) IN ('active', 'aktif');",
+                    "SELECT s.id, s.class_name, COALESCE(s.grade_level, ''), COALESCE(s.status, 'active'),
+                            s.graduation_year, p.is_active
+                     FROM students s
+                     LEFT JOIN parent_portal_access p ON p.student_id = s.id
+                     WHERE lower(trim(s.class_name)) = lower(trim($1))
+                       AND lower(trim(s.status)) IN ('active', 'aktif')
+                       AND s.deleted_at IS NULL;",
                 )
                 .map_err(|err| format!("Gagal memuat siswa rombel {source_class}: {err}"))?;
             let rows = stmt
-                .query_map([&source_class], |r| r.get::<_, i64>(0))
+                .query_map([&source_class], |r| {
+                    Ok(SnapshotCandidate {
+                        student_id: r.get(0)?,
+                        previous_class: r.get(1)?,
+                        previous_grade_level: r.get(2)?,
+                        previous_status: r.get(3)?,
+                        previous_graduation_year: r.get(4)?,
+                        previous_portal_active: r.get(5)?,
+                    })
+                })
                 .map_err(|err| format!("Gagal membaca daftar siswa rombel {source_class}: {err}"))?;
 
             let excluded: HashSet<i64> = plan.excluded_student_ids.into_iter().collect();
-            let mut target_ids = Vec::new();
+            let mut targets = Vec::new();
             let mut all_count = 0usize;
             for r in rows {
-                let sid = r.map_err(|err| format!("Gagal membaca ID siswa: {err}"))?;
+                let cand = r.map_err(|err| format!("Gagal membaca data siswa: {err}"))?;
                 all_count += 1;
-                if !excluded.contains(&sid) {
-                    target_ids.push(sid);
+                if !excluded.contains(&cand.student_id) {
+                    targets.push(cand);
                 }
             }
             let retained = if action == "keep" {
-                target_ids.clear();
+                targets.clear();
                 all_count
             } else {
-                all_count.saturating_sub(target_ids.len())
+                all_count.saturating_sub(targets.len())
             };
 
             resolved.push(ResolvedPlan {
+                source_class,
                 action,
                 target_class,
                 target_grade_level,
                 graduation_year,
-                target_ids,
+                targets,
                 retained,
             });
         }
 
+        let now_utc = now_utc_iso();
+        let requested_year = input
+            .new_academic_year
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let academic_year_after = requested_year
+            .clone()
+            .unwrap_or_else(|| academic_year_before.clone());
+
         let mut promoted_count = 0usize;
         let mut graduated_count = 0usize;
         let mut retained_count = 0usize;
+        let mut summary_parts: Vec<String> = Vec::new();
 
-        for item in resolved {
+        for item in &resolved {
             retained_count += item.retained;
-            match item.action.as_str() {
-                "promote" => {
-                    let mut stmt = conn
-                        .prepare(
-                            "UPDATE students
-                             SET class_name = $1,
-                                 grade_level = CASE WHEN trim($2) <> '' THEN $2 ELSE grade_level END,
-                                 status = 'active',
-                                 graduation_year = NULL,
-                                 updated_at = datetime('now')
-                             WHERE id = $3;",
-                        )
-                        .map_err(|err| format!("Gagal menyiapkan pembaruan kenaikan kelas: {err}"))?;
-                    for sid in &item.target_ids {
-                        stmt.execute(params![item.target_class, item.target_grade_level, sid])
-                            .map_err(|err| format!("Gagal menaikkan kelas siswa #{sid}: {err}"))?;
+            if item.targets.is_empty() {
+                continue;
+            }
+            if item.action == "promote" {
+                promoted_count += item.targets.len();
+                summary_parts.push(format!(
+                    "{} → {} ({} siswa)",
+                    item.source_class,
+                    item.target_class,
+                    item.targets.len()
+                ));
+            } else if item.action == "graduate" {
+                graduated_count += item.targets.len();
+                summary_parts.push(format!(
+                    "{} → Alumni ({} siswa)",
+                    item.source_class,
+                    item.targets.len()
+                ));
+            }
+        }
+
+        let total_affected = promoted_count + graduated_count;
+        let batch_id = if total_affected > 0 {
+            let bid = generate_uuid_v4()?;
+            let batch_action_type = if promoted_count == 0 && graduated_count > 0 {
+                "graduate"
+            } else {
+                "promote"
+            };
+            let summary_label = summary_parts.join("; ");
+            conn.execute(
+                "INSERT INTO student_promotion_batches (
+                    id, action_type, academic_year_before, academic_year_after,
+                    summary_label, affected_count, created_at, rolled_back_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL);",
+                params![
+                    bid,
+                    batch_action_type,
+                    academic_year_before,
+                    academic_year_after,
+                    summary_label,
+                    total_affected as i64,
+                    now_utc,
+                ],
+            )
+            .map_err(|err| format!("Gagal mencatat riwayat batch kenaikan kelas: {err}"))?;
+            Some(bid)
+        } else {
+            None
+        };
+
+        if let Some(ref bid) = batch_id {
+            let mut snap_stmt = conn
+                .prepare(
+                    "INSERT INTO student_promotion_snapshots (
+                        batch_id, student_id, previous_class, previous_grade_level,
+                        previous_status, previous_academic_year, previous_graduation_year,
+                        new_class, new_status, new_graduation_year, previous_portal_active
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);",
+                )
+                .map_err(|err| format!("Gagal menyiapkan snapshot siswa: {err}"))?;
+
+            for item in &resolved {
+                match item.action.as_str() {
+                    "promote" => {
+                        let mut stmt = conn
+                            .prepare(
+                                "UPDATE students
+                                 SET class_name = $1,
+                                     grade_level = CASE WHEN trim($2) <> '' THEN $2 ELSE grade_level END,
+                                     status = 'active',
+                                     graduation_year = NULL,
+                                     deleted_at = NULL,
+                                     updated_at = $3
+                                 WHERE id = $4;",
+                            )
+                            .map_err(|err| format!("Gagal menyiapkan pembaruan kenaikan kelas: {err}"))?;
+                        for cand in &item.targets {
+                            snap_stmt
+                                .execute(params![
+                                    bid,
+                                    cand.student_id,
+                                    cand.previous_class,
+                                    cand.previous_grade_level,
+                                    cand.previous_status,
+                                    academic_year_before,
+                                    cand.previous_graduation_year,
+                                    item.target_class,
+                                    "active",
+                                    Option::<String>::None,
+                                    cand.previous_portal_active,
+                                ])
+                                .map_err(|err| format!("Gagal menyimpan snapshot siswa #{}: {err}", cand.student_id))?;
+                            stmt.execute(params![
+                                item.target_class,
+                                item.target_grade_level,
+                                now_utc,
+                                cand.student_id
+                            ])
+                            .map_err(|err| format!("Gagal menaikkan kelas siswa #{}: {err}", cand.student_id))?;
+                        }
                     }
-                    promoted_count += item.target_ids.len();
-                }
-                "graduate" => {
-                    let now_utc = now_utc_iso();
-                    let mut stmt = conn
-                        .prepare(
-                            "UPDATE students
-                             SET status = 'alumni',
-                                 graduation_year = $1,
-                                 updated_at = datetime('now')
-                             WHERE id = $2;",
-                        )
-                        .map_err(|err| format!("Gagal menyiapkan pelulusan siswa: {err}"))?;
-                    let mut revoke_portal_stmt = conn
-                        .prepare(
-                            "UPDATE parent_portal_access
-                             SET is_active = 0,
-                                 token_version = token_version + 1,
-                                 updated_at = $1
-                             WHERE student_id = $2;",
-                        )
-                        .map_err(|err| {
-                            format!("Gagal menyiapkan pencabutan akses portal alumni: {err}")
-                        })?;
-                    for sid in &item.target_ids {
-                        stmt.execute(params![item.graduation_year, sid])
-                            .map_err(|err| format!("Gagal meluluskan siswa #{sid}: {err}"))?;
-                        revoke_portal_stmt
-                            .execute(params![now_utc, sid])
+                    "graduate" => {
+                        let mut stmt = conn
+                            .prepare(
+                                "UPDATE students
+                                 SET status = 'alumni',
+                                     graduation_year = $1,
+                                     updated_at = $2
+                                 WHERE id = $3;",
+                            )
+                            .map_err(|err| format!("Gagal menyiapkan pelulusan siswa: {err}"))?;
+                        let mut revoke_portal_stmt = conn
+                            .prepare(
+                                "UPDATE parent_portal_access
+                                 SET is_active = 0,
+                                     token_version = token_version + 1,
+                                     updated_at = $1
+                                 WHERE student_id = $2;",
+                            )
                             .map_err(|err| {
-                                format!("Gagal menonaktifkan portal wali alumni #{sid}: {err}")
+                                format!("Gagal menyiapkan pencabutan akses portal alumni: {err}")
                             })?;
+                        for cand in &item.targets {
+                            snap_stmt
+                                .execute(params![
+                                    bid,
+                                    cand.student_id,
+                                    cand.previous_class,
+                                    cand.previous_grade_level,
+                                    cand.previous_status,
+                                    academic_year_before,
+                                    cand.previous_graduation_year,
+                                    cand.previous_class,
+                                    "alumni",
+                                    Some(item.graduation_year.clone()),
+                                    cand.previous_portal_active,
+                                ])
+                                .map_err(|err| format!("Gagal menyimpan snapshot alumni #{}: {err}", cand.student_id))?;
+                            stmt.execute(params![item.graduation_year, now_utc, cand.student_id])
+                                .map_err(|err| format!("Gagal meluluskan siswa #{}: {err}", cand.student_id))?;
+                            revoke_portal_stmt
+                                .execute(params![now_utc, cand.student_id])
+                                .map_err(|err| {
+                                    format!("Gagal menonaktifkan portal wali alumni #{}: {err}", cand.student_id)
+                                })?;
+                        }
                     }
-                    graduated_count += item.target_ids.len();
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
         let mut updated_academic_year = None;
-        if let Some(year) = input.new_academic_year.as_deref() {
-            let trimmed = year.trim();
-            if !trimmed.is_empty() {
-                conn.execute(
-                    "UPDATE school_settings
-                     SET active_academic_year = $1, updated_at = datetime('now')
-                     WHERE id = 1;",
-                    [trimmed],
-                )
-                .map_err(|err| format!("Gagal memperbarui tahun pelajaran aktif: {err}"))?;
-                updated_academic_year = Some(trimmed.to_string());
-            }
+        if let Some(trimmed) = requested_year {
+            conn.execute(
+                "UPDATE school_settings
+                 SET active_academic_year = $1, updated_at = $2
+                 WHERE id = 1;",
+                params![trimmed, now_utc],
+            )
+            .map_err(|err| format!("Gagal memperbarui tahun pelajaran aktif: {err}"))?;
+            updated_academic_year = Some(trimmed);
         }
 
         Ok(BulkPromotionResult {
+            batch_id,
             promoted_count,
             graduated_count,
             retained_count,
@@ -1342,6 +1561,571 @@ pub fn promote_and_graduate_students(
     promote_and_graduate_students_on_conn(conn, input)
 }
 
+fn infer_cohort_year_rust(grade_level: &str, class_name: &str, academic_start_year: i32) -> String {
+    let token = format!(
+        "{} {}",
+        grade_level.trim().to_ascii_uppercase(),
+        class_name.trim().to_ascii_uppercase()
+    );
+    let has_token = |targets: &[&str]| {
+        token
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| targets.contains(&part))
+    };
+    let offset = if has_token(&["XII", "IX", "12", "9"]) {
+        2
+    } else if has_token(&["XI", "VIII", "11", "8"]) {
+        1
+    } else {
+        0
+    };
+    (academic_start_year - offset).to_string()
+}
+
+pub fn graduate_cohort_students_on_conn(
+    conn: &Connection,
+    input: GraduateCohortInput,
+) -> Result<GraduateCohortResult, String> {
+    let cohort_year = input.cohort_year.trim().to_string();
+    if cohort_year.is_empty() {
+        return Err("Tahun angkatan wajib dipilih.".to_string());
+    }
+    let grad_year = input
+        .graduation_year
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cohort_year)
+        .to_string();
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|err| format!("Gagal memulai transaksi pelulusan angkatan: {err}"))?;
+
+    let work = (|| -> Result<GraduateCohortResult, String> {
+        let academic_year_before: String = conn
+            .query_row(
+                "SELECT COALESCE(active_academic_year, '') FROM school_settings WHERE id = 1;",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let acad_start: i32 = academic_year_before
+            .split('/')
+            .next()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(2026);
+        let explicit_ids: Option<HashSet<i64>> = input
+            .student_ids
+            .as_ref()
+            .filter(|v| !v.is_empty())
+            .map(|v| v.iter().copied().collect());
+
+        struct GradCandidate {
+            student_id: i64,
+            class_name: String,
+            grade_level: String,
+            cohort_year: String,
+            status: String,
+            graduation_year: Option<String>,
+            portal_active: Option<i64>,
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.class_name, COALESCE(s.grade_level, ''), COALESCE(s.cohort_year, ''),
+                        COALESCE(s.status, 'active'), s.graduation_year, p.is_active
+                 FROM students s
+                 LEFT JOIN parent_portal_access p ON p.student_id = s.id
+                 WHERE lower(trim(s.status)) IN ('active', 'aktif')
+                   AND s.deleted_at IS NULL;",
+            )
+            .map_err(|err| format!("Gagal memuat siswa angkatan {cohort_year}: {err}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(GradCandidate {
+                    student_id: r.get(0)?,
+                    class_name: r.get(1)?,
+                    grade_level: r.get(2)?,
+                    cohort_year: r.get(3)?,
+                    status: r.get(4)?,
+                    graduation_year: r.get(5)?,
+                    portal_active: r.get(6)?,
+                })
+            })
+            .map_err(|err| format!("Gagal membaca daftar siswa angkatan: {err}"))?;
+
+        let mut targets = Vec::new();
+        for r in rows {
+            let cand = r.map_err(|err| format!("Gagal membaca baris siswa: {err}"))?;
+            if let Some(ref ids) = explicit_ids {
+                if ids.contains(&cand.student_id) {
+                    targets.push(cand);
+                }
+            } else {
+                let effective_cohort = if cand.cohort_year.trim().is_empty() {
+                    infer_cohort_year_rust(&cand.grade_level, &cand.class_name, acad_start)
+                } else {
+                    cand.cohort_year.trim().to_string()
+                };
+                if effective_cohort == cohort_year {
+                    targets.push(cand);
+                }
+            }
+        }
+        drop(stmt);
+
+        if targets.is_empty() {
+            return Ok(GraduateCohortResult {
+                batch_id: None,
+                graduated_count: 0,
+                cohort_year,
+            });
+        }
+
+        let now_utc = now_utc_iso();
+        let batch_id = generate_uuid_v4()?;
+        let summary_label = format!("Angkatan {cohort_year} → Alumni ({} siswa)", targets.len());
+
+        conn.execute(
+            "INSERT INTO student_promotion_batches (
+                id, action_type, academic_year_before, academic_year_after,
+                summary_label, affected_count, created_at, rolled_back_at
+             ) VALUES ($1, 'graduate', $2, $3, $4, $5, $6, NULL);",
+            params![
+                batch_id,
+                academic_year_before,
+                academic_year_before,
+                summary_label,
+                targets.len() as i64,
+                now_utc,
+            ],
+        )
+        .map_err(|err| format!("Gagal mencatat batch kelulusan angkatan: {err}"))?;
+
+        let mut snap_stmt = conn
+            .prepare(
+                "INSERT INTO student_promotion_snapshots (
+                    batch_id, student_id, previous_class, previous_grade_level,
+                    previous_status, previous_academic_year, previous_graduation_year,
+                    new_class, new_status, new_graduation_year, previous_portal_active
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'alumni', $9, $10);",
+            )
+            .map_err(|err| format!("Gagal menyiapkan snapshot angkatan: {err}"))?;
+        let mut upd_stmt = conn
+            .prepare(
+                "UPDATE students
+                 SET status = 'alumni',
+                     graduation_year = $1,
+                     updated_at = $2
+                 WHERE id = $3;",
+            )
+            .map_err(|err| format!("Gagal menyiapkan pembaruan alumni angkatan: {err}"))?;
+        let mut revoke_portal_stmt = conn
+            .prepare(
+                "UPDATE parent_portal_access
+                 SET is_active = 0,
+                     token_version = token_version + 1,
+                     updated_at = $1
+                 WHERE student_id = $2;",
+            )
+            .map_err(|err| format!("Gagal menyiapkan pencabutan portal alumni: {err}"))?;
+
+        for cand in &targets {
+            snap_stmt
+                .execute(params![
+                    batch_id,
+                    cand.student_id,
+                    cand.class_name,
+                    cand.grade_level,
+                    cand.status,
+                    academic_year_before,
+                    cand.graduation_year,
+                    cand.class_name,
+                    Some(grad_year.clone()),
+                    cand.portal_active,
+                ])
+                .map_err(|err| format!("Gagal menyimpan snapshot siswa #{}: {err}", cand.student_id))?;
+            upd_stmt
+                .execute(params![grad_year, now_utc, cand.student_id])
+                .map_err(|err| format!("Gagal meluluskan siswa #{}: {err}", cand.student_id))?;
+            revoke_portal_stmt
+                .execute(params![now_utc, cand.student_id])
+                .map_err(|err| format!("Gagal menonaktifkan portal siswa #{}: {err}", cand.student_id))?;
+        }
+
+        Ok(GraduateCohortResult {
+            batch_id: Some(batch_id),
+            graduated_count: targets.len(),
+            cohort_year,
+        })
+    })();
+
+    match work {
+        Ok(res) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|err| format!("Gagal mengkomit pelulusan angkatan: {err}"))?;
+            Ok(res)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+pub fn graduate_cohort_students(
+    db_state: &DbState,
+    input: GraduateCohortInput,
+) -> Result<GraduateCohortResult, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    graduate_cohort_students_on_conn(conn, input)
+}
+
+pub fn list_promotion_batches_on_conn(
+    conn: &Connection,
+) -> Result<Vec<StudentPromotionBatch>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, action_type, academic_year_before, academic_year_after,
+                    summary_label, affected_count, created_at, rolled_back_at
+             FROM student_promotion_batches
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 50;",
+        )
+        .map_err(|err| format!("Gagal memuat riwayat batch kenaikan kelas: {err}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(StudentPromotionBatch {
+                id: r.get(0)?,
+                action_type: r.get(1)?,
+                academic_year_before: r.get(2)?,
+                academic_year_after: r.get(3)?,
+                summary_label: r.get(4)?,
+                affected_count: r.get(5)?,
+                created_at: r.get(6)?,
+                rolled_back_at: r.get(7)?,
+            })
+        })
+        .map_err(|err| format!("Gagal membaca daftar riwayat batch: {err}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| err.to_string())?);
+    }
+    Ok(out)
+}
+
+pub fn list_promotion_batches(db_state: &DbState) -> Result<Vec<StudentPromotionBatch>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    list_promotion_batches_on_conn(conn)
+}
+
+pub fn rollback_promotion_batch_on_conn(
+    conn: &Connection,
+    batch_id: &str,
+) -> Result<RollbackPromotionResult, String> {
+    let bid = batch_id.trim();
+    if bid.is_empty() {
+        return Err("ID batch rollback tidak valid.".to_string());
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|err| format!("Gagal memulai transaksi rollback batch: {err}"))?;
+
+    let work = (|| -> Result<RollbackPromotionResult, String> {
+        let (academic_year_before, academic_year_after, rolled_back_at): (
+            String,
+            String,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT academic_year_before, academic_year_after, rolled_back_at
+                 FROM student_promotion_batches
+                 WHERE id = $1;",
+                [bid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| "Riwayat batch kenaikan kelas tidak ditemukan.".to_string())?;
+
+        if rolled_back_at.is_some() {
+            return Err("Batch kenaikan kelas ini sudah pernah dibatalkan (rollback).".to_string());
+        }
+
+        struct SnapRow {
+            student_id: i64,
+            previous_class: String,
+            previous_grade_level: String,
+            previous_status: String,
+            previous_academic_year: String,
+            previous_graduation_year: Option<String>,
+            previous_portal_active: Option<i64>,
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT student_id, previous_class, previous_grade_level,
+                        previous_status, previous_academic_year, previous_graduation_year,
+                        previous_portal_active
+                 FROM student_promotion_snapshots
+                 WHERE batch_id = $1;",
+            )
+            .map_err(|err| format!("Gagal memuat snapshot rollback: {err}"))?;
+        let snaps: Vec<SnapRow> = stmt
+            .query_map([bid], |r| {
+                Ok(SnapRow {
+                    student_id: r.get(0)?,
+                    previous_class: r.get(1)?,
+                    previous_grade_level: r.get(2)?,
+                    previous_status: r.get(3)?,
+                    previous_academic_year: r.get(4)?,
+                    previous_graduation_year: r.get(5)?,
+                    previous_portal_active: r.get(6)?,
+                })
+            })
+            .map_err(|err| format!("Gagal membaca snapshot rollback: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("Gagal memproses baris snapshot: {err}"))?;
+        drop(stmt);
+
+        let now_utc = now_utc_iso();
+        let mut upd_stmt = conn
+            .prepare(
+                "UPDATE students
+                 SET class_name = $1,
+                     grade_level = CASE WHEN trim($2) <> '' THEN $2 ELSE grade_level END,
+                     status = $3,
+                     graduation_year = $4,
+                     deleted_at = NULL,
+                     updated_at = $5
+                 WHERE id = $6;",
+            )
+            .map_err(|err| format!("Gagal menyiapkan pemulihan siswa: {err}"))?;
+        let mut portal_stmt = conn
+            .prepare(
+                "UPDATE parent_portal_access
+                 SET is_active = $1, updated_at = $2
+                 WHERE student_id = $3;",
+            )
+            .map_err(|err| format!("Gagal menyiapkan pemulihan portal wali: {err}"))?;
+
+        let mut restored_academic_year = academic_year_before.clone();
+        for s in &snaps {
+            if restored_academic_year.trim().is_empty() && !s.previous_academic_year.trim().is_empty() {
+                restored_academic_year = s.previous_academic_year.clone();
+            }
+            upd_stmt
+                .execute(params![
+                    s.previous_class,
+                    s.previous_grade_level,
+                    s.previous_status,
+                    s.previous_graduation_year,
+                    now_utc,
+                    s.student_id,
+                ])
+                .map_err(|err| format!("Gagal memulihkan siswa #{}: {err}", s.student_id))?;
+            if let Some(prev_active) = s.previous_portal_active {
+                portal_stmt
+                    .execute(params![prev_active, now_utc, s.student_id])
+                    .map_err(|err| format!("Gagal memulihkan portal siswa #{}: {err}", s.student_id))?;
+            }
+        }
+
+        if !restored_academic_year.trim().is_empty() && restored_academic_year != academic_year_after {
+            conn.execute(
+                "UPDATE school_settings
+                 SET active_academic_year = $1, updated_at = $2
+                 WHERE id = 1;",
+                params![restored_academic_year, now_utc],
+            )
+            .map_err(|err| format!("Gagal memulihkan tahun pelajaran sebelumnya: {err}"))?;
+        }
+
+        conn.execute(
+            "UPDATE student_promotion_batches
+             SET rolled_back_at = $1
+             WHERE id = $2;",
+            params![now_utc, bid],
+        )
+        .map_err(|err| format!("Gagal menandai batch rollback: {err}"))?;
+
+        Ok(RollbackPromotionResult {
+            batch_id: bid.to_string(),
+            restored_count: snaps.len(),
+            restored_academic_year,
+        })
+    })();
+
+    match work {
+        Ok(res) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|err| format!("Gagal mengkomit rollback batch: {err}"))?;
+            Ok(res)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+pub fn rollback_promotion_batch(
+    db_state: &DbState,
+    batch_id: String,
+) -> Result<RollbackPromotionResult, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    rollback_promotion_batch_on_conn(conn, &batch_id)
+}
+
+pub fn get_alumni_restore_preview_on_conn(
+    conn: &Connection,
+    student_ids: Vec<i64>,
+) -> Result<Vec<AlumniRestorePreviewItem>, String> {
+    let mut out = Vec::with_capacity(student_ids.len());
+    for sid in student_ids {
+        let (full_name, current_class): (String, String) = conn
+            .query_row(
+                "SELECT full_name, class_name FROM students WHERE id = $1 AND deleted_at IS NULL;",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| format!("Siswa #{sid} tidak ditemukan."))?;
+
+        let snap: Option<(String, String)> = conn
+            .query_row(
+                "SELECT previous_class, COALESCE(previous_grade_level, '')
+                 FROM student_promotion_snapshots
+                 WHERE student_id = $1 AND trim(COALESCE(previous_class, '')) <> ''
+                 ORDER BY id DESC
+                 LIMIT 1;",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+
+        let (previous_class, previous_grade_level, has_snapshot) = match snap {
+            Some((cls, gr)) => (Some(cls), Some(gr), true),
+            None => (None, None, false),
+        };
+        out.push(AlumniRestorePreviewItem {
+            student_id: sid,
+            full_name,
+            current_class,
+            previous_class,
+            previous_grade_level,
+            has_snapshot,
+        });
+    }
+    Ok(out)
+}
+
+pub fn get_alumni_restore_preview(
+    db_state: &DbState,
+    student_ids: Vec<i64>,
+) -> Result<Vec<AlumniRestorePreviewItem>, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    get_alumni_restore_preview_on_conn(conn, student_ids)
+}
+
+pub fn restore_alumni_students_on_conn(
+    conn: &Connection,
+    items: Vec<RestoreAlumniItemInput>,
+) -> Result<RestoreAlumniResult, String> {
+    if items.is_empty() {
+        return Ok(RestoreAlumniResult { restored_count: 0 });
+    }
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|err| format!("Gagal memulai transaksi pemulihan alumni: {err}"))?;
+
+    let work = (|| -> Result<RestoreAlumniResult, String> {
+        let now_utc = now_utc_iso();
+        let mut restored_count = 0usize;
+
+        for item in items {
+            let snap: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT previous_class, COALESCE(previous_grade_level, '')
+                     FROM student_promotion_snapshots
+                     WHERE student_id = $1 AND trim(COALESCE(previous_class, '')) <> ''
+                     ORDER BY id DESC
+                     LIMIT 1;",
+                    [item.student_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+
+            let requested_cls = item
+                .target_class
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let requested_grade = item
+                .target_grade_level
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let (resolved_class, resolved_grade) = if let Some(cls) = requested_cls {
+                (cls, requested_grade.unwrap_or_default())
+            } else if let Some((prev_cls, prev_gr)) = snap {
+                (prev_cls, requested_grade.unwrap_or(prev_gr))
+            } else {
+                return Err(format!(
+                    "Kelas tujuan wajib dipilih untuk memulihkan siswa #{} karena belum ada snapshot kelas sebelumnya.",
+                    item.student_id
+                ));
+            };
+
+            let updated = conn
+                .execute(
+                    "UPDATE students
+                     SET status = 'active',
+                         class_name = $1,
+                         grade_level = CASE WHEN trim($2) <> '' THEN $2 ELSE grade_level END,
+                         graduation_year = NULL,
+                         deleted_at = NULL,
+                         updated_at = $3
+                     WHERE id = $4 AND deleted_at IS NULL;",
+                    params![resolved_class, resolved_grade, now_utc, item.student_id],
+                )
+                .map_err(|err| format!("Gagal memulihkan alumni #{}: {err}", item.student_id))?;
+            if updated > 0 {
+                restored_count += 1;
+            }
+        }
+
+        Ok(RestoreAlumniResult { restored_count })
+    })();
+
+    match work {
+        Ok(res) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|err| format!("Gagal mengkomit pemulihan alumni: {err}"))?;
+            Ok(res)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+pub fn restore_alumni_students(
+    db_state: &DbState,
+    items: Vec<RestoreAlumniItemInput>,
+) -> Result<RestoreAlumniResult, String> {
+    ensure_db_unlocked(db_state)?;
+    let guard = db_state.lock_conn()?;
+    let conn = guard.as_ref().ok_or_else(|| "Database masih terkunci.".to_string())?;
+    restore_alumni_students_on_conn(conn, items)
+}
+
 pub fn smart_upsert_students_dapodik_on_conn(
     conn: &Connection,
     rows: Vec<DapodikStudentUpsertRow>,
@@ -1369,6 +2153,55 @@ pub fn smart_upsert_students_dapodik_on_conn(
                 "L".to_string()
             };
 
+            let (birth_place, birth_date) = if row.birth_place.trim().is_empty()
+                && row.birth_date.trim().is_empty()
+                && !row.birth_place_date.trim().is_empty()
+            {
+                split_birth_place_date_str(&row.birth_place_date)
+            } else {
+                (
+                    row.birth_place.trim().to_string(),
+                    normalize_birth_date_str(&row.birth_date),
+                )
+            };
+            let birth_place_date = match (birth_place.is_empty(), birth_date.is_empty()) {
+                (false, false) => format!("{birth_place}, {birth_date}"),
+                (false, true) => birth_place.clone(),
+                (true, false) => birth_date.clone(),
+                (true, true) => row.birth_place_date.trim().to_string(),
+            };
+
+            let father_or_guardian_name = if !row.father_or_guardian_name.trim().is_empty() {
+                row.father_or_guardian_name.trim().to_string()
+            } else {
+                row.parent_name.trim().to_string()
+            };
+            let mother_name = row.mother_name.trim().to_string();
+            let father_or_guardian_wa = if !row.father_or_guardian_wa.trim().is_empty() {
+                row.father_or_guardian_wa.trim().to_string()
+            } else {
+                row.parent_phone.trim().to_string()
+            };
+            let mother_wa = row.mother_wa.trim().to_string();
+
+            let parent_name = if !father_or_guardian_name.is_empty() {
+                father_or_guardian_name.clone()
+            } else if !mother_name.is_empty() {
+                mother_name.clone()
+            } else {
+                row.parent_name.trim().to_string()
+            };
+            let parent_phone = if !father_or_guardian_wa.is_empty() {
+                father_or_guardian_wa.clone()
+            } else if !mother_wa.is_empty() {
+                mother_wa.clone()
+            } else {
+                row.parent_phone.trim().to_string()
+            };
+
+            let parent_status = row.parent_status.trim().to_string();
+            let living_with = row.living_with.trim().to_string();
+
             let existing_id: Option<i64> = if !nisn.is_empty() {
                 conn.query_row(
                     "SELECT id FROM students
@@ -1393,16 +2226,24 @@ pub fn smart_upsert_students_dapodik_on_conn(
                          nis = CASE WHEN trim($5) <> '' THEN $5 ELSE nis END,
                          cohort_year = CASE WHEN trim($6) <> '' THEN $6 ELSE cohort_year END,
                          birth_place_date = CASE WHEN trim($7) <> '' THEN $7 ELSE birth_place_date END,
-                         address = CASE WHEN trim($8) <> '' THEN $8 ELSE address END,
-                         parent_name = CASE WHEN trim($9) <> '' THEN $9 ELSE parent_name END,
-                         parent_phone = CASE WHEN trim($10) <> '' THEN $10 ELSE parent_phone END,
-                         family_condition = CASE WHEN trim($11) <> '' THEN $11 ELSE family_condition END,
-                         is_kip = CASE WHEN $12 <> 0 THEN 1 ELSE is_kip END,
-                         risk_flag = CASE WHEN $13 <> 0 THEN 1 ELSE risk_flag END,
+                         birth_place = CASE WHEN trim($8) <> '' THEN $8 ELSE birth_place END,
+                         birth_date = CASE WHEN trim($9) <> '' THEN $9 ELSE birth_date END,
+                         address = CASE WHEN trim($10) <> '' THEN $10 ELSE address END,
+                         parent_name = CASE WHEN trim($11) <> '' THEN $11 ELSE parent_name END,
+                         parent_phone = CASE WHEN trim($12) <> '' THEN $12 ELSE parent_phone END,
+                         father_or_guardian_name = CASE WHEN trim($13) <> '' THEN $13 ELSE father_or_guardian_name END,
+                         mother_name = CASE WHEN trim($14) <> '' THEN $14 ELSE mother_name END,
+                         father_or_guardian_wa = CASE WHEN trim($15) <> '' THEN $15 ELSE father_or_guardian_wa END,
+                         mother_wa = CASE WHEN trim($16) <> '' THEN $16 ELSE mother_wa END,
+                         parent_status = CASE WHEN trim($17) <> '' THEN $17 ELSE parent_status END,
+                         living_with = CASE WHEN trim($18) <> '' THEN $18 ELSE living_with END,
+                         family_condition = CASE WHEN trim($19) <> '' THEN $19 ELSE family_condition END,
+                         is_kip = CASE WHEN $20 <> 0 THEN 1 ELSE is_kip END,
+                         risk_flag = CASE WHEN $21 <> 0 THEN 1 ELSE risk_flag END,
                          status = 'active',
                          graduation_year = NULL,
                          updated_at = datetime('now')
-                     WHERE id = $14;",
+                     WHERE id = $22;",
                     params![
                         full_name,
                         gender,
@@ -1410,10 +2251,18 @@ pub fn smart_upsert_students_dapodik_on_conn(
                         row.grade_level.trim(),
                         row.nis.trim(),
                         row.cohort_year.trim(),
-                        row.birth_place_date.trim(),
+                        birth_place_date,
+                        birth_place,
+                        birth_date,
                         row.address.trim(),
-                        row.parent_name.trim(),
-                        row.parent_phone.trim(),
+                        parent_name,
+                        parent_phone,
+                        father_or_guardian_name,
+                        mother_name,
+                        father_or_guardian_wa,
+                        mother_wa,
+                        parent_status,
+                        living_with,
                         row.family_condition.trim(),
                         row.is_kip,
                         row.risk_flag,
@@ -1426,12 +2275,16 @@ pub fn smart_upsert_students_dapodik_on_conn(
                 conn.execute(
                     "INSERT INTO students (
                         nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
-                        birth_place_date, address, parent_name, parent_phone, family_condition,
-                        is_kip, risk_flag, status, graduation_year
+                        birth_place_date, birth_place, birth_date, address,
+                        parent_name, parent_phone, father_or_guardian_name, mother_name,
+                        father_or_guardian_wa, mother_wa, parent_status, living_with,
+                        family_condition, is_kip, risk_flag, status, graduation_year
                     ) VALUES (
                         $1, $2, $3, $4, $5, $6, $7,
-                        $8, $9, $10, $11, $12,
-                        $13, $14, 'active', NULL
+                        $8, $9, $10, $11,
+                        $12, $13, $14, $15,
+                        $16, $17, $18, $19,
+                        $20, $21, $22, 'active', NULL
                     );",
                     params![
                         nisn,
@@ -1441,10 +2294,18 @@ pub fn smart_upsert_students_dapodik_on_conn(
                         class_name,
                         row.grade_level.trim(),
                         row.cohort_year.trim(),
-                        row.birth_place_date.trim(),
+                        birth_place_date,
+                        birth_place,
+                        birth_date,
                         row.address.trim(),
-                        row.parent_name.trim(),
-                        row.parent_phone.trim(),
+                        parent_name,
+                        parent_phone,
+                        father_or_guardian_name,
+                        mother_name,
+                        father_or_guardian_wa,
+                        mother_wa,
+                        parent_status,
+                        living_with,
                         row.family_condition.trim(),
                         if row.is_kip != 0 { 1 } else { 0 },
                         if row.risk_flag != 0 { 1 } else { 0 },
@@ -4911,12 +5772,9 @@ pub fn bk_record_attendance_on_conn(
                 item.student_id,
                 item.student_uuid.as_deref(),
             )?;
-            if matches!(
-                st_status.trim().to_ascii_lowercase().as_str(),
-                "alumni" | "lulus" | "pindah"
-            ) {
+            if !is_student_active_status(&st_status) {
                 return Err(format!(
-                    "Siswa '{full_name}' berstatus alumni/pindah dan tidak dapat dicatat absensinya."
+                    "Siswa '{full_name}' berstatus alumni/nonaktif dan tidak dapat dicatat absensinya."
                 ));
             }
             let year = opt_trimmed(item.academic_year).unwrap_or_else(|| default_year.clone());
@@ -4925,6 +5783,12 @@ pub fn bk_record_attendance_on_conn(
             let device = opt_trimmed(item.recorded_by_device).unwrap_or_else(|| "desktop".to_string());
             let notes = opt_trimmed(item.notes);
             let new_id = generate_uuid_v4()?;
+
+            conn.execute(
+                "UPDATE attendance_logs SET student_uuid = $1 WHERE student_id = $2 AND log_date = $3 AND student_uuid <> $1;",
+                params![suuid, sid, log_date],
+            )
+            .map_err(|err| format!("Gagal menyelaraskan UUID absensi '{full_name}': {err}"))?;
 
             conn.execute(
                 "INSERT INTO attendance_logs (
@@ -5539,7 +6403,7 @@ pub fn bk_list_student_qr_cards_on_conn(
             "SELECT id, COALESCE(sync_uuid, ''), COALESCE(nisn, ''), full_name, class_name
              FROM students
              WHERE deleted_at IS NULL
-               AND lower(trim(status)) IN ('active', 'aktif')
+               AND lower(trim(COALESCE(status, 'active'))) IN ('active', 'aktif', '')
              ORDER BY class_name ASC, full_name ASC;",
         )
         .map_err(|err| format!("Gagal menyiapkan kartu QR siswa: {err}"))?;
@@ -5806,8 +6670,11 @@ fn read_school_portal_profile(conn: &Connection) -> SchoolPortalProfile {
     }
 }
 
-fn is_student_active_status(status: &str) -> bool {
-    matches!(status.trim().to_ascii_lowercase().as_str(), "active" | "aktif")
+pub(crate) fn is_student_active_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "active" | "aktif" | ""
+    )
 }
 
 fn generate_portal_token_32() -> Result<String, String> {
@@ -5885,7 +6752,7 @@ fn read_parent_portal_card_by_student(
             let token: Option<String> = r.get(6)?;
             let portal_url = token
                 .as_ref()
-                .map(|t| format!("https://portal.sigurubk.com/a/{t}"));
+                .map(|t| format!("https://sigurubk-portal.pages.dev/a/{t}"));
             Ok(ParentPortalCard {
                 school_name: school.school_name.clone(),
                 school_npsn: school.school_npsn.clone(),
@@ -6249,7 +7116,7 @@ pub fn bk_list_parent_portal_cards_on_conn(
              FROM students s
              LEFT JOIN parent_portal_access p ON p.student_id = s.id
              WHERE s.deleted_at IS NULL
-               AND lower(trim(s.status)) IN ('active', 'aktif')
+               AND lower(trim(COALESCE(s.status, 'active'))) IN ('active', 'aktif', '')
              ORDER BY s.class_name ASC, s.full_name ASC;",
         )
         .map_err(|err| format!("Gagal menyiapkan daftar kartu portal wali: {err}"))?;
@@ -6258,7 +7125,7 @@ pub fn bk_list_parent_portal_cards_on_conn(
             let token: Option<String> = r.get(6)?;
             let portal_url = token
                 .as_ref()
-                .map(|t| format!("https://portal.sigurubk.com/a/{t}"));
+                .map(|t| format!("https://sigurubk-portal.pages.dev/a/{t}"));
             Ok(ParentPortalCard {
                 school_name: school.school_name.clone(),
                 school_npsn: school.school_npsn.clone(),
@@ -7628,6 +8495,7 @@ mod tests {
                     family_condition: "".to_string(),
                     is_kip: 1,
                     risk_flag: 0,
+                    ..Default::default()
                 },
                 DapodikStudentUpsertRow {
                     nisn: "0082222222".to_string(),
@@ -7644,6 +8512,7 @@ mod tests {
                     family_condition: "".to_string(),
                     is_kip: 0,
                     risk_flag: 0,
+                    ..Default::default()
                 },
             ],
         )
@@ -9107,7 +9976,7 @@ mod tests {
         assert_eq!(batch1.cards[0].school_code, "20512345");
         assert_eq!(
             batch1.cards[0].portal_url.as_deref(),
-            Some(format!("https://portal.sigurubk.com/a/{tok1}").as_str())
+            Some(format!("https://sigurubk-portal.pages.dev/a/{tok1}").as_str())
         );
 
         // Batch ulang tidak menimpa siswa yang sudah aktif
@@ -9339,5 +10208,229 @@ mod tests {
             gdrive_state.mark_dirty();
         }
         assert!(!gdrive_state.is_dirty());
+    }
+
+    #[test]
+    fn promotion_graduation_batch_snapshot_and_rollback_restore_exact_state() {
+        let (_dir, state) = setup_unlocked("promo_rollback");
+        let (s_promote_id, s_grad_id, s_legacy_alumni_id) = {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO school_settings (id, school_name, active_academic_year)
+                 VALUES (1, 'SMA Uji Rollback', '2025/2026')
+                 ON CONFLICT(id) DO UPDATE SET active_academic_year = '2025/2026';",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO students (nisn, full_name, gender, class_name, grade_level, cohort_year, status, graduation_year) VALUES
+                 ('3001', 'Rina Naik', 'P', 'X-A', 'X', '2025', 'active', NULL),
+                 ('3002', 'Budi Lulus', 'L', 'XII-A', 'XII', '2023', 'active', NULL),
+                 ('3003', 'Tono Alumni Lama', 'L', 'XII-B', 'XII', '2022', 'alumni', '2025');",
+                [],
+            )
+            .unwrap();
+            let p_id: i64 = conn.query_row("SELECT id FROM students WHERE nisn = '3001';", [], |r| r.get(0)).unwrap();
+            let g_id: i64 = conn.query_row("SELECT id FROM students WHERE nisn = '3002';", [], |r| r.get(0)).unwrap();
+            let l_id: i64 = conn.query_row("SELECT id FROM students WHERE nisn = '3003';", [], |r| r.get(0)).unwrap();
+            conn.execute(
+                "INSERT INTO parent_portal_access (
+                    student_id, student_uuid, portal_token, portal_token_hash, token_prefix,
+                    access_pin, access_pin_salt, access_pin_hash, token_version, is_active, created_at, updated_at
+                 ) VALUES ($1, 'u-grad-1', 'tok-1', 'hash-1', 'tok1', '123456', 'salt', 'phash', 1, 1, '2026-01-01', '2026-01-01');",
+                [g_id],
+            )
+            .unwrap();
+            (p_id, g_id, l_id)
+        };
+
+        let promo_res = promote_and_graduate_students(
+            &state,
+            BulkPromotionInput {
+                new_academic_year: Some("2026/2027".to_string()),
+                plans: vec![
+                    ClassPromotionPlan {
+                        source_class: "X-A".to_string(),
+                        action: "promote".to_string(),
+                        target_class: Some("XI-A".to_string()),
+                        target_grade_level: Some("XI".to_string()),
+                        graduation_year: None,
+                        excluded_student_ids: vec![],
+                    },
+                    ClassPromotionPlan {
+                        source_class: "XII-A".to_string(),
+                        action: "graduate".to_string(),
+                        target_class: None,
+                        target_grade_level: None,
+                        graduation_year: Some("2026".to_string()),
+                        excluded_student_ids: vec![],
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let batch_id = promo_res.batch_id.expect("batch_id must be recorded");
+        assert_eq!(promo_res.promoted_count, 1);
+        assert_eq!(promo_res.graduated_count, 1);
+
+        let batches = list_promotion_batches(&state).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].id, batch_id);
+        assert_eq!(batches[0].academic_year_before, "2025/2026");
+        assert_eq!(batches[0].academic_year_after, "2026/2027");
+        assert!(batches[0].rolled_back_at.is_none());
+
+        // Rollback batch and assert exact state restoration
+        let rb = rollback_promotion_batch(&state, batch_id.clone()).unwrap();
+        assert_eq!(rb.restored_count, 2);
+        assert_eq!(rb.restored_academic_year, "2025/2026");
+        assert!(rollback_promotion_batch(&state, batch_id).unwrap_err().contains("sudah pernah"));
+
+        {
+            let guard = state.lock_conn().unwrap();
+            let conn = guard.as_ref().unwrap();
+            let (cls1, gr1, st1, gy1): (String, String, String, Option<String>) = conn
+                .query_row("SELECT class_name, grade_level, status, graduation_year FROM students WHERE id = $1;", [s_promote_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap();
+            assert_eq!((cls1.as_str(), gr1.as_str(), st1.as_str(), gy1), ("X-A", "X", "active", None));
+
+            let (cls2, st2, gy2): (String, String, Option<String>) = conn
+                .query_row("SELECT class_name, status, graduation_year FROM students WHERE id = $1;", [s_grad_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap();
+            assert_eq!((cls2.as_str(), st2.as_str(), gy2), ("XII-A", "active", None));
+
+            let portal_active: i64 = conn
+                .query_row("SELECT is_active FROM parent_portal_access WHERE student_id = $1;", [s_grad_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(portal_active, 1);
+
+            let acad_year: String = conn
+                .query_row("SELECT active_academic_year FROM school_settings WHERE id = 1;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(acad_year, "2025/2026");
+        }
+
+        // Test Luluskan Angkatan + Pulihkan dari Alumni (snapshot vs non-snapshot)
+        let grad_cohort = graduate_cohort_students(
+            &state,
+            GraduateCohortInput {
+                cohort_year: "2023".to_string(),
+                graduation_year: Some("2026".to_string()),
+                student_ids: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(grad_cohort.graduated_count, 1);
+        assert!(grad_cohort.batch_id.is_some());
+
+        let preview = get_alumni_restore_preview(&state, vec![s_grad_id, s_legacy_alumni_id]).unwrap();
+        assert_eq!(preview[0].has_snapshot, true);
+        assert_eq!(preview[0].previous_class.as_deref(), Some("XII-A"));
+        assert_eq!(preview[1].has_snapshot, false);
+
+        // Restoring legacy alumni without snapshot & without targetClass must fail
+        assert!(
+            restore_alumni_students(
+                &state,
+                vec![RestoreAlumniItemInput {
+                    student_id: s_legacy_alumni_id,
+                    target_class: None,
+                    target_grade_level: None,
+                }]
+            )
+            .is_err()
+        );
+
+        let restored = restore_alumni_students(
+            &state,
+            vec![
+                RestoreAlumniItemInput {
+                    student_id: s_grad_id,
+                    target_class: None, // automatically uses snapshot previous_class
+                    target_grade_level: None,
+                },
+                RestoreAlumniItemInput {
+                    student_id: s_legacy_alumni_id,
+                    target_class: Some("XII-IPS-1".to_string()),
+                    target_grade_level: Some("XII".to_string()),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(restored.restored_count, 2);
+
+        let guard = state.lock_conn().unwrap();
+        let conn = guard.as_ref().unwrap();
+        let (r1_cls, r1_st): (String, String) = conn
+            .query_row("SELECT class_name, status FROM students WHERE id = $1;", [s_grad_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((r1_cls.as_str(), r1_st.as_str()), ("XII-A", "active"));
+        let (r2_cls, r2_st): (String, String) = conn
+            .query_row("SELECT class_name, status FROM students WHERE id = $1;", [s_legacy_alumni_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((r2_cls.as_str(), r2_st.as_str()), ("XII-IPS-1", "active"));
+    }
+
+    #[test]
+    fn dapodik_upsert_stores_and_preserves_all_13_student_fields() {
+        let (_dir, state) = setup_unlocked("dapodik_13_fields");
+        let res = smart_upsert_students_dapodik(
+            &state,
+            vec![DapodikStudentUpsertRow {
+                nisn: "0099887766".to_string(),
+                nis: "26100".to_string(),
+                full_name: "Siti Rahmawati".to_string(),
+                gender: "P".to_string(),
+                class_name: "X-C".to_string(),
+                grade_level: "X".to_string(),
+                cohort_year: "2026".to_string(),
+                birth_place_date: "".to_string(),
+                birth_place: "Surabaya".to_string(),
+                birth_date: "12-05-2010".to_string(),
+                address: "Jl. Dharmawangsa No. 12".to_string(),
+                parent_name: "".to_string(),
+                parent_phone: "".to_string(),
+                father_or_guardian_name: "H. Ahmad".to_string(),
+                mother_name: "Hj. Aminah".to_string(),
+                father_or_guardian_wa: "08123450001".to_string(),
+                mother_wa: "08123450002".to_string(),
+                parent_status: "Lengkap".to_string(),
+                living_with: "Orang Tua".to_string(),
+                family_condition: "Mandiri".to_string(),
+                is_kip: 1,
+                risk_flag: 0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(res.inserted_count, 1);
+
+        let guard = state.lock_conn().unwrap();
+        let conn = guard.as_ref().unwrap();
+        let row: (String, String, String, String, String, String, String, String, String, String, i64) = conn
+            .query_row(
+                "SELECT birth_place, birth_date, birth_place_date, father_or_guardian_name, mother_name,
+                        father_or_guardian_wa, mother_wa, parent_name, parent_phone, parent_status, is_kip
+                 FROM students WHERE nisn = '0099887766';",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "Surabaya");
+        assert_eq!(row.1, "2010-05-12");
+        assert_eq!(row.2, "Surabaya, 2010-05-12");
+        assert_eq!(row.3, "H. Ahmad");
+        assert_eq!(row.4, "Hj. Aminah");
+        assert_eq!(row.5, "08123450001");
+        assert_eq!(row.6, "08123450002");
+        assert_eq!(row.7, "H. Ahmad");
+        assert_eq!(row.8, "08123450001");
+        assert_eq!(row.9, "Lengkap");
+        assert_eq!(row.10, 1);
+
+        let living: String = conn
+            .query_row("SELECT living_with FROM students WHERE nisn = '0099887766';", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(living, "Orang Tua");
     }
 }

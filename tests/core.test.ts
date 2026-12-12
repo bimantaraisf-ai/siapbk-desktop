@@ -46,6 +46,11 @@ import {
   normalizeAkpdJenjang,
 } from '../src/data/bkInstruments.ts';
 import { createBrowserLocalDb, formatInvokeError, type SqlExecutor } from '../src/lib/db.ts';
+import {
+  calcProSyncBackoffMs,
+  isProAutoSyncEligible,
+  runProSyncGuarded,
+} from '../src/lib/proAutoSync.ts';
 import { toTerbilangRupiah } from '../src/lib/terbilang.ts';
 import {
   addBehaviorPoint,
@@ -64,6 +69,7 @@ import {
   exportAllTables,
   formatStudentQrPayload,
   getAlumniTracerSummary,
+  getAlumniRestorePreview,
   getAttendancePointsSummary,
   getClassAssignmentMatrix,
   getPrincipalDashboardSummary,
@@ -71,6 +77,7 @@ import {
   getServiceActivityReport,
   getSociometryAnalysis,
   getStudent360Detail,
+  graduateCohortStudents,
   importStudentInboxBatch,
   importStudentsBatch,
   listAkpdQuestions,
@@ -90,18 +97,34 @@ import {
   listGeneratedLetters,
   listGuestBook,
   listHomeVisits,
+  listPromotionBatches,
   listRplDocuments,
   listSociometrySessions,
   listSpjDocuments,
   listStudentInbox,
+  EMPTY_PRO_SYNC_STATUS,
+  formatProSyncLicenseSummary,
   listStudentQrCards,
   listStudents,
+  listParentPortalCards,
+  generateParentPortalAccessBatch,
+  resetParentPortalAccess,
+  setParentPortalActive,
   markRplRealizedAndSyncJournal,
   nextBkCaseDocumentNumber,
   normalizeBehaviorPointValue,
+  proSyncActivateLicense,
+  proSyncCreatePairingTicket,
+  proSyncDisconnect,
+  proSyncGetStatus,
+  proSyncListCloudDevices,
+  proSyncRevokeCloudDevice,
+  proSyncSyncNow,
   promoteAndGraduateStudents,
   recordAttendance,
   restoreAllTables,
+  restoreAlumniStudents,
+  rollbackPromotionBatch,
   saveAkpdResponse,
   saveAlumniTracer,
   saveBehaviorLog,
@@ -138,6 +161,7 @@ import {
   buildWhatsAppUrl,
   calculateWorkload24Jp,
   computeEarlyWarnings,
+  countStudentConditionFilters,
   fillWhatsAppTemplate,
   formatAkpdSummaryLines,
   formatOfficialLetterNumber,
@@ -149,6 +173,7 @@ import {
   getVisibleStudentBadges,
   inferCohortYear,
   isStudentActive,
+  matchesStudentConditionFilters,
   resolveStudentMatch,
   scoreAumPtsdlAssessment,
   scoreDcmAssessment,
@@ -685,13 +710,15 @@ test('Fondasi SQLite + Modul 1-4 end-to-end verification (SQLite)', async () => 
     const tables = await db.select<{ name: string }[]>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
     );
-    assert.equal(tables.length, 25);
+    assert.equal(tables.length, 27);
     assert.ok(tables.some((t) => t.name === 'bk_case_documents'));
     assert.ok(tables.some((t) => t.name === 'bk_counselors'));
     assert.ok(tables.some((t) => t.name === 'bk_class_assignments'));
     assert.ok(tables.some((t) => t.name === 'sociometry_choices'));
     assert.ok(tables.some((t) => t.name === 'alumni_tracer'));
     assert.ok(tables.some((t) => t.name === 'spj_documents'));
+    assert.ok(tables.some((t) => t.name === 'student_promotion_batches'));
+    assert.ok(tables.some((t) => t.name === 'student_promotion_snapshots'));
     await runEndToEndVerification(db);
   } finally {
     raw.close();
@@ -3298,4 +3325,352 @@ test('Tahap C.2 Absensi Harian, Normalisasi Poin Prestasi/Pelanggaran, Early War
   } finally {
     raw.close();
   }
+});
+
+test('Pro Sync Fase 2.2: pemformatan status lisensi/grace period & fallback non-Tauri', async () => {
+  const freeSummary = formatProSyncLicenseSummary(EMPTY_PRO_SYNC_STATUS);
+  assert.equal(freeSummary.tone, 'neutral');
+  assert.match(freeSummary.badgeLabel, /Mode Gratis/);
+
+  const activeSummary = formatProSyncLicenseSummary({
+    ...EMPTY_PRO_SYNC_STATUS,
+    connected: true,
+    licenseStatus: 'active',
+    daysRemaining: 120,
+    expiresAt: '2027-04-10T00:00:00Z',
+  });
+  assert.equal(activeSummary.tone, 'success');
+  assert.match(activeSummary.headline, /120 hari lagi/);
+  assert.match(activeSummary.detail, /2027-04-10/);
+
+  const graceSummary = formatProSyncLicenseSummary({
+    ...EMPTY_PRO_SYNC_STATUS,
+    connected: true,
+    licenseStatus: 'grace',
+    gracePeriod: true,
+    graceDaysRemaining: 9,
+  });
+  assert.equal(graceSummary.tone, 'warning');
+  assert.match(graceSummary.badgeLabel, /Masa Tenggang 14 Hari/);
+  assert.match(graceSummary.headline, /9 hari tersisa/);
+
+  const expiredSummary = formatProSyncLicenseSummary({
+    ...EMPTY_PRO_SYNC_STATUS,
+    licenseStatus: 'expired',
+  });
+  assert.equal(expiredSummary.tone, 'danger');
+  assert.match(expiredSummary.detail, /100% utuh/);
+
+  const suspendedSummary = formatProSyncLicenseSummary({
+    ...EMPTY_PRO_SYNC_STATUS,
+    licenseStatus: 'suspended',
+  });
+  assert.equal(suspendedSummary.tone, 'danger');
+  assert.match(suspendedSummary.badgeLabel, /Ditangguhkan/);
+
+  // Fallback non-Tauri (browser / Node test environment)
+  const localStatus = await proSyncGetStatus(true);
+  assert.equal(localStatus.licenseStatus, 'free');
+  assert.equal(localStatus.connected, false);
+  assert.equal(localStatus.apiBaseUrl, 'https://sigurubk-api.bimantara-isf.workers.dev');
+
+  const disconnected = await proSyncDisconnect();
+  assert.equal(disconnected.licenseStatus, 'free');
+
+  const devices = await proSyncListCloudDevices();
+  assert.deepEqual(devices, []);
+
+  await assert.rejects(
+    () =>
+      proSyncActivateLicense({
+        npsn: '20101234',
+        licenseKey: 'SBK-2026-ABCD-EFGH',
+        deviceName: 'Laptop Koordinator BK',
+      }),
+    /Tauri/,
+  );
+  await assert.rejects(
+    () => proSyncCreatePairingTicket({ role: 'piket' }),
+    /Tauri/,
+  );
+  await assert.rejects(() => proSyncRevokeCloudDevice('dev-1'), /Tauri/);
+  await assert.rejects(() => proSyncSyncNow(), /Tauri/);
+
+  // Auto-sync eligibility, exponential backoff, mutex guard, and parent portal non-Tauri fallback
+  assert.equal(isProAutoSyncEligible(EMPTY_PRO_SYNC_STATUS), false);
+  assert.equal(
+    isProAutoSyncEligible({
+      ...EMPTY_PRO_SYNC_STATUS,
+      connected: true,
+      hasE2eeKey: true,
+      licenseStatus: 'active',
+    }),
+    true,
+  );
+  assert.equal(
+    isProAutoSyncEligible({
+      ...EMPTY_PRO_SYNC_STATUS,
+      connected: true,
+      hasE2eeKey: true,
+      licenseStatus: 'expired',
+    }),
+    false,
+  );
+  assert.equal(calcProSyncBackoffMs(0), 0);
+  assert.equal(calcProSyncBackoffMs(1), 30_000);
+  assert.equal(calcProSyncBackoffMs(2), 60_000);
+  assert.equal(calcProSyncBackoffMs(10), 15 * 60_000);
+
+  let releaseSync!: () => void;
+  let calls = 0;
+  const firstRun = runProSyncGuarded({
+    syncFn: () => {
+      calls += 1;
+      return new Promise((resolve) => {
+        releaseSync = () =>
+          resolve({
+            pushedSchoolProfile: 0,
+            pushedCounselors: 0,
+            pushedStudents: 1,
+            pushedAttendance: 0,
+            pushedBehaviorPoints: 0,
+            pushedE2eeBkDeltas: 0,
+            pushedParentPortalViews: 0,
+            pulledAttendanceApplied: 0,
+            pulledAttendanceSkipped: 0,
+            pulledBehaviorApplied: 0,
+            pulledBehaviorSkipped: 0,
+            pulledE2eeApplied: 0,
+            pulledE2eeSkipped: 0,
+            gracePeriod: false,
+            syncedAt: '2026-12-12T00:00:00.000Z',
+          });
+      });
+    },
+  });
+  const secondRun = await runProSyncGuarded({ joinIfRunning: false });
+  assert.equal(secondRun.skipped, true);
+  assert.equal(calls, 1);
+  releaseSync();
+  const firstOutcome = await firstRun;
+  assert.equal(firstOutcome.skipped, false);
+
+  assert.deepEqual(await listParentPortalCards(), []);
+  await assert.rejects(() => generateParentPortalAccessBatch(), /Tauri/);
+  await assert.rejects(() => resetParentPortalAccess(1), /Tauri/);
+  await assert.rejects(() => setParentPortalActive(1, true), /Tauri/);
+});
+
+test('Template Excel 13 field, Parser Dapodik fleksibel, & Rollback Kenaikan Kelas / Pemulihan Alumni', async () => {
+  const tplBytes = await buildStudentTemplateXlsxBytes();
+  const wb = await readTestWorkbook(tplBytes);
+  const sheet = wb.worksheets[0];
+  const headerVals: string[] = [];
+  sheet.getRow(1).eachCell((cell) => headerVals.push(String(cell.value ?? '').trim()));
+  assert.deepEqual(headerVals, [
+    'Nama',
+    'NISN',
+    'Jenis Kelamin',
+    'Kelas',
+    'Tempat Lahir',
+    'Tanggal Lahir',
+    'Alamat Tinggal',
+    'Nama Ayah/Wali',
+    'Nama Ibu',
+    'No WA Ayah/Wali',
+    'No WA Ibu',
+    'Status Orang Tua (Lengkap/Pisah/Meninggal)',
+    'Mendapatkan KIP (Ya/Tidak)',
+    'Tinggal Bersama (Orang Tua/Wali/Kost)',
+  ]);
+
+  const parsedTpl = await parseStudentsSpreadsheet(tplBytes);
+  assert.equal(parsedTpl.length, 1);
+  assert.equal(parsedTpl[0].birth_place, 'Sleman');
+  assert.equal(parsedTpl[0].birth_date, '2010-05-14');
+  assert.equal(parsedTpl[0].father_or_guardian_name, 'Budi Santoso');
+  assert.equal(parsedTpl[0].mother_name, 'Siti Aminah');
+  assert.equal(parsedTpl[0].father_or_guardian_wa, '081234567890');
+  assert.equal(parsedTpl[0].mother_wa, '081345678901');
+  assert.equal(parsedTpl[0].parent_status, 'Lengkap');
+  assert.equal(parsedTpl[0].is_kip, 0);
+  assert.equal(parsedTpl[0].living_with, 'Orang Tua');
+
+  // Format gabungan "Tempat, Tanggal Lahir = Surabaya, 12-05-2010" + normalisasi KIP/Status/Tinggal Bersama
+  const mixedBytes = await buildTestXlsx([
+    [
+      'Nama', 'NISN', 'Jenis Kelamin', 'Kelas', 'Tempat, Tanggal Lahir',
+      'Alamat Tinggal', 'Nama Ayah/Wali', 'Nama Ibu', 'No WA Ayah/Wali', 'No WA Ibu',
+      'Status Orang Tua', 'Mendapatkan KIP', 'Tinggal Bersama',
+    ],
+    [
+      'Dewi Lestari', '0088123456', 'Perempuan', 'XI-B', 'Surabaya, 12-05-2010',
+      'Jl. Diponegoro 9', 'Pak Hendro', 'Bu Rini', '0812-3456-789', '0813 4567 890',
+      'pisah', 'ya', 'kost',
+    ],
+  ]);
+  const parsedMixed = await parseStudentsSpreadsheet(mixedBytes);
+  assert.equal(parsedMixed.length, 1);
+  assert.equal(parsedMixed[0].birth_place, 'Surabaya');
+  assert.equal(parsedMixed[0].birth_date, '2010-05-12');
+  assert.equal(parsedMixed[0].birth_place_date, 'Surabaya, 2010-05-12');
+  assert.equal(parsedMixed[0].father_or_guardian_wa, '08123456789');
+  assert.equal(parsedMixed[0].mother_wa, '08134567890');
+  assert.equal(parsedMixed[0].parent_status, 'Pisah');
+  assert.equal(parsedMixed[0].is_kip, 1);
+  assert.equal(parsedMixed[0].living_with, 'Kost');
+
+  const { db, raw } = createSqliteTestExecutor();
+  try {
+    await seedDatabase(db);
+    await updateActiveAcademicYear(db, '2025/2026');
+    const id1 = await saveStudent(db, parsedMixed[0]);
+    const id2 = await saveStudent(db, {
+      ...parsedTpl[0],
+      nisn: '0088999111',
+      full_name: 'Bagas Lulus',
+      class_name: 'XII-A',
+      grade_level: 'XII',
+      cohort_year: '2023',
+    });
+
+    const promo = await promoteAndGraduateStudents(db, {
+      newAcademicYear: '2026/2027',
+      plans: [
+        { sourceClass: 'XI-B', action: 'promote', targetClass: 'XII-B', targetGradeLevel: 'XII' },
+        { sourceClass: 'XII-A', action: 'graduate', graduationYear: '2026' },
+      ],
+    });
+    assert.ok(promo.batchId);
+    const batches = await listPromotionBatches(db);
+    assert.equal(batches.length, 1);
+
+    const rb = await rollbackPromotionBatch(db, promo.batchId!);
+    assert.equal(rb.restoredCount, 2);
+    const allAfterRb = await listStudents(db);
+    assert.equal(allAfterRb.find((s) => s.id === id1)?.class_name, 'XI-B');
+    assert.equal(allAfterRb.find((s) => s.id === id2)?.status, 'active');
+    assert.equal((await getSchoolSettings(db)).active_academic_year, '2025/2026');
+
+    // Luluskan Angkatan -> Pulihkan dari Alumni menggunakan snapshot previous_class
+    const coh = await graduateCohortStudents(db, { cohortYear: '2023', graduationYear: '2026' });
+    assert.equal(coh.graduatedCount, 1);
+    const preview = await getAlumniRestorePreview(db, [id2]);
+    assert.equal(preview[0].hasSnapshot, true);
+    assert.equal(preview[0].previousClass, 'XII-A');
+    const rest = await restoreAlumniStudents(db, [{ studentId: id2 }]);
+    assert.equal(rest.restoredCount, 1);
+    const afterRestore = await listStudents(db);
+    assert.equal(afterRestore.find((s) => s.id === id2)?.class_name, 'XII-A');
+    assert.equal(afterRestore.find((s) => s.id === id2)?.status, 'active');
+  } finally {
+    raw.close();
+  }
+});
+
+test('Filter cepat kondisi siswa: AND antar kategori, OR dalam kategori sama, hitung dinamis, badge, & reset', () => {
+  const sampleStudents = [
+    {
+      id: 1,
+      full_name: 'Alya Kost KIP',
+      class_name: 'XI-A',
+      status: 'active' as const,
+      is_kip: 1,
+      living_with: 'Kost',
+      parent_status: 'Lengkap',
+      intervention_status: 'none' as const,
+      graduation_year: null,
+    },
+    {
+      id: 2,
+      full_name: 'Budi Wali Pisah',
+      class_name: 'XI-A',
+      status: 'active' as const,
+      is_kip: 0,
+      living_with: 'Wali',
+      parent_status: 'Pisah',
+      intervention_status: 'none' as const,
+      graduation_year: null,
+    },
+    {
+      id: 3,
+      full_name: 'Citra Kost Meninggal KIP',
+      class_name: 'XI-A',
+      status: 'active' as const,
+      is_kip: 1,
+      living_with: 'Kost',
+      parent_status: 'Meninggal',
+      intervention_status: 'none' as const,
+      graduation_year: null,
+    },
+    {
+      id: 4,
+      full_name: 'Dodi Ortu Lengkap',
+      class_name: 'XI-B',
+      status: 'active' as const,
+      is_kip: 0,
+      living_with: 'Orang Tua',
+      parent_status: 'Lengkap',
+      intervention_status: 'none' as const,
+      graduation_year: null,
+    },
+  ];
+
+  // Hitungan dinamis pada cakupan dasar (misal Kelas XI-A) tidak terpotong chip kategori sama
+  const xiAStudents = sampleStudents.filter((s) => s.class_name === 'XI-A');
+  const counts = countStudentConditionFilters(xiAStudents);
+  assert.deepEqual(counts, {
+    kip: 2,
+    living_kost: 2,
+    living_wali: 1,
+    parent_pisah: 1,
+    parent_meninggal: 1,
+  });
+
+  // 1. AND antar kategori: KIP + Tinggal di Kost
+  const kipAndKost = xiAStudents.filter((s) =>
+    matchesStudentConditionFilters(s, ['kip', 'living_kost']),
+  );
+  assert.deepEqual(
+    kipAndKost.map((s) => s.id),
+    [1, 3],
+  );
+
+  // 2. OR dalam kategori yang sama: Tinggal di Kost OR Tinggal dgn Wali
+  const kostOrWali = xiAStudents.filter((s) =>
+    matchesStudentConditionFilters(s, ['living_kost', 'living_wali']),
+  );
+  assert.deepEqual(
+    kostOrWali.map((s) => s.id),
+    [1, 2, 3],
+  );
+
+  // 3. OR dalam Status Ortu (Pisah OR Meninggal) AND kategori KIP
+  const kipAndOrtuKhusus = xiAStudents.filter((s) =>
+    matchesStudentConditionFilters(s, ['kip', 'parent_pisah', 'parent_meninggal']),
+  );
+  assert.deepEqual(
+    kipAndOrtuKhusus.map((s) => s.id),
+    [3],
+  );
+
+  // 4. Reset filter (array kosong) mengembalikan seluruh siswa pada cakupan
+  const resetResult = sampleStudents.filter((s) => matchesStudentConditionFilters(s, []));
+  assert.equal(resetResult.length, 4);
+
+  // 5. Badge ringkas pada kolom Status & EWS saat chip kondisi aktif
+  const badgesWhenActive = getVisibleStudentBadges(sampleStudents[2], undefined, [
+    'living_kost',
+    'parent_meninggal',
+  ]);
+  assert.ok(badgesWhenActive.some((b) => b.label === 'KIP'));
+  assert.ok(badgesWhenActive.some((b) => b.label === 'Kost' && b.tone === 'neutral'));
+  assert.ok(badgesWhenActive.some((b) => b.label === 'Ortu Meninggal' && b.tone === 'neutral'));
+
+  // Tanpa chip aktif, tag kondisi tambahan tidak membebani baris tabel
+  const badgesNormal = getVisibleStudentBadges(sampleStudents[2], undefined, []);
+  assert.equal(
+    badgesNormal.some((b) => b.kind === 'condition'),
+    false,
+  );
 });

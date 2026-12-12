@@ -48,6 +48,8 @@ const ALL_TABLES = [
   'bk_class_assignments',
   'alumni_tracer',
   'spj_documents',
+  'student_promotion_batches',
+  'student_promotion_snapshots',
 ] as const;
 
 type RowRecord = Record<string, unknown>;
@@ -214,6 +216,14 @@ function applyRowDefaults(table: string, row: RowRecord): RowRecord {
     return {
       nis: '',
       cohort_year: '',
+      birth_place: '',
+      birth_date: '',
+      father_or_guardian_name: '',
+      mother_name: '',
+      father_or_guardian_wa: '',
+      mother_wa: '',
+      parent_status: '',
+      living_with: '',
       status: 'active',
       graduation_year: null,
       intervention_status: 'none',

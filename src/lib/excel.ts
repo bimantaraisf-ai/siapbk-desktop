@@ -6,15 +6,20 @@ import {
 } from '../data/bkInstruments';
 import {
   buildManualRecapDetail,
+  composeBirthPlaceDate,
   inferCohortYear,
   isStudentActive,
   normalizeClassToken,
+  normalizeLivingWith,
+  normalizeParentStatus,
+  normalizePhoneNumber,
   normalizeStudentNameToken,
   resolveStudentMatch,
   scoreAumPtsdlAssessment,
   scoreDcmAssessment,
   scoreRiasecAssessment,
   scoreVakAssessment,
+  splitBirthPlaceDate,
 } from './bkLogic';
 import type {
   AkpdQuestionRow,
@@ -121,11 +126,17 @@ const DAPODIK_HEADER_TERMS = [
   'kelas',
   'tempat lahir',
   'tanggal lahir',
+  'alamat tinggal',
   'nama ayah',
   'nama ibu',
   'nama wali',
+  'no wa',
   'no hp',
   'telepon',
+  'status orang tua',
+  'mendapatkan kip',
+  'tinggal bersama',
+  'jenis tinggal',
 ];
 
 function scoreHeaderRow(cols: Array<[number, string]>): number {
@@ -408,34 +419,36 @@ function collectDuplicateNameClassLabels(
 
 export async function buildStudentTemplateXlsxBytes(): Promise<Uint8Array> {
   const headers = [
+    'Nama',
     'NISN',
-    'NIS / NIPD',
-    'Nama Lengkap',
-    'L/P',
+    'Jenis Kelamin',
     'Kelas',
-    'Tingkat',
-    'Angkatan',
-    'Tempat Tanggal Lahir',
-    'Alamat',
-    'Nama Orang Tua/Wali',
-    'No. WhatsApp Ortu',
-    'Kondisi Keluarga',
-    'Status KIP (Ya/Tidak)',
+    'Tempat Lahir',
+    'Tanggal Lahir',
+    'Alamat Tinggal',
+    'Nama Ayah/Wali',
+    'Nama Ibu',
+    'No WA Ayah/Wali',
+    'No WA Ibu',
+    'Status Orang Tua (Lengkap/Pisah/Meninggal)',
+    'Mendapatkan KIP (Ya/Tidak)',
+    'Tinggal Bersama (Orang Tua/Wali/Kost)',
   ];
   const sample = [
-    '0081234567',
-    '26001',
     'Aulia Rahma Putri',
-    'P',
+    '0081234567',
+    'Perempuan',
     'X-A',
-    'X',
-    '2026',
-    'Sleman, 2010-05-14',
+    'Sleman',
+    '2010-05-14',
     'Jl. Kaliurang Km 6, Sleman',
     'Budi Santoso',
+    'Siti Aminah',
     '081234567890',
-    'Tinggal bersama orang tua lengkap',
+    '081345678901',
+    'Lengkap',
     'Tidak',
+    'Orang Tua',
   ];
   const wb = new ExcelJS.Workbook();
   appendAoaSheet(
@@ -504,50 +517,99 @@ export async function parseDapodikStudentsWithPreview(
     const cohortRaw = pickCol(row, ['angkatan', 'tahun masuk', 'cohort year', 'cohort']);
     const cohortYear = cohortRaw.replace(/[^0-9]/g, '').slice(0, 4) || inferCohortYear(gradeLevel, className);
 
-    const ttlDirectRaw = pickColRaw(row, ['tempat tanggal lahir', 'ttl']);
-    const birthPlace = pickCol(row, ['tempat lahir']);
-    const birthDateRaw = pickColRaw(row, ['tanggal lahir', 'tgl lahir', 'birth date']);
-    const birthDateFormatted = formatExcelDateOrText(birthDateRaw);
-    const ttl = formatTtlValue(ttlDirectRaw) || [birthPlace, birthDateFormatted].filter(Boolean).join(', ');
+    const ttlDirectRaw = pickColRaw(row, ['tempat tanggal lahir', 'tempat tgl lahir', 'ttl']);
+    const rawBirthPlace = pickCol(row, ['tempat lahir'], { excludeTerms: ['tanggal', 'tgl', 'ttl'] });
+    const birthDateRaw = pickColRaw(row, ['tanggal lahir', 'tgl lahir', 'birth date'], {
+      excludeTerms: ['tempat', 'ttl'],
+    });
+    const rawBirthDate = formatExcelDateOrText(birthDateRaw);
+    const ttlFormatted = formatTtlValue(ttlDirectRaw);
+    const splitTtl =
+      !rawBirthPlace && !rawBirthDate && ttlFormatted
+        ? splitBirthPlaceDate(ttlFormatted)
+        : null;
+    const birthPlace = rawBirthPlace || splitTtl?.birthPlace || '';
+    const birthDate = rawBirthDate || splitTtl?.birthDate || '';
+    const ttl = composeBirthPlaceDate(birthPlace, birthDate, ttlFormatted);
 
-    const address = pickCol(row, ['alamat']);
-    const parentName = pickCol(
+    const address = pickCol(row, ['alamat tinggal', 'alamat rumah', 'alamat jalan', 'alamat']);
+    const fatherOrGuardianName = pickCol(
       row,
       [
+        'nama ayah wali',
+        'nama ayah',
+        'ayah wali',
+        'nama wali',
         'nama orang tua wali',
         'nama orang tua',
         'nama ortu wali',
         'nama ortu',
-        'nama wali',
-        'nama ayah',
-        'nama ibu',
         'parent name',
         'orang tua wali',
         'orang tua',
         'ortu',
         'wali murid',
         'wali',
-        'ayah ibu',
         'ayah',
-        'ibu',
       ],
-      { excludeTerms: PARENT_EXCLUDE_TERMS },
+      { excludeTerms: [...PARENT_EXCLUDE_TERMS, 'ibu'] },
     );
-    const parentPhone = pickCol(row, [
-      'no whatsapp ortu',
-      'whatsapp ortu',
-      'no hp ortu',
-      'hp ortu',
-      'no telepon ortu',
-      'no hp',
-      'telepon',
-      'no telp',
-      'telp',
-      'whatsapp',
-      'hp',
-    ]);
+    const motherName = pickCol(
+      row,
+      ['nama ibu kandung', 'nama ibu', 'ibu kandung', 'ibu'],
+      { excludeTerms: [...PARENT_EXCLUDE_TERMS, 'ayah', 'wali'] },
+    );
+    const fatherOrGuardianWa = normalizePhoneNumber(
+      pickCol(
+        row,
+        [
+          'no wa ayah wali',
+          'no wa ayah',
+          'wa ayah wali',
+          'wa ayah',
+          'no hp ayah',
+          'hp ayah',
+          'telepon ayah',
+          'no telp ayah',
+          'no wa wali',
+          'wa wali',
+          'hp wali',
+          'no whatsapp ortu',
+          'whatsapp ortu',
+          'no hp ortu',
+          'hp ortu',
+          'no telepon ortu',
+          'no hp',
+          'telepon',
+          'no telp',
+          'telp',
+          'whatsapp',
+          'hp',
+        ],
+        { excludeTerms: ['ibu'] },
+      ),
+    );
+    const motherWa = normalizePhoneNumber(
+      pickCol(row, [
+        'no wa ibu',
+        'wa ibu',
+        'no hp ibu',
+        'hp ibu',
+        'telepon ibu',
+        'no telp ibu',
+        'telp ibu',
+      ]),
+    );
+    const parentName = fatherOrGuardianName || motherName;
+    const parentPhone = fatherOrGuardianWa || motherWa;
+    const parentStatus = normalizeParentStatus(
+      pickCol(row, ['status orang tua', 'status ortu', 'keadaan orang tua']),
+    );
+    const livingWith = normalizeLivingWith(
+      pickCol(row, ['tinggal bersama', 'jenis tinggal', 'status tinggal']),
+    );
     const familyCond = pickCol(row, ['kondisi keluarga', 'keterangan keluarga']);
-    const kipRaw = pickCol(row, ['status kip', 'penerima kip', 'kip']);
+    const kipRaw = pickCol(row, ['mendapatkan kip', 'status kip', 'penerima kip', 'kip']);
 
     parsed.push({
       nisn,
@@ -558,9 +620,17 @@ export async function parseDapodikStudentsWithPreview(
       grade_level: gradeLevel,
       cohort_year: cohortYear,
       birth_place_date: ttl,
+      birth_place: birthPlace,
+      birth_date: birthDate,
       address,
       parent_name: parentName,
       parent_phone: parentPhone,
+      father_or_guardian_name: fatherOrGuardianName,
+      mother_name: motherName,
+      father_or_guardian_wa: fatherOrGuardianWa,
+      mother_wa: motherWa,
+      parent_status: parentStatus,
+      living_with: livingWith,
       family_condition: familyCond,
       is_kip: parseYesFlag(kipRaw),
       risk_flag: 0,

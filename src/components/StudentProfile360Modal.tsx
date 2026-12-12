@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import {
   analyzeSociometry,
+  composeBirthPlaceDate,
   formatStudentReportWhatsApp,
   getStudentStatusLabel,
   inferCohortYear,
@@ -17,6 +18,7 @@ import {
   normalizeClassToken,
   normalizeInterventionStatus,
   normalizeStudentNameToken,
+  resolvePrimaryParentContact,
   summarizeStudentAkpdResponse,
 } from '../lib/bkLogic';
 import type {
@@ -66,6 +68,7 @@ export function StudentProfile360Modal({
   onClose,
   onDownloadPdf,
   onOpenWaReport,
+  onOpenWaParent,
   onChangeInterventionStatus,
   onNavigate,
   notify,
@@ -81,6 +84,7 @@ export function StudentProfile360Modal({
   onClose: () => void;
   onDownloadPdf: (detail: Student360Detail) => Promise<void>;
   onOpenWaReport: (detail: Student360Detail) => void;
+  onOpenWaParent?: (student: Student, phone: string, recipientName: string) => void;
   onChangeInterventionStatus: (status: StudentInterventionStatus) => Promise<void>;
   onNavigate: (tab: NavKey) => void;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
@@ -134,41 +138,54 @@ export function StudentProfile360Modal({
       title={`Profil Siswa 360° — ${detail360?.student?.full_name ?? ''}`}
       maxWidthClass="max-w-4xl"
     >
-      {detail360?.student && (
+      {detail360?.student && (() => {
+        const st = detail360.student;
+        const contact = resolvePrimaryParentContact(st);
+        const ttlText = composeBirthPlaceDate(st.birth_place, st.birth_date, st.birth_place_date);
+        const pStatus = (st.parent_status ?? '').trim();
+        const livingWith = (st.living_with ?? '').trim();
+        return (
         <div className="space-y-4">
           {/* Ringkasan Identitas & Aksi Cepat Laporan */}
           <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-base font-bold text-[#0F172A]">{detail360.student.full_name}</h3>
-                  <StatusBadge tone="teal">Kelas {detail360.student.class_name}</StatusBadge>
-                  <StatusBadge tone="neutral">Angkatan {resolveStudentCohort(detail360.student)}</StatusBadge>
-                  <StatusBadge tone={isStudentActive(detail360.student) ? 'success' : 'neutral'}>
-                    {getStudentStatusLabel(detail360.student)}
+                  <h3 className="text-base font-bold text-[#0F172A]">{st.full_name}</h3>
+                  <StatusBadge tone="teal">Kelas {st.class_name}</StatusBadge>
+                  <StatusBadge tone="neutral">Angkatan {resolveStudentCohort(st)}</StatusBadge>
+                  <StatusBadge tone={isStudentActive(st) ? 'success' : 'neutral'}>
+                    {getStudentStatusLabel(st)}
                   </StatusBadge>
-                  {warningByStudent.get(detail360.student.id) && (
+                  {st.is_kip === 1 && <StatusBadge tone="teal">Penerima KIP</StatusBadge>}
+                  {(pStatus === 'Pisah' || pStatus === 'Meninggal') && (
+                    <StatusBadge tone="warning">Ortu: {pStatus}</StatusBadge>
+                  )}
+                  {(livingWith === 'Wali' || livingWith === 'Kost') && (
+                    <StatusBadge tone="neutral">Tinggal: {livingWith}</StatusBadge>
+                  )}
+                  {warningByStudent.get(st.id) && (
                     <StatusBadge
-                      tone={warningByStudent.get(detail360.student.id)!.severity === 'high' ? 'danger' : 'warning'}
+                      tone={warningByStudent.get(st.id)!.severity === 'high' ? 'danger' : 'warning'}
                       icon={<AlertTriangle className="h-3 w-3" />}
                     >
-                      {warningByStudent.get(detail360.student.id)!.severity === 'high' ? 'EWS Tinggi' : 'EWS Pantau'}
+                      {warningByStudent.get(st.id)!.severity === 'high' ? 'EWS Tinggi' : 'EWS Pantau'}
                     </StatusBadge>
                   )}
-                  {normalizeInterventionStatus(detail360.student.intervention_status) === 'in_progress' && (
+                  {normalizeInterventionStatus(st.intervention_status) === 'in_progress' && (
                     <StatusBadge tone="warning">Sedang Intervensi</StatusBadge>
                   )}
-                  {normalizeInterventionStatus(detail360.student.intervention_status) === 'completed' && (
+                  {normalizeInterventionStatus(st.intervention_status) === 'completed' && (
                     <StatusBadge tone="teal">Intervensi Selesai</StatusBadge>
                   )}
                   {duplicateNameClassSet.has(
-                    `${normalizeStudentNameToken(detail360.student.full_name)}|${normalizeClassToken(detail360.student.class_name)}`,
+                    `${normalizeStudentNameToken(st.full_name)}|${normalizeClassToken(st.class_name)}`,
                   ) && <StatusBadge tone="warning">Nama Kembar di Kelas</StatusBadge>}
                 </div>
                 <p className="mt-1 text-xs text-[#475569] tabular-nums">
-                  NISN: {detail360.student.nisn || '-'} • NIS: {detail360.student.nis || '-'} •{' '}
-                  {detail360.student.birth_place_date || 'TTL belum diisi'} • Orang Tua/Wali:{' '}
-                  {detail360.student.parent_name || '-'} ({detail360.student.parent_phone || '-'})
+                  NISN: {st.nisn || '-'} • NIS: {st.nis || '-'} •{' '}
+                  {ttlText || 'TTL belum diisi'} • Kontak Utama:{' '}
+                  {contact.primaryName || '-'} ({contact.primaryPhone || '-'})
                 </p>
               </div>
 
@@ -292,48 +309,102 @@ export function StudentProfile360Modal({
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="rounded-xl border border-[#E2E8F0] p-4 text-xs">
                 <h4 className="text-sm font-semibold text-[#0F172A]">Identitas & Domisili</h4>
-                <dl className="mt-2.5 space-y-1.5 text-[#334155]">
+                <dl className="mt-2.5 space-y-2 text-[#334155]">
                   <div className="flex justify-between gap-2">
                     <dt className="text-[#64748B]">Jenis Kelamin:</dt>
-                    <dd className="font-medium">{detail360.student.gender === 'P' ? 'Perempuan' : 'Laki-laki'}</dd>
+                    <dd className="font-medium">{st.gender === 'P' ? 'Perempuan' : 'Laki-laki'}</dd>
                   </div>
                   <div className="flex justify-between gap-2">
                     <dt className="text-[#64748B]">Kelas / Tingkat:</dt>
-                    <dd className="font-medium">{detail360.student.class_name} ({detail360.student.grade_level || '-'})</dd>
+                    <dd className="font-medium">{st.class_name} ({st.grade_level || '-'})</dd>
                   </div>
                   <div className="flex justify-between gap-2">
                     <dt className="text-[#64748B]">Angkatan Masuk:</dt>
-                    <dd className="font-medium">{resolveStudentCohort(detail360.student)}</dd>
+                    <dd className="font-medium">{resolveStudentCohort(st)}</dd>
                   </div>
                   <div className="flex justify-between gap-2">
                     <dt className="text-[#64748B]">Tempat, Tanggal Lahir:</dt>
-                    <dd className="font-medium">{detail360.student.birth_place_date || '-'}</dd>
+                    <dd className="font-medium text-right">{ttlText || '-'}</dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#64748B]">Tinggal Bersama:</dt>
+                    <dd className="font-medium">{livingWith || '-'}</dd>
                   </div>
                   <div className="pt-1">
-                    <dt className="text-[#64748B]">Alamat Lengkap:</dt>
-                    <dd className="mt-0.5 font-medium text-[#0F172A]">{detail360.student.address || '-'}</dd>
+                    <dt className="text-[#64748B]">Alamat Tinggal:</dt>
+                    <dd className="mt-0.5 font-medium text-[#0F172A]">{st.address || '-'}</dd>
                   </div>
                 </dl>
               </div>
 
               <div className="rounded-xl border border-[#E2E8F0] p-4 text-xs">
-                <h4 className="text-sm font-semibold text-[#0F172A]">Keluarga, Wali & Rekap Aktivitas</h4>
-                <dl className="mt-2.5 space-y-1.5 text-[#334155]">
+                <h4 className="text-sm font-semibold text-[#0F172A]">Keluarga, Sosial-Ekonomi & Kontak WA</h4>
+                <dl className="mt-2.5 space-y-2 text-[#334155]">
                   <div className="flex justify-between gap-2">
-                    <dt className="text-[#64748B]">Orang Tua / Wali:</dt>
-                    <dd className="font-medium">{detail360.student.parent_name || '-'}</dd>
+                    <dt className="text-[#64748B]">Nama Ayah / Wali:</dt>
+                    <dd className="font-medium text-right">{contact.fatherName || '-'}</dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-[#64748B]">No. WA Ayah / Wali:</dt>
+                    <dd className="flex items-center gap-1.5 font-medium tabular-nums">
+                      <span>{contact.fatherWa || '-'}</span>
+                      {contact.fatherWa && onOpenWaParent && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenWaParent(
+                              st,
+                              contact.fatherWa,
+                              contact.fatherName || 'Ayah/Wali',
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100"
+                          title="Hubungi Ayah/Wali via WhatsApp"
+                        >
+                          <MessageCircle className="h-3 w-3" aria-hidden="true" />
+                          <span>WA</span>
+                        </button>
+                      )}
+                    </dd>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <dt className="text-[#64748B]">WhatsApp Ortu:</dt>
-                    <dd className="font-medium tabular-nums">{detail360.student.parent_phone || '-'}</dd>
+                    <dt className="text-[#64748B]">Nama Ibu:</dt>
+                    <dd className="font-medium text-right">{contact.motherName || '-'}</dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-[#64748B]">No. WA Ibu:</dt>
+                    <dd className="flex items-center gap-1.5 font-medium tabular-nums">
+                      <span>{contact.motherWa || '-'}</span>
+                      {contact.motherWa && onOpenWaParent && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenWaParent(
+                              st,
+                              contact.motherWa,
+                              contact.motherName || 'Ibu',
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100"
+                          title="Hubungi Ibu via WhatsApp"
+                        >
+                          <MessageCircle className="h-3 w-3" aria-hidden="true" />
+                          <span>WA</span>
+                        </button>
+                      )}
+                    </dd>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <dt className="text-[#64748B]">Status Bantuan:</dt>
-                    <dd className="font-medium">{detail360.student.is_kip === 1 ? 'Penerima KIP' : 'Non-KIP'}</dd>
+                    <dt className="text-[#64748B]">Status Orang Tua:</dt>
+                    <dd className="font-medium">{pStatus || '-'}</dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#64748B]">Mendapatkan KIP:</dt>
+                    <dd className="font-medium">{st.is_kip === 1 ? 'Ya (Penerima KIP)' : 'Tidak'}</dd>
                   </div>
                   <div className="pt-1">
-                    <dt className="text-[#64748B]">Kondisi Keluarga:</dt>
-                    <dd className="mt-0.5 font-medium text-[#0F172A]">{detail360.student.family_condition || '-'}</dd>
+                    <dt className="text-[#64748B]">Catatan Kondisi Keluarga:</dt>
+                    <dd className="mt-0.5 font-medium text-[#0F172A]">{st.family_condition || '-'}</dd>
                   </div>
                 </dl>
 
@@ -656,7 +727,8 @@ export function StudentProfile360Modal({
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
     </Modal>
   );
 }

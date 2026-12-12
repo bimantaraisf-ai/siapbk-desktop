@@ -6,6 +6,7 @@ pub mod gdrive;
 pub mod lan_server;
 pub mod local_ai;
 pub mod local_ai_manager;
+pub mod pro_sync;
 
 #[cfg(not(test))]
 mod commands {
@@ -23,18 +24,20 @@ mod commands {
         restore_backup_archive_checked,
     };
     use crate::bk_admin::{
-        AddBehaviorPointInput, AlumniTracerRow, AlumniTracerSummary, AssignClassCounselorInput,
-        AttendanceEntryInput, AttendanceLogRow, AttendancePointsSummary,
+        AddBehaviorPointInput, AlumniRestorePreviewItem, AlumniTracerRow, AlumniTracerSummary,
+        AssignClassCounselorInput, AttendanceEntryInput, AttendanceLogRow, AttendancePointsSummary,
         AttendancePointsSummaryFilter, BehaviorPointRow, BkCaseDocument, BkClassAssignment,
         BkCounselor, BkEvaluationEntry, BkJournalEntry, BulkPromotionInput, BulkPromotionResult,
         ClassAssignmentMatrixRow, CreateSociometrySessionV2Input, DapodikStudentUpsertRow,
         DapodikUpsertResult, GenerateParentPortalBatchInput, GenerateParentPortalBatchResult,
-        ListAttendanceFilter, ListBehaviorPointsFilter, MarkRplRealizedInput, PairedDeviceRow,
-        ParentPortalCard, PrincipalDashboardFilter, PrincipalDashboardSummary,
-        SaveAlumniTracerInput, SaveBkCaseDocumentInput, SaveBkCaseDocumentResult,
-        SaveBkCounselorInput, SaveBkEvaluationInput, SaveSchoolLetterheadInput,
-        SaveSociometryChoicesV2Input, SaveSpjDocumentInput, ServiceActivityReport,
-        SociometryAnalysisResult, SpjDocument, StudentQrCard, assign_class_counselor,
+        GraduateCohortInput, GraduateCohortResult, ListAttendanceFilter, ListBehaviorPointsFilter,
+        MarkRplRealizedInput, PairedDeviceRow, ParentPortalCard, PrincipalDashboardFilter,
+        PrincipalDashboardSummary, RestoreAlumniItemInput, RestoreAlumniResult,
+        RollbackPromotionResult, SaveAlumniTracerInput, SaveBkCaseDocumentInput,
+        SaveBkCaseDocumentResult, SaveBkCounselorInput, SaveBkEvaluationInput,
+        SaveSchoolLetterheadInput, SaveSociometryChoicesV2Input, SaveSpjDocumentInput,
+        ServiceActivityReport, SociometryAnalysisResult, SpjDocument, StudentPromotionBatch,
+        StudentQrCard, assign_class_counselor,
         bk_add_behavior_point as bk_add_behavior_point_svc,
         bk_build_parent_portal_payload_preview as bk_build_parent_portal_payload_preview_svc,
         bk_delete_attendance as bk_delete_attendance_svc,
@@ -54,14 +57,15 @@ mod commands {
         bk_update_parent_portal_sharing as bk_update_parent_portal_sharing_svc,
         create_sociometry_session_v2,
         delete_bk_case_document, delete_spj_document, enter_demo_mode, exit_demo_mode,
-        get_alumni_tracer_summary, get_class_assignment_matrix, get_principal_dashboard_summary,
-        get_service_activity_report, get_sociometry_analysis, list_alumni_tracer,
-        list_bk_case_documents, list_bk_class_assignments, list_bk_counselors,
+        get_alumni_restore_preview, get_alumni_tracer_summary, get_class_assignment_matrix,
+        get_principal_dashboard_summary, get_service_activity_report, get_sociometry_analysis,
+        graduate_cohort_students, list_alumni_tracer, list_bk_case_documents,
+        list_bk_class_assignments, list_bk_counselors, list_promotion_batches,
         list_spj_documents, mark_rpl_realized_and_sync_journal, next_case_document_number,
-        promote_and_graduate_students, reset_demo_mode, save_alumni_tracer,
-        save_bk_case_document, save_bk_counselor, save_bk_evaluation, save_school_letterhead,
-        save_sociometry_choices_v2, save_spj_document, set_bk_counselor_active,
-        smart_upsert_students_dapodik, sync_counseling_to_journal,
+        promote_and_graduate_students, reset_demo_mode, restore_alumni_students,
+        rollback_promotion_batch, save_alumni_tracer, save_bk_case_document, save_bk_counselor,
+        save_bk_evaluation, save_school_letterhead, save_sociometry_choices_v2, save_spj_document,
+        set_bk_counselor_active, smart_upsert_students_dapodik, sync_counseling_to_journal,
     };
     use crate::calendar::{
         CalendarIntegrationStatus, CalendarScheduleItem, CalendarState, CalendarSyncResult,
@@ -1257,6 +1261,60 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn students_graduate_cohort(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        input: GraduateCohortInput,
+    ) -> Result<GraduateCohortResult, String> {
+        let res = graduate_cohort_students(&state, input)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn students_list_promotion_batches(
+        state: State<'_, DbState>,
+    ) -> Result<Vec<StudentPromotionBatch>, String> {
+        list_promotion_batches(&state)
+    }
+
+    #[tauri::command]
+    pub fn students_rollback_promotion_batch(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        batch_id: String,
+    ) -> Result<RollbackPromotionResult, String> {
+        let res = rollback_promotion_batch(&state, batch_id)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn students_get_alumni_restore_preview(
+        state: State<'_, DbState>,
+        student_ids: Vec<i64>,
+    ) -> Result<Vec<AlumniRestorePreviewItem>, String> {
+        get_alumni_restore_preview(&state, student_ids)
+    }
+
+    #[tauri::command]
+    pub fn students_restore_alumni(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        items: Vec<RestoreAlumniItemInput>,
+    ) -> Result<RestoreAlumniResult, String> {
+        let res = restore_alumni_students(&state, items)?;
+        if !state.is_demo_mode() {
+            gdrive_state.mark_dirty();
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
     pub fn students_upsert_dapodik(
         state: State<'_, DbState>,
         gdrive_state: State<'_, GdriveState>,
@@ -1404,6 +1462,75 @@ mod commands {
     ) -> Result<AiManagedStatus, String> {
         let app_dir = resolve_app_data_dir(&app)?;
         import_local_model_in_dir(&state, &proc_state, &app_dir, source_path).await
+    }
+
+    #[tauri::command]
+    pub async fn pro_sync_get_status(
+        state: State<'_, DbState>,
+        refresh_remote: Option<bool>,
+    ) -> Result<crate::pro_sync::ProSyncStatus, String> {
+        crate::pro_sync::pro_sync_get_status_svc(&state, refresh_remote.unwrap_or(false)).await
+    }
+
+    #[tauri::command]
+    pub async fn pro_sync_activate_license(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        api_base_url: Option<String>,
+        npsn: String,
+        license_key: String,
+        device_name: String,
+    ) -> Result<crate::pro_sync::ProSyncStatus, String> {
+        crate::pro_sync::pro_sync_activate_license_svc(
+            &state,
+            &gdrive_state,
+            api_base_url,
+            npsn,
+            license_key,
+            device_name,
+        )
+        .await
+    }
+
+    #[tauri::command]
+    pub fn pro_sync_disconnect(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+    ) -> Result<crate::pro_sync::ProSyncStatus, String> {
+        crate::pro_sync::pro_sync_disconnect_svc(&state, &gdrive_state)
+    }
+
+    #[tauri::command]
+    pub async fn pro_sync_create_pairing_ticket(
+        state: State<'_, DbState>,
+        role: String,
+        counselor_id: Option<String>,
+    ) -> Result<crate::pro_sync::PairingTicketResult, String> {
+        crate::pro_sync::pro_sync_create_pairing_ticket_svc(&state, role, counselor_id).await
+    }
+
+    #[tauri::command]
+    pub async fn pro_sync_list_cloud_devices(
+        state: State<'_, DbState>,
+    ) -> Result<Vec<crate::pro_sync::CloudPairedDevice>, String> {
+        crate::pro_sync::pro_sync_list_cloud_devices_svc(&state).await
+    }
+
+    #[tauri::command]
+    pub async fn pro_sync_revoke_cloud_device(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+        device_id: String,
+    ) -> Result<(), String> {
+        crate::pro_sync::pro_sync_revoke_cloud_device_svc(&state, &gdrive_state, device_id).await
+    }
+
+    #[tauri::command]
+    pub async fn pro_sync_sync_now(
+        state: State<'_, DbState>,
+        gdrive_state: State<'_, GdriveState>,
+    ) -> Result<crate::pro_sync::ProSyncRunSummary, String> {
+        crate::pro_sync::pro_sync_sync_now_svc(&state, &gdrive_state).await
     }
 }
 
@@ -1593,6 +1720,11 @@ pub fn run() {
             commands::bk_list_parent_portal_cards,
             commands::bk_build_parent_portal_payload_preview,
             commands::students_promote_and_graduate,
+            commands::students_graduate_cohort,
+            commands::students_list_promotion_batches,
+            commands::students_rollback_promotion_batch,
+            commands::students_get_alumni_restore_preview,
+            commands::students_restore_alumni,
             commands::students_upsert_dapodik,
             commands::calendar_list_unified_events,
             commands::calendar_upsert_event,
@@ -1618,6 +1750,13 @@ pub fn run() {
             commands::ai_managed_select_model,
             commands::ai_managed_delete_model,
             commands::ai_managed_import_local_model,
+            commands::pro_sync_get_status,
+            commands::pro_sync_activate_license,
+            commands::pro_sync_disconnect,
+            commands::pro_sync_create_pairing_ticket,
+            commands::pro_sync_list_cloud_devices,
+            commands::pro_sync_revoke_cloud_device,
+            commands::pro_sync_sync_now,
         ])
         .build(tauri::generate_context!())
     {

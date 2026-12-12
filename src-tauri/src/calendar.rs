@@ -1519,7 +1519,7 @@ pub fn parse_google_credential_json(raw_json: &str) -> Result<ParsedGoogleCreden
     })
 }
 
-fn is_forbidden_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
@@ -1566,7 +1566,7 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_forbidden_hostname(domain: &str) -> bool {
+pub(crate) fn is_forbidden_hostname(domain: &str) -> bool {
     let lower = domain.trim_end_matches('.').to_ascii_lowercase();
     lower == "localhost"
         || lower.ends_with(".localhost")

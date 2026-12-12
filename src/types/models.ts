@@ -188,6 +188,8 @@ export interface SchoolSettings {
 
 export type StudentInterventionStatus = 'none' | 'in_progress' | 'completed';
 export type StudentStatus = 'active' | 'alumni' | 'Aktif' | 'Lulus' | 'Pindah';
+export type ParentStatus = '' | 'Lengkap' | 'Pisah' | 'Meninggal';
+export type LivingWith = '' | 'Orang Tua' | 'Wali' | 'Kost';
 
 export interface Student {
   id: number;
@@ -199,9 +201,17 @@ export interface Student {
   grade_level: string;
   cohort_year?: string;
   birth_place_date: string;
+  birth_place?: string;
+  birth_date?: string;
   address: string;
   parent_name: string;
   parent_phone: string;
+  father_or_guardian_name?: string;
+  mother_name?: string;
+  father_or_guardian_wa?: string;
+  mother_wa?: string;
+  parent_status?: ParentStatus | string;
+  living_with?: LivingWith | string;
   family_condition: string;
   is_kip: number;
   risk_flag: number;
@@ -212,6 +222,48 @@ export interface Student {
   synced_at?: string;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface StudentPromotionBatch {
+  id: string;
+  actionType: 'promote' | 'graduate' | string;
+  academicYearBefore: string;
+  academicYearAfter: string;
+  summaryLabel: string;
+  affectedCount: number;
+  createdAt: string;
+  rolledBackAt: string | null;
+}
+
+export interface RollbackPromotionResult {
+  batchId: string;
+  restoredCount: number;
+  restoredAcademicYear: string;
+}
+
+export interface GraduateCohortResult {
+  batchId: string | null;
+  graduatedCount: number;
+  cohortYear: string;
+}
+
+export interface AlumniRestorePreviewItem {
+  studentId: number;
+  fullName: string;
+  currentClass: string;
+  previousClass: string | null;
+  previousGradeLevel: string | null;
+  hasSnapshot: boolean;
+}
+
+export interface RestoreAlumniItemInput {
+  studentId: number;
+  targetClass?: string;
+  targetGradeLevel?: string;
+}
+
+export interface RestoreAlumniResult {
+  restoredCount: number;
 }
 
 export interface AkpdQuestionRow {
@@ -1088,4 +1140,123 @@ export interface StudentQrCard {
   fullName: string;
   className: string;
   qrPayload: string;
+}
+
+export type ProSyncLicenseStatus = 'free' | 'active' | 'grace' | 'expired' | 'suspended';
+
+export interface CloudDeviceQuota {
+  desktopActive: number;
+  mobileActive: number;
+  maxDesktopDevices: number;
+  maxMobileDevices: number;
+}
+
+export interface ProSyncResult {
+  pushedSchoolProfile: number;
+  pushedCounselors: number;
+  pushedStudents: number;
+  pushedAttendance: number;
+  pushedBehaviorPoints: number;
+  pushedE2eeBkDeltas: number;
+  pushedParentPortalViews: number;
+  pulledAttendanceApplied: number;
+  pulledAttendanceSkipped: number;
+  pulledBehaviorApplied: number;
+  pulledBehaviorSkipped: number;
+  pulledE2eeApplied: number;
+  pulledE2eeSkipped: number;
+  gracePeriod: boolean;
+  syncedAt: string;
+}
+
+export interface ProSyncStatus {
+  apiBaseUrl: string;
+  connected: boolean;
+  schoolId: string | null;
+  npsn: string | null;
+  schoolCode: string | null;
+  schoolName: string | null;
+  deviceId: string | null;
+  deviceName: string | null;
+  role: string | null;
+  plan: string | null;
+  licenseStatus: ProSyncLicenseStatus | string;
+  expiresAt: string | null;
+  gracePeriod: boolean;
+  daysRemaining: number | null;
+  graceDaysRemaining: number | null;
+  devices: CloudDeviceQuota | null;
+  hasE2eeKey: boolean;
+  lastPushAt: string | null;
+  lastPullAt: string | null;
+  lastSyncSummary: ProSyncResult | null;
+  remoteRefreshed: boolean;
+  offlineFallback: boolean;
+  remoteError: string | null;
+  updatedAt: string;
+}
+
+export interface CloudPairingQrPayload {
+  v: number;
+  mode: string;
+  api_url: string;
+  ticket: string;
+  school_code: string;
+  role: string;
+  e2ee_key?: string;
+}
+
+export interface CloudPairingTicket {
+  ticketCode: string;
+  role: 'counselor' | 'piket' | string;
+  counselorId: string | null;
+  expiresAt: string;
+  qrPayload: CloudPairingQrPayload;
+  qrPayloadJson: string;
+}
+
+export interface CloudPairedDevice {
+  schoolId: string;
+  deviceId: string;
+  deviceName: string;
+  deviceType: 'desktop' | 'mobile' | string;
+  role: 'coordinator' | 'counselor' | 'piket' | string;
+  counselorId: string | null;
+  isRevoked: boolean;
+  lastSeenAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ParentPortalCard {
+  schoolName: string;
+  schoolNpsn: string;
+  schoolCode: string;
+  studentId: number;
+  studentUuid: string;
+  nisn: string;
+  fullName: string;
+  className: string;
+  parentPhone: string | null;
+  portalToken: string | null;
+  accessPin: string | null;
+  portalUrl: string | null;
+  tokenVersion: number;
+  isActive: boolean;
+  sharedParentNote: string | null;
+  shareParentNote: boolean;
+}
+
+export interface GenerateParentPortalBatchInput {
+  className?: string | null;
+  studentIds?: number[] | null;
+  counselorId?: string | null;
+  academicYear?: string | null;
+}
+
+export interface GenerateParentPortalBatchResult {
+  createdCount: number;
+  skippedExistingCount: number;
+  skippedAlumniCount: number;
+  cards: ParentPortalCard[];
 }

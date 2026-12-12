@@ -15,11 +15,13 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   CASE_DOC_TYPE_OPTIONS,
+  composeBirthPlaceDate,
   createDefaultCaseDocPayload,
   formatAkpdSummaryLines,
   formatDateId,
   parseCaseDocPayload,
   parseDimensiProfilLulusan,
+  resolvePrimaryParentContact,
   summarizeStudentAkpdResponse,
   type LapelprogReport,
   type ProtaPromesEntry,
@@ -1046,6 +1048,8 @@ export function buildStudentReportPdfBytes(
   });
   y += 6;
 
+  const contact = resolvePrimaryParentContact(st);
+  const ttlText = composeBirthPlaceDate(st?.birth_place, st?.birth_date, st?.birth_place_date);
   const idLabel = [st?.nisn ? `NISN ${st.nisn}` : '', st?.nis ? `NIS ${st.nis}` : '']
     .filter(Boolean)
     .join(' • ');
@@ -1062,10 +1066,13 @@ export function buildStudentReportPdfBytes(
     body: [
       ['Nama Lengkap / Identitas', `${st?.full_name ?? '-'}${idLabel ? ` (${idLabel})` : ''}`],
       ['Kelas / Tingkat / Angkatan', `${st?.class_name ?? '-'} / ${st?.grade_level || '-'} / Angkatan ${st?.cohort_year || '-'}`],
-      ['Tempat, Tanggal Lahir & L/P', `${st?.birth_place_date || '-'} (${st?.gender ?? '-'})`],
-      ['Alamat', st?.address || '-'],
-      ['Orang Tua / Wali & WhatsApp', `${st?.parent_name || '-'} (${st?.parent_phone || '-'})`],
-      ['Kondisi Keluarga / Status', `${st?.family_condition || '-'} • Status: ${st?.status ?? '-'}${st?.is_kip ? ' • KIP' : ''}`],
+      ['Tempat, Tanggal Lahir & L/P', `${ttlText || '-'} (${st?.gender ?? '-'})`],
+      ['Alamat & Tinggal Bersama', `${st?.address || '-'}${st?.living_with ? ` (${st.living_with})` : ''}`],
+      ['Ayah/Wali & WhatsApp', `${contact.fatherName || '-'} (${contact.fatherWa || '-'})`],
+      ...(contact.motherName || contact.motherWa
+        ? [['Ibu & WhatsApp', `${contact.motherName || '-'} (${contact.motherWa || '-'})`]]
+        : []),
+      ['Status Ortu / KIP / Kondisi', `${st?.parent_status || '-'} • ${st?.is_kip ? 'Penerima KIP' : 'Non-KIP'}${st?.family_condition ? ` • ${st.family_condition}` : ''}`],
     ],
   });
 

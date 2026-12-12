@@ -40,7 +40,147 @@ import type {
   Student,
   Student360Detail,
   StudentInterventionStatus,
+  ParentStatus,
+  LivingWith,
 } from '../types/models';
+
+export function normalizePhoneNumber(raw?: string | null): string {
+  const cleaned = (raw ?? '').trim();
+  if (!cleaned || cleaned === '-' || cleaned === '—') return '';
+  const hasPlus = cleaned.startsWith('+');
+  const digits = cleaned.replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  return hasPlus ? `+${digits}` : digits;
+}
+
+export function normalizeParentStatus(raw?: string | null): ParentStatus {
+  const low = (raw ?? '').trim().toLowerCase();
+  if (!low) return '';
+  if (low.includes('lengkap') || low === 'utuh') return 'Lengkap';
+  if (low.includes('pisah') || low.includes('cerai')) return 'Pisah';
+  if (
+    low.includes('meninggal') ||
+    low.includes('wafat') ||
+    low.includes('yatim') ||
+    low.includes('piatu') ||
+    low.includes('almarhum')
+  ) {
+    return 'Meninggal';
+  }
+  return '';
+}
+
+export function normalizeLivingWith(raw?: string | null): LivingWith {
+  const low = (raw ?? '').trim().toLowerCase();
+  if (!low) return '';
+  if (low.includes('orang tua') || low.includes('ortu') || low.includes('orangtua')) {
+    return 'Orang Tua';
+  }
+  if (low.includes('wali') || low.includes('saudara') || low.includes('kakek') || low.includes('nenek')) {
+    return 'Wali';
+  }
+  if (low.includes('kost') || low.includes('kos') || low.includes('asrama') || low.includes('pondok')) {
+    return 'Kost';
+  }
+  return '';
+}
+
+export function composeBirthPlaceDate(
+  birthPlace?: string | null,
+  birthDate?: string | null,
+  fallback?: string | null,
+): string {
+  const p = (birthPlace ?? '').trim();
+  const d = (birthDate ?? '').trim();
+  if (p && d) return `${p}, ${d}`;
+  if (p) return p;
+  if (d) return d;
+  return (fallback ?? '').trim();
+}
+
+export function splitBirthPlaceDate(raw?: string | null): {
+  birthPlace: string;
+  birthDate: string;
+} {
+  const text = (raw ?? '').trim();
+  if (!text) return { birthPlace: '', birthDate: '' };
+  const idx = text.lastIndexOf(',');
+  if (idx > 0) {
+    return {
+      birthPlace: text.slice(0, idx).trim(),
+      birthDate: normalizeIsoDateLike(text.slice(idx + 1).trim()),
+    };
+  }
+  const iso = normalizeIsoDateLike(text);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+    return { birthPlace: '', birthDate: iso };
+  }
+  return { birthPlace: text, birthDate: '' };
+}
+
+function normalizeIsoDateLike(raw: string): string {
+  const t = raw.trim();
+  if (!t) return '';
+  const iso = t.match(/^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})$/);
+  if (iso) {
+    const [, y, m, d] = iso;
+    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+  }
+  const dmy = t.match(/^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})$/);
+  if (dmy) {
+    let day = Number(dmy[1]);
+    let month = Number(dmy[2]);
+    const year = dmy[3];
+    if (day <= 12 && month > 12) [day, month] = [month, day];
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+  const idMonths: Record<string, string> = {
+    januari: '01', jan: '01', january: '01',
+    februari: '02', feb: '02', february: '02',
+    maret: '03', mar: '03', march: '03',
+    april: '04', apr: '04',
+    mei: '05', may: '05',
+    juni: '06', jun: '06', june: '06',
+    juli: '07', jul: '07', july: '07',
+    agustus: '08', agu: '08', ags: '08', aug: '08', august: '08',
+    september: '09', sep: '09', sept: '09',
+    oktober: '10', okt: '10', oct: '10', october: '10',
+    november: '11', nov: '11',
+    desember: '12', des: '12', dec: '12', december: '12',
+  };
+  const named = t.match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/);
+  if (named) {
+    const mCode = idMonths[named[2].toLowerCase()];
+    if (mCode) return `${named[3]}-${mCode}-${named[1].padStart(2, '0')}`;
+  }
+  return t;
+}
+
+export function resolvePrimaryParentContact(student?: Partial<Student> | null): {
+  fatherName: string;
+  motherName: string;
+  fatherWa: string;
+  motherWa: string;
+  primaryName: string;
+  primaryPhone: string;
+} {
+  const fatherName =
+    (student?.father_or_guardian_name ?? '').trim() || (student?.parent_name ?? '').trim();
+  const motherName = (student?.mother_name ?? '').trim();
+  const fatherWa =
+    (student?.father_or_guardian_wa ?? '').trim() || (student?.parent_phone ?? '').trim();
+  const motherWa = (student?.mother_wa ?? '').trim();
+  return {
+    fatherName,
+    motherName,
+    fatherWa,
+    motherWa,
+    primaryName: fatherName || motherName || (student?.parent_name ?? '').trim(),
+    primaryPhone: fatherWa || motherWa || (student?.parent_phone ?? '').trim(),
+  };
+}
 
 export const INTERVENTION_STATUS_OPTIONS: Array<{
   value: StudentInterventionStatus;
@@ -137,16 +277,92 @@ export function suggestNextGradeAndClass(
   };
 }
 
+export type StudentConditionFilterKey =
+  | 'kip'
+  | 'living_kost'
+  | 'living_wali'
+  | 'parent_pisah'
+  | 'parent_meninggal';
+
+export const STUDENT_CONDITION_FILTERS: Array<{
+  key: StudentConditionFilterKey;
+  label: string;
+  category: 'kip' | 'living' | 'parent_status';
+}> = [
+  { key: 'kip', label: 'Penerima KIP', category: 'kip' },
+  { key: 'living_kost', label: 'Tinggal di Kost', category: 'living' },
+  { key: 'living_wali', label: 'Tinggal dgn Wali', category: 'living' },
+  { key: 'parent_pisah', label: 'Ortu Pisah', category: 'parent_status' },
+  { key: 'parent_meninggal', label: 'Ortu Meninggal', category: 'parent_status' },
+];
+
+export function matchesStudentConditionFilters(
+  student: Pick<Student, 'is_kip' | 'living_with' | 'parent_status'>,
+  activeConditions: ReadonlySet<StudentConditionFilterKey> | readonly StudentConditionFilterKey[],
+): boolean {
+  const activeSet =
+    activeConditions instanceof Set ? activeConditions : new Set(activeConditions);
+  if (activeSet.size === 0) return true;
+
+  if (activeSet.has('kip') && student.is_kip !== 1) {
+    return false;
+  }
+
+  const livingTargets: string[] = [];
+  if (activeSet.has('living_kost')) livingTargets.push('Kost');
+  if (activeSet.has('living_wali')) livingTargets.push('Wali');
+  if (livingTargets.length > 0) {
+    const living = normalizeLivingWith(student.living_with);
+    if (!livingTargets.includes(living)) return false;
+  }
+
+  const parentTargets: string[] = [];
+  if (activeSet.has('parent_pisah')) parentTargets.push('Pisah');
+  if (activeSet.has('parent_meninggal')) parentTargets.push('Meninggal');
+  if (parentTargets.length > 0) {
+    const pStatus = normalizeParentStatus(student.parent_status);
+    if (!parentTargets.includes(pStatus)) return false;
+  }
+
+  return true;
+}
+
+export function countStudentConditionFilters(
+  students: ReadonlyArray<Pick<Student, 'is_kip' | 'living_with' | 'parent_status'>>,
+): Record<StudentConditionFilterKey, number> {
+  const counts: Record<StudentConditionFilterKey, number> = {
+    kip: 0,
+    living_kost: 0,
+    living_wali: 0,
+    parent_pisah: 0,
+    parent_meninggal: 0,
+  };
+  for (const s of students) {
+    if (s.is_kip === 1) counts.kip += 1;
+    const living = normalizeLivingWith(s.living_with);
+    if (living === 'Kost') counts.living_kost += 1;
+    else if (living === 'Wali') counts.living_wali += 1;
+    const pStatus = normalizeParentStatus(s.parent_status);
+    if (pStatus === 'Pisah') counts.parent_pisah += 1;
+    else if (pStatus === 'Meninggal') counts.parent_meninggal += 1;
+  }
+  return counts;
+}
+
 export function getVisibleStudentBadges(
-  student: Pick<Student, 'status' | 'graduation_year' | 'is_kip' | 'intervention_status'>,
+  student: Pick<
+    Student,
+    'status' | 'graduation_year' | 'is_kip' | 'intervention_status' | 'living_with' | 'parent_status'
+  >,
   warning?: Pick<EarlyWarningItem, 'severity'>,
+  activeConditionFilters?: ReadonlySet<StudentConditionFilterKey> | readonly StudentConditionFilterKey[],
 ): Array<{
-  kind: 'status' | 'ews' | 'intervention' | 'kip';
+  kind: 'status' | 'ews' | 'intervention' | 'kip' | 'condition';
   label: string;
   tone: 'success' | 'neutral' | 'danger' | 'warning' | 'teal';
 }> {
   const badges: Array<{
-    kind: 'status' | 'ews' | 'intervention' | 'kip';
+    kind: 'status' | 'ews' | 'intervention' | 'kip' | 'condition';
     label: string;
     tone: 'success' | 'neutral' | 'danger' | 'warning' | 'teal';
   }> = [
@@ -172,6 +388,29 @@ export function getVisibleStudentBadges(
   if (student.is_kip === 1) {
     badges.push({ kind: 'kip', label: 'KIP', tone: 'teal' });
   }
+
+  const activeSet =
+    activeConditionFilters instanceof Set
+      ? activeConditionFilters
+      : new Set(activeConditionFilters ?? []);
+  let extraTags = 0;
+  const living = normalizeLivingWith(student.living_with);
+  if (
+    (activeSet.has('living_kost') && living === 'Kost') ||
+    (activeSet.has('living_wali') && living === 'Wali')
+  ) {
+    badges.push({ kind: 'condition', label: living, tone: 'neutral' });
+    extraTags += 1;
+  }
+  const pStatus = normalizeParentStatus(student.parent_status);
+  if (
+    extraTags < 2 &&
+    ((activeSet.has('parent_pisah') && pStatus === 'Pisah') ||
+      (activeSet.has('parent_meninggal') && pStatus === 'Meninggal'))
+  ) {
+    badges.push({ kind: 'condition', label: `Ortu ${pStatus}`, tone: 'neutral' });
+  }
+
   return badges;
 }
 
@@ -1416,12 +1655,13 @@ export function createDefaultCaseDocPayload(
   student: Student | null,
   settings: SchoolSettings,
 ): BkCaseDocPayload {
+  const contact = resolvePrimaryParentContact(student);
   const base = {
     studentName: student?.full_name ?? '',
     studentNisn: student?.nisn ?? '',
     studentClass: student?.class_name ?? '',
     studentAddress: student?.address ?? '',
-    parentName: student?.parent_name ?? '',
+    parentName: contact.primaryName,
   };
   const counselor = settings.counselor_name || '';
 
@@ -1431,7 +1671,7 @@ export function createDefaultCaseDocPayload(
         ...base,
         counselorName: counselor,
         coCounselorName: '',
-        familyMet: student?.parent_name ?? '',
+        familyMet: contact.primaryName,
         familyRelation: 'Orang Tua / Wali',
         purpose: '',
         familyEnvironmentFindings: '',
@@ -1455,7 +1695,7 @@ export function createDefaultCaseDocPayload(
       return {
         ...base,
         parentRelation: 'Orang Tua / Wali',
-        parentPhone: student?.parent_phone ?? '',
+        parentPhone: contact.primaryPhone,
         counselorName: counselor,
         serviceScope: 'Konseling Individual & Pendampingan Perkembangan Peserta Didik',
         rightsStatement:
@@ -1534,10 +1774,16 @@ export function generateLetterDefaults(params: {
   settings: SchoolSettings;
   issueDate: string;
 }): LetterContentPayload {
+  const contact = resolvePrimaryParentContact(params.student);
+  const ttlText = composeBirthPlaceDate(
+    params.student?.birth_place,
+    params.student?.birth_date,
+    params.student?.birth_place_date,
+  );
   const sName = params.student?.full_name || '....................................';
   const sClass = params.student?.class_name || '............';
   const sNisn = params.student?.nisn || '-';
-  const sParent = params.student?.parent_name || 'Bapak/Ibu Orang Tua/Wali Siswa';
+  const sParent = contact.primaryName || 'Bapak/Ibu Orang Tua/Wali Siswa';
   const sAddr = params.student?.address || 'Alamat belum tercatat';
   const counselor = params.settings.counselor_name || 'Guru BK / Konselor';
 
@@ -1636,8 +1882,8 @@ export function generateLetterDefaults(params: {
           `Dengan hormat, bersama surat ini Unit Bimbingan dan Konseling ${params.settings.school_name} bermaksud melakukan alih tangan kasus (referral) untuk penanganan ahli lebih lanjut bagi peserta didik berikut:`,
         details: [
           { label: 'Nama Siswa / Kelas', value: `${sName} (${sClass})` },
-          { label: 'NISN / TTL', value: `${sNisn} / ${params.student?.birth_place_date || '-'}` },
-          { label: 'Orang Tua / Wali', value: `${sParent} (${params.student?.parent_phone || '-'})` },
+          { label: 'NISN / TTL', value: `${sNisn} / ${ttlText || '-'}` },
+          { label: 'Orang Tua / Wali', value: `${sParent} (${contact.primaryPhone || '-'})` },
           { label: 'Ringkasan Keluhan Awal', value: 'Memerlukan asesmen klinis / medis lebih mendalam di luar kewenangan konselor sekolah.' },
           { label: 'Layanan yang Sudah Dilakukan', value: 'Konseling individu awal dan komunikasi dengan orang tua/wali.' },
         ],
@@ -1656,7 +1902,7 @@ export function generateLetterDefaults(params: {
         details: [
           { label: 'Nama Lengkap', value: sName },
           { label: 'NISN / Kelas', value: `${sNisn} / ${sClass}` },
-          { label: 'Tempat, Tanggal Lahir', value: params.student?.birth_place_date || '-' },
+          { label: 'Tempat, Tanggal Lahir', value: ttlText || '-' },
           { label: 'Peruntukan Rekomendasi', value: 'Pendaftaran Beasiswa / Seleksi SNBP / Melamar Kerja' },
         ],
         bodyParagraphs: [
@@ -2097,9 +2343,10 @@ export function formatStudentReportWhatsApp(
   const st = detail.student;
   if (!st) return '';
 
+  const contact = resolvePrimaryParentContact(st);
   const qMap = new Map(akpdQuestions.map((q) => [q.id, q]));
   const lines: string[] = [
-    `Assalamu'alaikum / Salam hormat Bapak/Ibu *${st.parent_name || 'Orang Tua/Wali Murid'}*,`,
+    `Assalamu'alaikum / Salam hormat Bapak/Ibu *${contact.primaryName || 'Orang Tua/Wali Murid'}*,`,
     `Berikut kami sampaikan ringkasan perkembangan peserta didik dari Layanan Bimbingan & Konseling *${school.school_name}*:`,
     '',
     `*IDENTITAS SISWA*`,

@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { relaunch } from '@tauri-apps/plugin-process';
 import {
   AlertCircle,
+  AlertTriangle,
   BarChart3,
   BookOpenCheck,
   Building2,
@@ -59,6 +60,14 @@ import {
   type DbStatus,
   type SqlExecutor,
 } from './db/client';
+import {
+  AUTO_SYNC_DEBOUNCE_MS,
+  AUTO_SYNC_INTERVAL_MS,
+  calcProSyncBackoffMs,
+  isProAutoSyncEligible,
+  runProSyncGuarded,
+  type ProAutoSyncVisualState,
+} from './lib/proAutoSync';
 import { verifyPin } from './lib/security';
 import { applyAppTheme, getStoredTheme, type AppTheme } from './lib/theme';
 import {
@@ -90,6 +99,7 @@ import {
   listSociometrySessions,
   listStudentInbox,
   listStudents,
+  proSyncGetStatus,
   updateActiveAcademicYear,
 } from './db/queries';
 import { seedDatabase, seedDemoBrowserDatabase } from './db/seed';
@@ -151,6 +161,7 @@ import type {
   HomeVisit,
   NavKey,
   OtherAssessment,
+  ProSyncStatus,
   RplDocument,
   SchoolSettings,
   SociometrySession,
@@ -243,6 +254,17 @@ export function App() {
   const [aiDrawerMounted, setAiDrawerMounted] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<AvailableAppUpdate | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [proSyncStatus, setProSyncStatus] = useState<ProSyncStatus | null>(null);
+  const [proSyncGraceDismissed, setProSyncGraceDismissed] = useState(false);
+  const [proSyncIndicator, setProSyncIndicator] = useState<ProAutoSyncVisualState>(() =>
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'synced',
+  );
+  const proSyncBackoffRef = useRef<{ failures: number; nextRetryAt: number }>({
+    failures: 0,
+    nextRetryAt: 0,
+  });
+  const proSyncDebounceTimerRef = useRef<number | null>(null);
+  const proSyncStartupDoneRef = useRef(false);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateDownload, setUpdateDownload] = useState<{
     status: 'idle' | 'downloading' | 'relaunching' | 'error';
@@ -359,6 +381,11 @@ export function App() {
     setDb(executor);
     if (isTauriRuntime()) {
       setLanStatus(await getLanServerStatus().catch(() => EMPTY_LAN_STATUS));
+      if (!seedBrowserDemo) {
+        void proSyncGetStatus(true)
+          .then((ps) => setProSyncStatus(ps))
+          .catch(() => null);
+      }
     }
     return cfg;
   }, [loadAllData]);
@@ -372,6 +399,7 @@ export function App() {
       setLocked(false);
       setSensitiveUnlocked(true);
       setLanStatus(EMPTY_LAN_STATUS);
+      setProSyncStatus(null);
       notify('info', 'Mode Demo aktif: data simulasi siap untuk presentasi tanpa menyentuh brankas asli.');
     } catch (err) {
       notify('error', formatInvokeError(err, 'Gagal masuk ke Mode Demo.'));
@@ -846,6 +874,106 @@ export function App() {
     [scopedInbox],
   );
 
+  const proSyncEligible =
+    isTauriRuntime() &&
+    !dbStatus?.isDemoMode &&
+    !locked &&
+    Boolean(db) &&
+    isProAutoSyncEligible(proSyncStatus);
+
+  const triggerAutoProSync = useCallback(
+    async (
+      reason: 'startup' | 'online' | 'debounced' | 'interval' | 'manual',
+      force = false,
+    ) => {
+      if (!proSyncEligible || !db) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setProSyncIndicator('offline');
+        return;
+      }
+      if (!force && Date.now() < proSyncBackoffRef.current.nextRetryAt) {
+        return;
+      }
+      setProSyncIndicator('syncing');
+      try {
+        const outcome = await runProSyncGuarded({ joinIfRunning: reason === 'manual' });
+        if (outcome.skipped) return;
+        const res = outcome.result;
+        proSyncBackoffRef.current = { failures: 0, nextRetryAt: 0 };
+        setProSyncIndicator('synced');
+        const refreshed = await proSyncGetStatus(false).catch(() => null);
+        if (refreshed) setProSyncStatus(refreshed);
+        if (
+          res.pulledAttendanceApplied + res.pulledBehaviorApplied + res.pulledE2eeApplied > 0
+        ) {
+          await loadAllData(db);
+        }
+        if (reason === 'manual') {
+          notify(
+            'success',
+            `Pro Sync selesai (${res.pushedAttendance + res.pulledAttendanceApplied} absensi, ${res.pushedStudents} siswa).`,
+          );
+        }
+      } catch (err) {
+        const failures = proSyncBackoffRef.current.failures + 1;
+        proSyncBackoffRef.current = {
+          failures,
+          nextRetryAt: Date.now() + calcProSyncBackoffMs(failures),
+        };
+        setProSyncIndicator('offline');
+        if (reason === 'manual') {
+          notify('error', formatInvokeError(err, 'Gagal menjalankan Pro Sync Cloud.'));
+        }
+      }
+    },
+    [proSyncEligible, db, loadAllData, notify],
+  );
+
+  const triggerAutoProSyncRef = useRef(triggerAutoProSync);
+  useEffect(() => {
+    triggerAutoProSyncRef.current = triggerAutoProSync;
+  }, [triggerAutoProSync]);
+
+  useEffect(() => {
+    if (!proSyncEligible) {
+      proSyncStartupDoneRef.current = false;
+      if (proSyncDebounceTimerRef.current !== null) {
+        window.clearTimeout(proSyncDebounceTimerRef.current);
+        proSyncDebounceTimerRef.current = null;
+      }
+      return;
+    }
+
+    if (!proSyncStartupDoneRef.current) {
+      proSyncStartupDoneRef.current = true;
+      void triggerAutoProSyncRef.current('startup');
+    }
+
+    const onOnline = () => {
+      proSyncBackoffRef.current = { failures: 0, nextRetryAt: 0 };
+      void triggerAutoProSyncRef.current('online', true);
+    };
+    const onOffline = () => {
+      setProSyncIndicator('offline');
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    const intervalId = window.setInterval(() => {
+      void triggerAutoProSyncRef.current('interval');
+    }, AUTO_SYNC_INTERVAL_MS);
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.clearInterval(intervalId);
+      if (proSyncDebounceTimerRef.current !== null) {
+        window.clearTimeout(proSyncDebounceTimerRef.current);
+        proSyncDebounceTimerRef.current = null;
+      }
+    };
+  }, [proSyncEligible]);
+
   if (loading) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-[#F8FAFC] text-sm text-[#475569]">
@@ -928,6 +1056,15 @@ export function App() {
 
   const reloadAll = async () => {
     await loadAllData(db);
+    if (proSyncEligible) {
+      if (proSyncDebounceTimerRef.current !== null) {
+        window.clearTimeout(proSyncDebounceTimerRef.current);
+      }
+      proSyncDebounceTimerRef.current = window.setTimeout(() => {
+        proSyncDebounceTimerRef.current = null;
+        void triggerAutoProSyncRef.current('debounced');
+      }, AUTO_SYNC_DEBOUNCE_MS);
+    }
   };
 
   const handleChangeAcademicYear = async (nextYear: string) => {
@@ -1170,7 +1307,44 @@ export function App() {
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {proSyncEligible && (
+                <button
+                  type="button"
+                  onClick={() => void triggerAutoProSync('manual', true)}
+                  title={
+                    proSyncIndicator === 'syncing'
+                      ? 'Sedang menyinkronkan Pro Sync Cloud...'
+                      : proSyncIndicator === 'offline'
+                        ? 'Offline atau menunggu koneksi — klik untuk coba sinkronkan'
+                        : `Tersinkron${proSyncStatus?.lastPullAt ? ` (${proSyncStatus.lastPullAt.slice(0, 16).replace('T', ' ')})` : ''} — klik untuk sinkronkan sekarang`
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    proSyncIndicator === 'syncing'
+                      ? 'border-[#99F6E4] bg-[#F0FDFA] text-[#0F766E]'
+                      : proSyncIndicator === 'offline'
+                        ? 'border-amber-200 bg-amber-50 text-amber-800'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      proSyncIndicator === 'syncing'
+                        ? 'animate-pulse bg-[#0F766E]'
+                        : proSyncIndicator === 'offline'
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                    }`}
+                  />
+                  <span>
+                    {proSyncIndicator === 'syncing'
+                      ? 'Menyinkronkan...'
+                      : proSyncIndicator === 'offline'
+                        ? 'Offline'
+                        : 'Tersinkron'}
+                  </span>
+                </button>
+              )}
               <label
                 htmlFor="active-counselor-select"
                 className="text-xs font-semibold text-[#334155]"
@@ -1197,6 +1371,45 @@ export function App() {
               </select>
             </div>
           </div>
+
+          {!dbStatus?.isDemoMode &&
+            proSyncStatus &&
+            (proSyncStatus.licenseStatus === 'grace' || proSyncStatus.gracePeriod) &&
+            !proSyncGraceDismissed && (
+              <div
+                role="region"
+                aria-label="Pengingat masa tenggang lisensi Pro Sync"
+                className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-2.5 text-xs text-[#92400E] shadow-xs print:hidden"
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+                  <p className="min-w-0">
+                    <strong>Masa Tenggang Pro Sync</strong>
+                    {typeof proSyncStatus.graceDaysRemaining === 'number'
+                      ? ` (${Math.max(0, Math.trunc(proSyncStatus.graceDaysRemaining))} hari tersisa)`
+                      : ' (14 Hari)'}{' '}
+                    — Perbarui lisensi agar sinkronisasi cloud &amp; portal wali tetap berjalan. Data lokal tetap aman offline.
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('pengaturan')}
+                    className={`${btnSecondary} px-2.5 py-1 text-xs`}
+                  >
+                    Kelola di Pengaturan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProSyncGraceDismissed(true)}
+                    aria-label="Tutup pengingat masa tenggang untuk sesi ini"
+                    className="rounded-lg p-1 text-[#92400E] transition hover:bg-[#FEF3C7]"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            )}
 
           {availableUpdate && !updateBannerDismissed && (
             <div
@@ -1282,6 +1495,7 @@ export function App() {
               students={scopedStudents}
               questions={questions}
               academicYear={academicYear}
+              activeCounselorId={activeCounselor?.id ?? null}
               isDemoMode={Boolean(dbStatus?.isDemoMode)}
               onChangeAcademicYear={handleChangeAcademicYear}
               warnings={warnings}
@@ -1477,6 +1691,7 @@ export function App() {
               onSettingsChanged={reloadAll}
               onLockNow={() => void lockApp()}
               onEnterDemoMode={handleEnterDemoMode}
+              onProSyncStatusChanged={setProSyncStatus}
               notify={notify}
             />
           )}

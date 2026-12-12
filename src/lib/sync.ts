@@ -38,9 +38,17 @@ export interface SyncStudentDto {
   grade_level: string;
   cohort_year: string;
   birth_place_date: string;
+  birth_place?: string;
+  birth_date?: string;
   address: string;
   parent_name: string;
   parent_phone: string;
+  father_or_guardian_name?: string;
+  mother_name?: string;
+  father_or_guardian_wa?: string;
+  mother_wa?: string;
+  parent_status?: string;
+  living_with?: string;
   family_condition: string;
   is_kip: number;
   risk_flag: number;
@@ -532,9 +540,17 @@ function toSyncStudentDto(st: Student): SyncStudentDto {
     grade_level: (st.grade_level ?? '').trim(),
     cohort_year: (st.cohort_year ?? '').trim() || inferCohortYear(st.grade_level ?? '', st.class_name ?? ''),
     birth_place_date: st.birth_place_date ?? '',
+    birth_place: st.birth_place ?? '',
+    birth_date: st.birth_date ?? '',
     address: st.address ?? '',
     parent_name: st.parent_name ?? '',
     parent_phone: st.parent_phone ?? '',
+    father_or_guardian_name: st.father_or_guardian_name ?? '',
+    mother_name: st.mother_name ?? '',
+    father_or_guardian_wa: st.father_or_guardian_wa ?? '',
+    mother_wa: st.mother_wa ?? '',
+    parent_status: st.parent_status ?? '',
+    living_with: st.living_with ?? '',
     family_condition: st.family_condition ?? '',
     is_kip: st.is_kip ?? 0,
     risk_flag: st.risk_flag ?? 0,
@@ -613,7 +629,9 @@ export async function mergeSyncDelta(db: SqlExecutor, payload: SyncDeltaPayload)
             nisn = $1, nis = $2, full_name = $3, gender = $4, class_name = $5, grade_level = $6,
             cohort_year = $7, birth_place_date = $8, address = $9, parent_name = $10,
             parent_phone = $11, family_condition = $12, is_kip = $13, risk_flag = $14,
-            status = $15, intervention_status = $16, intervention_updated_at = $17, updated_at = $18, synced_at = $19
+            status = $15, intervention_status = $16, intervention_updated_at = $17, updated_at = $18, synced_at = $19,
+            birth_place = $21, birth_date = $22, father_or_guardian_name = $23, mother_name = $24,
+            father_or_guardian_wa = $25, mother_wa = $26, parent_status = $27, living_with = $28
           WHERE id = $20;`,
           [
             nextNisn,
@@ -636,6 +654,14 @@ export async function mergeSyncDelta(db: SqlExecutor, payload: SyncDeltaPayload)
             incTs || syncStamp,
             syncStamp,
             existing.id,
+            (inc.birth_place ?? '').trim() || (existing.birth_place ?? ''),
+            (inc.birth_date ?? '').trim() || (existing.birth_date ?? ''),
+            (inc.father_or_guardian_name ?? '').trim() || (existing.father_or_guardian_name ?? ''),
+            (inc.mother_name ?? '').trim() || (existing.mother_name ?? ''),
+            (inc.father_or_guardian_wa ?? '').trim() || (existing.father_or_guardian_wa ?? ''),
+            (inc.mother_wa ?? '').trim() || (existing.mother_wa ?? ''),
+            (inc.parent_status ?? '').trim() || (existing.parent_status ?? ''),
+            (inc.living_with ?? '').trim() || (existing.living_with ?? ''),
           ],
         );
         updated += 1;
@@ -650,9 +676,11 @@ export async function mergeSyncDelta(db: SqlExecutor, payload: SyncDeltaPayload)
       const res = await db.execute(
         `INSERT INTO students (
           nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
-          birth_place_date, address, parent_name, parent_phone,
+          birth_place_date, birth_place, birth_date, address, parent_name, parent_phone,
+          father_or_guardian_name, mother_name, father_or_guardian_wa, mother_wa,
+          parent_status, living_with,
           family_condition, is_kip, risk_flag, status, intervention_status, intervention_updated_at, updated_at, synced_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19);`,
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27);`,
         [
           (inc.nisn ?? '').trim(),
           (inc.nis ?? '').trim(),
@@ -662,9 +690,17 @@ export async function mergeSyncDelta(db: SqlExecutor, payload: SyncDeltaPayload)
           (inc.grade_level ?? '').trim(),
           (inc.cohort_year ?? '').trim() || inferCohortYear(inc.grade_level ?? '', inc.class_name ?? ''),
           (inc.birth_place_date ?? '').trim(),
+          (inc.birth_place ?? '').trim(),
+          (inc.birth_date ?? '').trim(),
           (inc.address ?? '').trim(),
           (inc.parent_name ?? '').trim(),
           (inc.parent_phone ?? '').trim(),
+          (inc.father_or_guardian_name ?? '').trim(),
+          (inc.mother_name ?? '').trim(),
+          (inc.father_or_guardian_wa ?? '').trim(),
+          (inc.mother_wa ?? '').trim(),
+          (inc.parent_status ?? '').trim(),
+          (inc.living_with ?? '').trim(),
           (inc.family_condition ?? '').trim(),
           inc.is_kip ? 1 : 0,
           inc.risk_flag ? 1 : 0,

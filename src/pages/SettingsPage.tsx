@@ -18,6 +18,7 @@ import {
 import { BackupRestoreCard } from '../components/BackupRestoreCard';
 import { BkTeamManagementPanel } from '../components/BkTeamManagementPanel';
 import { PrintLetterhead } from '../components/PrintLetterhead';
+import { ProSyncSettingsPanel } from '../components/ProSyncSettingsPanel';
 import { SpjReceiptPanel } from '../components/SpjReceiptPanel';
 import {
   Card,
@@ -40,6 +41,7 @@ import type {
   BkCounselor,
   ClassAssignmentMatrixRow,
   NavKey,
+  ProSyncStatus,
   SchoolSettings,
 } from '../types/models';
 
@@ -56,6 +58,7 @@ export function SettingsPage({
   onSettingsChanged,
   onLockNow,
   onEnterDemoMode,
+  onProSyncStatusChanged,
   notify,
 }: {
   db: SqlExecutor;
@@ -70,6 +73,7 @@ export function SettingsPage({
   onSettingsChanged: () => Promise<void>;
   onLockNow: () => void;
   onEnterDemoMode?: () => Promise<void> | void;
+  onProSyncStatusChanged?: (status: ProSyncStatus) => void;
   notify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [settingsTab, setSettingsTab] = useState<'umum' | 'tim' | 'spj'>('umum');
@@ -876,6 +880,15 @@ export function SettingsPage({
         db={db}
         isDemoMode={Boolean(dbStatus?.isDemoMode)}
         onRestored={onSettingsChanged}
+        notify={notify}
+      />
+
+      <ProSyncSettingsPanel
+        schoolNpsn={settings.npsn}
+        bkCounselors={bkCounselors}
+        isDemoMode={Boolean(dbStatus?.isDemoMode)}
+        onStatusChanged={onProSyncStatusChanged}
+        onOpenSpjTab={() => setSettingsTab('spj')}
         notify={notify}
       />
       </>

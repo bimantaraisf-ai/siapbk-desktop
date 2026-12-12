@@ -1,18 +1,24 @@
 import { invoke } from '@tauri-apps/api/core';
 import { isTauriRuntime, type SqlExecutor } from '../db/client';
 import {
+  composeBirthPlaceDate,
   computeAkpdScores,
   computeEarlyWarnings,
   inferCohortYear,
   isStudentActive,
   normalizeClassToken,
+  normalizeLivingWith,
+  normalizeParentStatus,
+  normalizePhoneNumber,
   normalizeStudentNameToken,
   resolveStudentMatch,
+  splitBirthPlaceDate,
 } from '../lib/bkLogic';
 import type {
   AddBehaviorPointInput,
   AkpdQuestionRow,
   AkpdResponse,
+  AlumniRestorePreviewItem,
   AlumniTracerRow,
   AlumniTracerSummary,
   AttendanceEntryInput,
@@ -32,12 +38,17 @@ import type {
   CaseConferenceDocPayload,
   ClassAttendancePointSummary,
   ClassAssignmentMatrixRow,
+  CloudPairedDevice,
+  CloudPairingTicket,
   CounselingRecord,
   CreateSociometrySessionV2Input,
   CustomInstrumentItemRow,
   CustomInstrumentRow,
   EarlyWarningStudent,
   GeneratedLetter,
+  GenerateParentPortalBatchInput,
+  GenerateParentPortalBatchResult,
+  GraduateCohortResult,
   GuestBookEntry,
   HomeVisit,
   HomeVisitDocPayload,
@@ -45,8 +56,14 @@ import type {
   ListBehaviorPointsFilter,
   OfficialLetterType,
   OtherAssessment,
+  ParentPortalCard,
   PopBkComponent,
   PrincipalDashboardSummary,
+  ProSyncResult,
+  ProSyncStatus,
+  RestoreAlumniItemInput,
+  RestoreAlumniResult,
+  RollbackPromotionResult,
   RplDocument,
   RplEvaluation,
   RplSteps,
@@ -71,6 +88,7 @@ import type {
   StudentInboxItem,
   StudentInboxStatus,
   StudentInterventionStatus,
+  StudentPromotionBatch,
   StudentQrCard,
 } from '../types/models';
 import { toTerbilangRupiah } from '../lib/terbilang';
@@ -150,14 +168,35 @@ export async function saveStudent(
   const normStatus = isStudentActive(input) ? 'active' : 'alumni';
   const gradYear =
     normStatus === 'alumni' ? (input.graduation_year ?? '').trim() || cohortYear || null : null;
+
+  const rawPlace = (input.birth_place ?? '').trim();
+  const rawDate = (input.birth_date ?? '').trim();
+  const splitTtl = !rawPlace && !rawDate ? splitBirthPlaceDate(input.birth_place_date) : null;
+  const birthPlace = rawPlace || splitTtl?.birthPlace || '';
+  const birthDate = rawDate || splitTtl?.birthDate || '';
+  const birthPlaceDate = composeBirthPlaceDate(birthPlace, birthDate, input.birth_place_date);
+
+  const fatherName = (input.father_or_guardian_name ?? '').trim() || input.parent_name.trim();
+  const motherName = (input.mother_name ?? '').trim();
+  const fatherWa =
+    normalizePhoneNumber(input.father_or_guardian_wa) || normalizePhoneNumber(input.parent_phone);
+  const motherWa = normalizePhoneNumber(input.mother_wa);
+  const parentName = fatherName || motherName || input.parent_name.trim();
+  const parentPhone = fatherWa || motherWa || normalizePhoneNumber(input.parent_phone);
+  const parentStatus = normalizeParentStatus(input.parent_status) || (input.parent_status ?? '').trim();
+  const livingWith = normalizeLivingWith(input.living_with) || (input.living_with ?? '').trim();
+
   if (input.id) {
     await db.execute(
       `UPDATE students SET
         nisn = $1, nis = $2, full_name = $3, gender = $4, class_name = $5, grade_level = $6,
-        cohort_year = $7, birth_place_date = $8, address = $9, parent_name = $10, parent_phone = $11,
-        family_condition = $12, is_kip = $13, risk_flag = $14, status = $15, graduation_year = $16,
+        cohort_year = $7, birth_place_date = $8, birth_place = $9, birth_date = $10,
+        address = $11, parent_name = $12, parent_phone = $13,
+        father_or_guardian_name = $14, mother_name = $15, father_or_guardian_wa = $16, mother_wa = $17,
+        parent_status = $18, living_with = $19,
+        family_condition = $20, is_kip = $21, risk_flag = $22, status = $23, graduation_year = $24,
         updated_at = datetime('now')
-      WHERE id = $17;`,
+      WHERE id = $25;`,
       [
         cleanNisn,
         cleanNis,
@@ -166,10 +205,18 @@ export async function saveStudent(
         cleanClass,
         cleanGrade,
         cohortYear,
-        input.birth_place_date.trim(),
+        birthPlaceDate,
+        birthPlace,
+        birthDate,
         input.address.trim(),
-        input.parent_name.trim(),
-        input.parent_phone.trim(),
+        parentName,
+        parentPhone,
+        fatherName,
+        motherName,
+        fatherWa,
+        motherWa,
+        parentStatus,
+        livingWith,
         input.family_condition.trim(),
         input.is_kip ? 1 : 0,
         input.risk_flag ? 1 : 0,
@@ -184,9 +231,11 @@ export async function saveStudent(
   const res = await db.execute(
     `INSERT INTO students (
       nisn, nis, full_name, gender, class_name, grade_level, cohort_year,
-      birth_place_date, address, parent_name, parent_phone,
+      birth_place_date, birth_place, birth_date, address, parent_name, parent_phone,
+      father_or_guardian_name, mother_name, father_or_guardian_wa, mother_wa,
+      parent_status, living_with,
       family_condition, is_kip, risk_flag, status, graduation_year, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,datetime('now'));`,
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,datetime('now'));`,
     [
       cleanNisn,
       cleanNis,
@@ -195,10 +244,18 @@ export async function saveStudent(
       cleanClass,
       cleanGrade,
       cohortYear,
-      input.birth_place_date.trim(),
+      birthPlaceDate,
+      birthPlace,
+      birthDate,
       input.address.trim(),
-      input.parent_name.trim(),
-      input.parent_phone.trim(),
+      parentName,
+      parentPhone,
+      fatherName,
+      motherName,
+      fatherWa,
+      motherWa,
+      parentStatus,
+      livingWith,
       input.family_condition.trim(),
       input.is_kip ? 1 : 0,
       input.risk_flag ? 1 : 0,
@@ -289,16 +346,36 @@ export async function importStudentsBatch(
 
     if (resolution.kind === 'matched') {
       const prev = resolution.student;
+      const mergedFatherName =
+        (row.father_or_guardian_name ?? '').trim() ||
+        row.parent_name.trim() ||
+        (prev.father_or_guardian_name ?? '').trim() ||
+        prev.parent_name;
+      const mergedMotherName = (row.mother_name ?? '').trim() || (prev.mother_name ?? '');
+      const mergedFatherWa =
+        (row.father_or_guardian_wa ?? '').trim() ||
+        row.parent_phone.trim() ||
+        (prev.father_or_guardian_wa ?? '').trim() ||
+        prev.parent_phone;
+      const mergedMotherWa = (row.mother_wa ?? '').trim() || (prev.mother_wa ?? '');
       const merged: Omit<Student, 'id' | 'created_at' | 'updated_at'> & { id: number } = {
         ...row,
         id: prev.id,
         nisn: nisn || prev.nisn,
         nis: nis || (prev.nis ?? ''),
         cohort_year: (row.cohort_year ?? '').trim() || prev.cohort_year || inferCohortYear(row.grade_level, className),
+        birth_place: (row.birth_place ?? '').trim() || (prev.birth_place ?? ''),
+        birth_date: (row.birth_date ?? '').trim() || (prev.birth_date ?? ''),
         birth_place_date: row.birth_place_date.trim() || prev.birth_place_date,
         address: row.address.trim() || prev.address,
-        parent_name: row.parent_name.trim() || prev.parent_name,
-        parent_phone: row.parent_phone.trim() || prev.parent_phone,
+        parent_name: mergedFatherName || mergedMotherName,
+        parent_phone: mergedFatherWa || mergedMotherWa,
+        father_or_guardian_name: mergedFatherName,
+        mother_name: mergedMotherName,
+        father_or_guardian_wa: mergedFatherWa,
+        mother_wa: mergedMotherWa,
+        parent_status: (row.parent_status ?? '').trim() || (prev.parent_status ?? ''),
+        living_with: (row.living_with ?? '').trim() || (prev.living_with ?? ''),
         family_condition: row.family_condition.trim() || prev.family_condition,
         intervention_status: prev.intervention_status ?? 'none',
         intervention_updated_at: prev.intervention_updated_at ?? '',
@@ -356,6 +433,7 @@ export interface ClassPromotionPlanInput {
 }
 
 export interface BulkPromotionResult {
+  batchId?: string | null;
   promotedCount: number;
   graduatedCount: number;
   retainedCount: number;
@@ -374,6 +452,10 @@ export async function promoteAndGraduateStudents(
   }
 
   const allStudents = await listStudents(db);
+  const settingsRows = await db.select<Array<{ active_academic_year?: string }>>(
+    'SELECT active_academic_year FROM school_settings WHERE id = 1;',
+  );
+  const academicYearBefore = settingsRows[0]?.active_academic_year?.trim() ?? '';
   const resolved: Array<{
     plan: ClassPromotionPlanInput;
     targetIds: Student[];
@@ -402,16 +484,26 @@ export async function promoteAndGraduateStudents(
   let promotedCount = 0;
   let graduatedCount = 0;
   let retainedCount = 0;
+  const summaryParts: string[] = [];
+  const snapshotsToWrite: Array<{
+    st: Student;
+    newClass: string;
+    newStatus: string;
+    newGradYear: string | null;
+  }> = [];
 
   for (const item of resolved) {
     retainedCount += item.retainedCount;
+    if (item.targetIds.length === 0) continue;
     if (item.plan.action === 'promote') {
       const targetClass = (item.plan.targetClass ?? '').trim();
       const targetGrade = (item.plan.targetGradeLevel ?? '').trim();
       if (!targetClass) {
         throw new Error(`Rombel tujuan wajib diisi untuk ${item.plan.sourceClass}.`);
       }
+      summaryParts.push(`${item.plan.sourceClass} → ${targetClass} (${item.targetIds.length} siswa)`);
       for (const st of item.targetIds) {
+        snapshotsToWrite.push({ st, newClass: targetClass, newStatus: 'active', newGradYear: null });
         await db.execute(
           `UPDATE students SET class_name = $1, grade_level = $2, status = $3, graduation_year = $4, updated_at = datetime('now') WHERE id = $5;`,
           [targetClass, targetGrade || st.grade_level, 'active', null, st.id],
@@ -423,7 +515,9 @@ export async function promoteAndGraduateStudents(
       if (!gradYear) {
         throw new Error(`Tahun lulus wajib diisi untuk ${item.plan.sourceClass}.`);
       }
+      summaryParts.push(`${item.plan.sourceClass} → Alumni (${item.targetIds.length} siswa)`);
       for (const st of item.targetIds) {
+        snapshotsToWrite.push({ st, newClass: st.class_name, newStatus: 'alumni', newGradYear: gradYear });
         await db.execute(
           `UPDATE students SET status = $1, graduation_year = $2, updated_at = datetime('now') WHERE id = $3;`,
           ['alumni', gradYear, st.id],
@@ -434,16 +528,212 @@ export async function promoteAndGraduateStudents(
   }
 
   const nextYear = (input.newAcademicYear ?? '').trim();
+  const academicYearAfter = nextYear || academicYearBefore;
+  let batchId: string | null = null;
+  if (snapshotsToWrite.length > 0) {
+    batchId = `batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const actionType = promotedCount === 0 && graduatedCount > 0 ? 'graduate' : 'promote';
+    await db.execute(
+      `INSERT INTO student_promotion_batches (id, action_type, academic_year_before, academic_year_after, summary_label, affected_count, created_at, rolled_back_at)
+       VALUES ($1, $2, $3, $4, $5, $6, datetime('now'), NULL);`,
+      [batchId, actionType, academicYearBefore, academicYearAfter, summaryParts.join('; '), snapshotsToWrite.length],
+    );
+    for (const snap of snapshotsToWrite) {
+      await db.execute(
+        `INSERT INTO student_promotion_snapshots (batch_id, student_id, previous_class, previous_grade_level, previous_status, previous_academic_year, previous_graduation_year, new_class, new_status, new_graduation_year)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);`,
+        [
+          batchId,
+          snap.st.id,
+          snap.st.class_name,
+          snap.st.grade_level,
+          snap.st.status,
+          academicYearBefore,
+          snap.st.graduation_year ?? null,
+          snap.newClass,
+          snap.newStatus,
+          snap.newGradYear,
+        ],
+      );
+    }
+  }
+
   if (nextYear) {
     await updateActiveAcademicYear(db, nextYear);
   }
 
   return {
+    batchId,
     promotedCount,
     graduatedCount,
     retainedCount,
     activeAcademicYear: nextYear || null,
   };
+}
+
+export async function graduateCohortStudents(
+  db: SqlExecutor,
+  input: { cohortYear: string; graduationYear?: string; studentIds?: number[] },
+): Promise<GraduateCohortResult> {
+  if (isTauriRuntime()) {
+    return invoke<GraduateCohortResult>('students_graduate_cohort', { input });
+  }
+  const all = await listStudents(db);
+  const idSet = input.studentIds?.length ? new Set(input.studentIds) : null;
+  const targets = all.filter((st) => {
+    if (!isStudentActive(st)) return false;
+    if (idSet) return idSet.has(st.id);
+    const cohort = (st.cohort_year ?? '').trim() || inferCohortYear(st.grade_level, st.class_name);
+    return cohort === input.cohortYear;
+  });
+  if (targets.length === 0) {
+    return { batchId: null, graduatedCount: 0, cohortYear: input.cohortYear };
+  }
+  const settingsRows = await db.select<Array<{ active_academic_year?: string }>>(
+    'SELECT active_academic_year FROM school_settings WHERE id = 1;',
+  );
+  const acadBefore = settingsRows[0]?.active_academic_year?.trim() ?? '';
+  const gradYear = (input.graduationYear ?? '').trim() || input.cohortYear;
+  const batchId = `batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  await db.execute(
+    `INSERT INTO student_promotion_batches (id, action_type, academic_year_before, academic_year_after, summary_label, affected_count, created_at, rolled_back_at)
+     VALUES ($1, 'graduate', $2, $3, $4, $5, datetime('now'), NULL);`,
+    [batchId, acadBefore, acadBefore, `Angkatan ${input.cohortYear} → Alumni (${targets.length} siswa)`, targets.length],
+  );
+  for (const st of targets) {
+    await db.execute(
+      `INSERT INTO student_promotion_snapshots (batch_id, student_id, previous_class, previous_grade_level, previous_status, previous_academic_year, previous_graduation_year, new_class, new_status, new_graduation_year)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'alumni', $9);`,
+      [batchId, st.id, st.class_name, st.grade_level, st.status, acadBefore, st.graduation_year ?? null, st.class_name, gradYear],
+    );
+    await db.execute(
+      `UPDATE students SET status = $1, graduation_year = $2, updated_at = datetime('now') WHERE id = $3;`,
+      ['alumni', gradYear, st.id],
+    );
+  }
+  return { batchId, graduatedCount: targets.length, cohortYear: input.cohortYear };
+}
+
+export async function listPromotionBatches(db: SqlExecutor): Promise<StudentPromotionBatch[]> {
+  if (isTauriRuntime()) {
+    return invoke<StudentPromotionBatch[]>('students_list_promotion_batches');
+  }
+  const rows = await db.select<
+    Array<{
+      id: string;
+      action_type: string;
+      academic_year_before: string;
+      academic_year_after: string;
+      summary_label: string;
+      affected_count: number;
+      created_at: string;
+      rolled_back_at: string | null;
+    }>
+  >('SELECT * FROM student_promotion_batches ORDER BY created_at DESC LIMIT 50;');
+  return rows.map((r) => ({
+    id: r.id,
+    actionType: r.action_type,
+    academicYearBefore: r.academic_year_before,
+    academicYearAfter: r.academic_year_after,
+    summaryLabel: r.summary_label,
+    affectedCount: Number(r.affected_count ?? 0),
+    createdAt: r.created_at,
+    rolledBackAt: r.rolled_back_at ?? null,
+  }));
+}
+
+export async function rollbackPromotionBatch(
+  db: SqlExecutor,
+  batchId: string,
+): Promise<RollbackPromotionResult> {
+  if (isTauriRuntime()) {
+    return invoke<RollbackPromotionResult>('students_rollback_promotion_batch', { batchId });
+  }
+  const batches = await db.select<
+    Array<{ id: string; academic_year_before: string; academic_year_after: string; rolled_back_at: string | null }>
+  >('SELECT * FROM student_promotion_batches WHERE id = $1;', [batchId]);
+  const batch = batches[0];
+  if (!batch) throw new Error('Riwayat batch kenaikan kelas tidak ditemukan.');
+  if (batch.rolled_back_at) throw new Error('Batch ini sudah pernah di-rollback.');
+  const snaps = await db.select<
+    Array<{
+      student_id: number;
+      previous_class: string;
+      previous_grade_level: string;
+      previous_status: string;
+      previous_academic_year: string;
+      previous_graduation_year: string | null;
+    }>
+  >('SELECT * FROM student_promotion_snapshots WHERE batch_id = $1;', [batchId]);
+  for (const s of snaps) {
+    await db.execute(
+      `UPDATE students SET class_name = $1, grade_level = $2, status = $3, graduation_year = $4, updated_at = datetime('now') WHERE id = $5;`,
+      [s.previous_class, s.previous_grade_level, s.previous_status, s.previous_graduation_year ?? null, s.student_id],
+    );
+  }
+  if (batch.academic_year_before && batch.academic_year_before !== batch.academic_year_after) {
+    await updateActiveAcademicYear(db, batch.academic_year_before);
+  }
+  await db.execute(`UPDATE student_promotion_batches SET rolled_back_at = datetime('now') WHERE id = $1;`, [batchId]);
+  return {
+    batchId,
+    restoredCount: snaps.length,
+    restoredAcademicYear: batch.academic_year_before,
+  };
+}
+
+export async function getAlumniRestorePreview(
+  db: SqlExecutor,
+  studentIds: number[],
+): Promise<AlumniRestorePreviewItem[]> {
+  if (isTauriRuntime()) {
+    return invoke<AlumniRestorePreviewItem[]>('students_get_alumni_restore_preview', { studentIds });
+  }
+  const all = await listStudents(db);
+  const snaps = await db.select<
+    Array<{ id: number; student_id: number; previous_class: string; previous_grade_level: string }>
+  >('SELECT * FROM student_promotion_snapshots ORDER BY id DESC;');
+  return studentIds.map((sid) => {
+    const st = all.find((x) => x.id === sid);
+    const snap = snaps.find((sn) => Number(sn.student_id) === sid && sn.previous_class.trim());
+    return {
+      studentId: sid,
+      fullName: st?.full_name ?? `Siswa #${sid}`,
+      currentClass: st?.class_name ?? '',
+      previousClass: snap?.previous_class ?? null,
+      previousGradeLevel: snap?.previous_grade_level ?? null,
+      hasSnapshot: Boolean(snap),
+    };
+  });
+}
+
+export async function restoreAlumniStudents(
+  db: SqlExecutor,
+  items: RestoreAlumniItemInput[],
+): Promise<RestoreAlumniResult> {
+  if (isTauriRuntime()) {
+    return invoke<RestoreAlumniResult>('students_restore_alumni', { items });
+  }
+  const previews = await getAlumniRestorePreview(
+    db,
+    items.map((i) => i.studentId),
+  );
+  const byId = new Map(previews.map((p) => [p.studentId, p]));
+  let restoredCount = 0;
+  for (const item of items) {
+    const prev = byId.get(item.studentId);
+    const resolvedClass = (item.targetClass ?? '').trim() || prev?.previousClass || '';
+    if (!resolvedClass) {
+      throw new Error(`Kelas tujuan wajib dipilih untuk memulihkan siswa #${item.studentId}.`);
+    }
+    const resolvedGrade = (item.targetGradeLevel ?? '').trim() || prev?.previousGradeLevel || '';
+    await db.execute(
+      `UPDATE students SET status = $1, class_name = $2, grade_level = $3, graduation_year = $4, updated_at = datetime('now') WHERE id = $5;`,
+      ['active', resolvedClass, resolvedGrade, null, item.studentId],
+    );
+    restoredCount += 1;
+  }
+  return { restoredCount };
 }
 
 export interface DapodikUpsertPreview {
@@ -509,9 +799,17 @@ export async function upsertStudentsDapodik(
         gradeLevel: r.grade_level ?? '',
         cohortYear: r.cohort_year ?? '',
         birthPlaceDate: r.birth_place_date ?? '',
+        birthPlace: r.birth_place ?? '',
+        birthDate: r.birth_date ?? '',
         address: r.address ?? '',
         parentName: r.parent_name ?? '',
         parentPhone: r.parent_phone ?? '',
+        fatherOrGuardianName: r.father_or_guardian_name ?? '',
+        motherName: r.mother_name ?? '',
+        fatherOrGuardianWa: r.father_or_guardian_wa ?? '',
+        motherWa: r.mother_wa ?? '',
+        parentStatus: r.parent_status ?? '',
+        livingWith: r.living_with ?? '',
         familyCondition: r.family_condition ?? '',
         isKip: r.is_kip ?? 0,
         riskFlag: r.risk_flag ?? 0,
@@ -533,6 +831,18 @@ export async function upsertStudentsDapodik(
       : undefined;
 
     if (existing) {
+      const mergedFatherName =
+        (row.father_or_guardian_name ?? '').trim() ||
+        row.parent_name.trim() ||
+        (existing.father_or_guardian_name ?? '').trim() ||
+        existing.parent_name;
+      const mergedMotherName = (row.mother_name ?? '').trim() || (existing.mother_name ?? '');
+      const mergedFatherWa =
+        (row.father_or_guardian_wa ?? '').trim() ||
+        row.parent_phone.trim() ||
+        (existing.father_or_guardian_wa ?? '').trim() ||
+        existing.parent_phone;
+      const mergedMotherWa = (row.mother_wa ?? '').trim() || (existing.mother_wa ?? '');
       const merged: Omit<Student, 'id' | 'created_at' | 'updated_at'> & { id: number } = {
         id: existing.id,
         nisn,
@@ -542,10 +852,18 @@ export async function upsertStudentsDapodik(
         class_name: className,
         grade_level: row.grade_level.trim() || existing.grade_level,
         cohort_year: (row.cohort_year ?? '').trim() || existing.cohort_year || '',
+        birth_place: (row.birth_place ?? '').trim() || (existing.birth_place ?? ''),
+        birth_date: (row.birth_date ?? '').trim() || (existing.birth_date ?? ''),
         birth_place_date: row.birth_place_date.trim() || existing.birth_place_date,
         address: row.address.trim() || existing.address,
-        parent_name: row.parent_name.trim() || existing.parent_name,
-        parent_phone: row.parent_phone.trim() || existing.parent_phone,
+        parent_name: mergedFatherName || mergedMotherName,
+        parent_phone: mergedFatherWa || mergedMotherWa,
+        father_or_guardian_name: mergedFatherName,
+        mother_name: mergedMotherName,
+        father_or_guardian_wa: mergedFatherWa,
+        mother_wa: mergedMotherWa,
+        parent_status: (row.parent_status ?? '').trim() || (existing.parent_status ?? ''),
+        living_with: (row.living_with ?? '').trim() || (existing.living_with ?? ''),
         family_condition: row.family_condition.trim() || existing.family_condition,
         is_kip: row.is_kip || existing.is_kip,
         risk_flag: row.risk_flag || existing.risk_flag,
@@ -3248,7 +3566,9 @@ const BACKUP_TABLE_COLUMNS: Record<(typeof BACKUP_TABLES)[number], ReadonlySet<s
   ]),
   students: new Set([
     'id', 'nisn', 'nis', 'full_name', 'gender', 'class_name', 'grade_level',
-    'cohort_year', 'birth_place_date', 'address', 'parent_name', 'parent_phone',
+    'cohort_year', 'birth_place_date', 'birth_place', 'birth_date', 'address',
+    'parent_name', 'parent_phone', 'father_or_guardian_name', 'mother_name',
+    'father_or_guardian_wa', 'mother_wa', 'parent_status', 'living_with',
     'family_condition', 'is_kip', 'risk_flag', 'status', 'graduation_year',
     'intervention_status', 'intervention_updated_at', 'synced_at', 'created_at', 'updated_at',
   ]),
@@ -3503,6 +3823,38 @@ async function ensureSyncC1BrowserTables(db: SqlExecutor): Promise<void> {
       UNIQUE(student_uuid, log_date)
     );
   `);
+  await db.execute(
+    `DELETE FROM attendance_logs
+     WHERE rowid NOT IN (
+       SELECT keep_rowid FROM (
+         SELECT rowid AS keep_rowid,
+                ROW_NUMBER() OVER (
+                  PARTITION BY student_id, log_date
+                  ORDER BY CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END ASC, updated_at DESC, rowid DESC
+                ) AS rn
+         FROM attendance_logs
+       ) WHERE rn = 1
+     );`,
+  );
+  await db.execute(
+    `DELETE FROM attendance_logs
+     WHERE rowid NOT IN (
+       SELECT keep_rowid FROM (
+         SELECT rowid AS keep_rowid,
+                ROW_NUMBER() OVER (
+                  PARTITION BY student_uuid, log_date
+                  ORDER BY CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END ASC, updated_at DESC, rowid DESC
+                ) AS rn
+         FROM attendance_logs
+       ) WHERE rn = 1
+     );`,
+  );
+  await db.execute(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_logs_unique_student_uuid_date ON attendance_logs(student_uuid, log_date);',
+  );
+  await db.execute(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_logs_unique_student_id_date ON attendance_logs(student_id, log_date);',
+  );
   await db.execute(`
     CREATE TABLE IF NOT EXISTS behavior_points (
       id TEXT PRIMARY KEY,
@@ -3650,9 +4002,9 @@ export async function recordAttendance(
     }
     const status = normalizeAttendanceStatusInput(item.status);
     const st = await resolveBrowserStudent(db, item.studentId, item.studentUuid);
-    if (['alumni', 'lulus', 'pindah'].includes(st.status.trim().toLowerCase())) {
+    if (!isStudentActive({ status: st.status })) {
       throw new Error(
-        `Siswa '${st.fullName}' berstatus alumni/pindah dan tidak dapat dicatat absensinya.`,
+        `Siswa '${st.fullName}' berstatus alumni/nonaktif dan tidak dapat dicatat absensinya.`,
       );
     }
     const academicYear = (item.academicYear ?? '').trim() || defaultYear;
@@ -3661,6 +4013,11 @@ export async function recordAttendance(
     const device = (item.recordedByDevice ?? '').trim() || 'desktop';
     const notes = (item.notes ?? '').trim() || null;
     const id = browserUuidV4();
+
+    await db.execute(
+      'UPDATE attendance_logs SET student_uuid = $1 WHERE student_id = $2 AND log_date = $3 AND student_uuid <> $1;',
+      [st.syncUuid, st.id, logDate],
+    );
 
     await db.execute(
       `INSERT INTO attendance_logs (
@@ -4135,4 +4492,209 @@ export async function listStudentQrCards(
     });
   }
   return out;
+}
+
+// =====================================================================
+// Pro Sync Cloud & Lisensi Hybrid (Fase 2.2)
+// =====================================================================
+
+export const DEFAULT_PRO_SYNC_API_URL = 'https://sigurubk-api.bimantara-isf.workers.dev';
+
+export const EMPTY_PRO_SYNC_STATUS: ProSyncStatus = {
+  apiBaseUrl: DEFAULT_PRO_SYNC_API_URL,
+  connected: false,
+  schoolId: null,
+  npsn: null,
+  schoolCode: null,
+  schoolName: null,
+  deviceId: null,
+  deviceName: null,
+  role: null,
+  plan: null,
+  licenseStatus: 'free',
+  expiresAt: null,
+  gracePeriod: false,
+  daysRemaining: null,
+  graceDaysRemaining: null,
+  devices: null,
+  hasE2eeKey: false,
+  lastPushAt: null,
+  lastPullAt: null,
+  lastSyncSummary: null,
+  remoteRefreshed: false,
+  offlineFallback: false,
+  remoteError: null,
+  updatedAt: '',
+};
+
+export interface ProSyncLicenseSummaryDisplay {
+  badgeLabel: string;
+  tone: 'neutral' | 'success' | 'warning' | 'danger';
+  headline: string;
+  detail: string;
+}
+
+export function formatProSyncLicenseSummary(status: ProSyncStatus): ProSyncLicenseSummaryDisplay {
+  const st = status.licenseStatus;
+  if (st === 'grace' || status.gracePeriod) {
+    const graceDays = status.graceDaysRemaining;
+    const daysText =
+      typeof graceDays === 'number' && Number.isFinite(graceDays)
+        ? `${Math.max(0, Math.trunc(graceDays))} hari tersisa`
+        : 'Masa tenggang aktif';
+    return {
+      badgeLabel: 'Masa Tenggang 14 Hari',
+      tone: 'warning',
+      headline: `Masa Tenggang Lisensi (${daysText})`,
+      detail:
+        'Sinkronisasi cloud tetap berjalan selama masa tenggang. Segera perpanjang lisensi dan buat dokumen SPJ BOS di tab Invoice & Kuitansi.',
+    };
+  }
+  if (st === 'active') {
+    const days = status.daysRemaining;
+    const daysText =
+      typeof days === 'number' && Number.isFinite(days)
+        ? `${Math.max(0, Math.trunc(days))} hari lagi`
+        : 'Aktif';
+    return {
+      badgeLabel: 'Pro Sync Aktif',
+      tone: 'success',
+      headline: `Pro Sync Aktif (${daysText})`,
+      detail: status.expiresAt
+        ? `Berlaku hingga ${status.expiresAt.slice(0, 10)}.`
+        : 'Sinkronisasi cloud & portal wali murid terhubung.',
+    };
+  }
+  if (st === 'expired' || st === 'suspended') {
+    const suspended = st === 'suspended';
+    return {
+      badgeLabel: suspended ? 'Lisensi Ditangguhkan' : 'Lisensi Kedaluwarsa',
+      tone: 'danger',
+      headline: suspended ? 'Sinkronisasi Cloud Ditangguhkan' : 'Sinkronisasi Cloud Dijeda',
+      detail:
+        'Sinkronisasi cloud dijeda sementara, tetapi seluruh data brankas lokal tetap 100% utuh dan dapat dipakai offline selamanya.',
+    };
+  }
+  return {
+    badgeLabel: 'Mode Gratis (Offline & Wi-Fi LAN)',
+    tone: 'neutral',
+    headline: 'Mode Gratis (Offline & Wi-Fi LAN)',
+    detail:
+      'Seluruh fitur administrasi BK desktop, asesmen, RPL, persuratan, dan sinkronisasi Wi-Fi LAN aktif selamanya tanpa batas waktu.',
+  };
+}
+
+export async function proSyncGetStatus(refreshRemote = false): Promise<ProSyncStatus> {
+  if (!isTauriRuntime()) {
+    return { ...EMPTY_PRO_SYNC_STATUS };
+  }
+  return invoke<ProSyncStatus>('pro_sync_get_status', { refreshRemote });
+}
+
+export async function proSyncActivateLicense(params: {
+  apiBaseUrl?: string;
+  npsn: string;
+  licenseKey: string;
+  deviceName: string;
+}): Promise<ProSyncStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error('Aktivasi Pro Sync Cloud hanya tersedia di aplikasi desktop (Tauri).');
+  }
+  return invoke<ProSyncStatus>('pro_sync_activate_license', {
+    apiBaseUrl: params.apiBaseUrl?.trim() || null,
+    npsn: params.npsn,
+    licenseKey: params.licenseKey,
+    deviceName: params.deviceName,
+  });
+}
+
+export async function proSyncDisconnect(): Promise<ProSyncStatus> {
+  if (!isTauriRuntime()) {
+    return { ...EMPTY_PRO_SYNC_STATUS };
+  }
+  return invoke<ProSyncStatus>('pro_sync_disconnect');
+}
+
+export async function proSyncCreatePairingTicket(params: {
+  role: 'counselor' | 'piket';
+  counselorId?: string | null;
+}): Promise<CloudPairingTicket> {
+  if (!isTauriRuntime()) {
+    throw new Error('Pembuatan tiket pairing cloud hanya tersedia di aplikasi desktop (Tauri).');
+  }
+  return invoke<CloudPairingTicket>('pro_sync_create_pairing_ticket', {
+    role: params.role,
+    counselorId: params.counselorId ?? null,
+  });
+}
+
+export async function proSyncListCloudDevices(): Promise<CloudPairedDevice[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<CloudPairedDevice[]>('pro_sync_list_cloud_devices');
+}
+
+export async function proSyncRevokeCloudDevice(deviceId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error('Pencabutan perangkat cloud hanya tersedia di aplikasi desktop (Tauri).');
+  }
+  return invoke<void>('pro_sync_revoke_cloud_device', { deviceId });
+}
+
+export async function proSyncSyncNow(): Promise<ProSyncResult> {
+  if (!isTauriRuntime()) {
+    throw new Error('Sinkronisasi Pro Sync Cloud hanya tersedia di aplikasi desktop (Tauri).');
+  }
+  return invoke<ProSyncResult>('pro_sync_sync_now');
+}
+
+// ==================== KARTU AKSES PORTAL WALI MURID (TAHAP C.3) ====================
+
+export async function listParentPortalCards(params?: {
+  className?: string | null;
+  academicYear?: string | null;
+  counselorId?: string | null;
+}): Promise<ParentPortalCard[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<ParentPortalCard[]>('bk_list_parent_portal_cards', {
+    className: params?.className ?? null,
+    academicYear: params?.academicYear ?? null,
+    counselorId: params?.counselorId ?? null,
+  });
+}
+
+export async function generateParentPortalAccessBatch(
+  input: GenerateParentPortalBatchInput = {},
+): Promise<GenerateParentPortalBatchResult> {
+  if (!isTauriRuntime()) {
+    throw new Error('Pembuatan Kartu Akses Portal Wali hanya tersedia di aplikasi desktop (Tauri).');
+  }
+  return invoke<GenerateParentPortalBatchResult>('bk_generate_parent_portal_access_batch', {
+    input: {
+      className: input.className ?? null,
+      studentIds: input.studentIds ?? null,
+      counselorId: input.counselorId ?? null,
+      academicYear: input.academicYear ?? null,
+    },
+  });
+}
+
+export async function resetParentPortalAccess(studentId: number): Promise<ParentPortalCard> {
+  if (!isTauriRuntime()) {
+    throw new Error('Reset PIN/Token Portal Wali hanya tersedia di aplikasi desktop (Tauri).');
+  }
+  return invoke<ParentPortalCard>('bk_reset_parent_portal_access', { studentId });
+}
+
+export async function setParentPortalActive(
+  studentId: number,
+  isActive: boolean,
+): Promise<ParentPortalCard> {
+  if (!isTauriRuntime()) {
+    throw new Error('Pengaturan status Portal Wali hanya tersedia di aplikasi desktop (Tauri).');
+  }
+  return invoke<ParentPortalCard>('bk_set_parent_portal_active', { studentId, isActive });
 }

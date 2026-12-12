@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const LEGACY_PIN_PREFIX: &str = "sigurubk-desktop-pin-v1:";
 const ENCRYPTED_PIN_MARKER: &str = "encrypted:argon2id";
-const CURRENT_DB_SCHEMA_VERSION: u32 = 14;
+const CURRENT_DB_SCHEMA_VERSION: u32 = 15;
 const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/001_initial.sql");
 pub const MAX_LOGO_BYTES: usize = 512 * 1024;
 pub const SYNC_READY_TABLES: &[&str] = &[
@@ -27,6 +27,7 @@ pub const SYNC_READY_TABLES: &[&str] = &[
     "rpl_documents",
     "bk_journals",
     "bk_case_documents",
+    "counseling_records",
     "sociometry_sessions",
     "alumni_tracer",
     "spj_documents",
@@ -493,6 +494,14 @@ pub fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
         ("sociometry_sessions", "criterion", "ALTER TABLE sociometry_sessions ADD COLUMN criterion TEXT NOT NULL DEFAULT '';"),
         ("sociometry_sessions", "session_date", "ALTER TABLE sociometry_sessions ADD COLUMN session_date TEXT NOT NULL DEFAULT '';"),
         ("sociometry_sessions", "counselor_id", "ALTER TABLE sociometry_sessions ADD COLUMN counselor_id TEXT;"),
+        ("students", "birth_place", "ALTER TABLE students ADD COLUMN birth_place TEXT NOT NULL DEFAULT '';"),
+        ("students", "birth_date", "ALTER TABLE students ADD COLUMN birth_date TEXT NOT NULL DEFAULT '';"),
+        ("students", "father_or_guardian_name", "ALTER TABLE students ADD COLUMN father_or_guardian_name TEXT NOT NULL DEFAULT '';"),
+        ("students", "mother_name", "ALTER TABLE students ADD COLUMN mother_name TEXT NOT NULL DEFAULT '';"),
+        ("students", "father_or_guardian_wa", "ALTER TABLE students ADD COLUMN father_or_guardian_wa TEXT NOT NULL DEFAULT '';"),
+        ("students", "mother_wa", "ALTER TABLE students ADD COLUMN mother_wa TEXT NOT NULL DEFAULT '';"),
+        ("students", "parent_status", "ALTER TABLE students ADD COLUMN parent_status TEXT NOT NULL DEFAULT '';"),
+        ("students", "living_with", "ALTER TABLE students ADD COLUMN living_with TEXT NOT NULL DEFAULT '';"),
         ("bk_case_documents", "share_with_parent", "ALTER TABLE bk_case_documents ADD COLUMN share_with_parent INTEGER NOT NULL DEFAULT 0;"),
     ];
     for (table, col, sql) in migrations {
@@ -513,7 +522,33 @@ pub fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_bk_case_docs_student ON bk_case_documents(student_id, doc_type);
          CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_case_docs_number ON bk_case_documents(document_number) WHERE trim(document_number) <> '';
          CREATE INDEX IF NOT EXISTS idx_bk_class_assignments_counselor ON bk_class_assignments(counselor_id, academic_year);
-         CREATE INDEX IF NOT EXISTS idx_sociometry_choices_session ON sociometry_choices(session_id, choice_type);",
+         CREATE INDEX IF NOT EXISTS idx_sociometry_choices_session ON sociometry_choices(session_id, choice_type);
+         CREATE TABLE IF NOT EXISTS student_promotion_batches (
+             id TEXT PRIMARY KEY,
+             action_type TEXT NOT NULL CHECK (action_type IN ('promote', 'graduate')),
+             academic_year_before TEXT NOT NULL DEFAULT '',
+             academic_year_after TEXT NOT NULL DEFAULT '',
+             summary_label TEXT NOT NULL DEFAULT '',
+             affected_count INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL DEFAULT (datetime('now')),
+             rolled_back_at TEXT
+         );
+         CREATE TABLE IF NOT EXISTS student_promotion_snapshots (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             batch_id TEXT NOT NULL REFERENCES student_promotion_batches(id) ON DELETE CASCADE,
+             student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+             previous_class TEXT NOT NULL DEFAULT '',
+             previous_grade_level TEXT NOT NULL DEFAULT '',
+             previous_status TEXT NOT NULL DEFAULT 'active',
+             previous_academic_year TEXT NOT NULL DEFAULT '',
+             previous_graduation_year TEXT,
+             new_class TEXT NOT NULL DEFAULT '',
+             new_status TEXT NOT NULL DEFAULT 'active',
+             new_graduation_year TEXT,
+             previous_portal_active INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_promotion_snapshots_batch ON student_promotion_snapshots(batch_id);
+         CREATE INDEX IF NOT EXISTS idx_promotion_snapshots_student ON student_promotion_snapshots(student_id, id DESC);",
     )
     .map_err(|err| format!("Gagal membuat indeks skema database: {err}"))?;
     let current_ver: u32 = conn
@@ -534,12 +569,39 @@ pub fn ensure_schema_columns(conn: &Connection) -> Result<(), String> {
     if current_ver < 12 {
         backfill_tahap4_v12(conn)?;
     }
+    backfill_students_v15(conn)?;
     ensure_sync_ready_schema(conn)?;
     if current_ver < CURRENT_DB_SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"))
             .map_err(|err| format!("Gagal memperbarui versi skema database: {err}"))?;
     }
     Ok(())
+}
+
+pub(crate) fn deduplicate_attendance_logs_on_conn(conn: &Connection) -> Result<usize, String> {
+    let mut removed = 0usize;
+    for partition_col in ["student_id", "student_uuid"] {
+        let sql = format!(
+            "DELETE FROM attendance_logs
+             WHERE rowid NOT IN (
+                 SELECT keep_rowid FROM (
+                     SELECT rowid AS keep_rowid,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY {partition_col}, log_date
+                                ORDER BY CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END ASC,
+                                         updated_at DESC,
+                                         rowid DESC
+                            ) AS rn
+                     FROM attendance_logs
+                 )
+                 WHERE rn = 1
+             );"
+        );
+        removed += conn
+            .execute(&sql, [])
+            .map_err(|err| format!("Gagal membersihkan duplikasi absensi ({partition_col}): {err}"))?;
+    }
+    Ok(removed)
 }
 
 fn ensure_sync_ready_schema(conn: &Connection) -> Result<(), String> {
@@ -560,7 +622,13 @@ fn ensure_sync_ready_schema(conn: &Connection) -> Result<(), String> {
             UNIQUE(student_uuid, log_date)
         );
         CREATE INDEX IF NOT EXISTS idx_attendance_logs_date ON attendance_logs(log_date, academic_year);
-        CREATE INDEX IF NOT EXISTS idx_attendance_logs_student ON attendance_logs(student_id, deleted_at);
+        CREATE INDEX IF NOT EXISTS idx_attendance_logs_student ON attendance_logs(student_id, deleted_at);",
+    )
+    .map_err(|err| format!("Gagal menyiapkan skema tabel sinkronisasi: {err}"))?;
+    deduplicate_attendance_logs_on_conn(conn)?;
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_logs_unique_student_uuid_date ON attendance_logs(student_uuid, log_date);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_logs_unique_student_id_date ON attendance_logs(student_id, log_date);
 
         CREATE TABLE IF NOT EXISTS behavior_points (
             id TEXT PRIMARY KEY,
@@ -611,11 +679,37 @@ fn ensure_sync_ready_schema(conn: &Connection) -> Result<(), String> {
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_parent_portal_active ON parent_portal_access(is_active, student_uuid);",
+        CREATE INDEX IF NOT EXISTS idx_parent_portal_active ON parent_portal_access(is_active, student_uuid);
+
+        CREATE TABLE IF NOT EXISTS pro_sync_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            api_base_url TEXT NOT NULL DEFAULT 'https://sigurubk-api.bimantara-isf.workers.dev',
+            school_id TEXT,
+            npsn TEXT,
+            school_code TEXT,
+            school_name TEXT,
+            device_id TEXT,
+            device_name TEXT,
+            role TEXT CHECK (role IS NULL OR role IN ('coordinator', 'counselor')),
+            plan TEXT,
+            license_status TEXT NOT NULL DEFAULT 'free' CHECK (license_status IN ('free', 'active', 'grace', 'expired', 'suspended')),
+            expires_at TEXT,
+            device_jwt_dpapi TEXT,
+            e2ee_key_dpapi TEXT,
+            last_push_at TEXT,
+            last_pull_at TEXT,
+            last_sync_summary_json TEXT,
+            updated_at TEXT NOT NULL
+        );",
     )
     .map_err(|err| format!("Gagal membuat tabel absensi dan poin perilaku: {err}"))?;
 
     let now = now_utc_iso();
+    conn.execute(
+        "INSERT OR IGNORE INTO pro_sync_config (id, updated_at) VALUES (1, $1);",
+        [&now],
+    )
+    .map_err(|err| format!("Gagal menyiapkan konfigurasi Pro Sync bawaan: {err}"))?;
     for table in SYNC_READY_TABLES {
         ensure_column(
             conn,
@@ -1011,6 +1105,129 @@ fn backfill_students_v9(conn: &Connection) -> Result<(), String> {
         [],
     )
     .map_err(|err| format!("Gagal memigrasikan arsip alumni v9: {err}"))?;
+
+    Ok(())
+}
+
+pub fn normalize_birth_date_str(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = t
+        .split(|c: char| matches!(c, '-' | '/' | '.'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() == 3 {
+        if let (Ok(a), Ok(b), Ok(c)) = (
+            parts[0].parse::<u32>(),
+            parts[1].parse::<u32>(),
+            parts[2].parse::<u32>(),
+        ) {
+            if parts[0].len() == 4 && (1..=12).contains(&b) && (1..=31).contains(&c) {
+                return format!("{a:04}-{b:02}-{c:02}");
+            }
+            if parts[2].len() == 4 {
+                let (day, month) = if a <= 12 && b > 12 { (b, a) } else { (a, b) };
+                if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                    return format!("{c:04}-{month:02}-{day:02}");
+                }
+            }
+        }
+    }
+    let tokens: Vec<&str> = t.split_whitespace().collect();
+    if tokens.len() == 3
+        && let (Ok(day), Ok(year)) = (tokens[0].parse::<u32>(), tokens[2].parse::<u32>())
+        && tokens[2].len() == 4
+        && (1..=31).contains(&day)
+    {
+        let m = match tokens[1].to_ascii_lowercase().as_str() {
+            "januari" | "jan" | "january" => Some(1),
+            "februari" | "feb" | "february" => Some(2),
+            "maret" | "mar" | "march" => Some(3),
+            "april" | "apr" => Some(4),
+            "mei" | "may" => Some(5),
+            "juni" | "jun" | "june" => Some(6),
+            "juli" | "jul" | "july" => Some(7),
+            "agustus" | "agu" | "ags" | "aug" | "august" => Some(8),
+            "september" | "sep" | "sept" => Some(9),
+            "oktober" | "okt" | "oct" | "october" => Some(10),
+            "november" | "nov" => Some(11),
+            "desember" | "des" | "dec" | "december" => Some(12),
+            _ => None,
+        };
+        if let Some(month) = m {
+            return format!("{year:04}-{month:02}-{day:02}");
+        }
+    }
+    t.to_string()
+}
+
+pub fn split_birth_place_date_str(raw: &str) -> (String, String) {
+    let text = raw.trim();
+    if text.is_empty() {
+        return (String::new(), String::new());
+    }
+    if let Some(idx) = text.rfind(',') {
+        let place = text[..idx].trim().to_string();
+        let date_part = normalize_birth_date_str(&text[idx + 1..]);
+        return (place, date_part);
+    }
+    let norm = normalize_birth_date_str(text);
+    if norm.len() == 10
+        && norm.as_bytes()[4] == b'-'
+        && norm.as_bytes()[7] == b'-'
+        && norm.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return (String::new(), norm);
+    }
+    (text.to_string(), String::new())
+}
+
+fn backfill_students_v15(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "UPDATE students
+         SET father_or_guardian_name = trim(parent_name)
+         WHERE trim(COALESCE(father_or_guardian_name, '')) = ''
+           AND trim(COALESCE(parent_name, '')) <> '';",
+        [],
+    )
+    .map_err(|err| format!("Gagal memigrasikan nama ayah/wali siswa: {err}"))?;
+
+    conn.execute(
+        "UPDATE students
+         SET father_or_guardian_wa = trim(parent_phone)
+         WHERE trim(COALESCE(father_or_guardian_wa, '')) = ''
+           AND trim(COALESCE(parent_phone, '')) <> '';",
+        [],
+    )
+    .map_err(|err| format!("Gagal memigrasikan nomor WA ayah/wali siswa: {err}"))?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, birth_place_date FROM students
+             WHERE trim(COALESCE(birth_place, '')) = ''
+               AND trim(COALESCE(birth_date, '')) = ''
+               AND trim(COALESCE(birth_place_date, '')) <> '';",
+        )
+        .map_err(|err| format!("Gagal memindai TTL siswa lama: {err}"))?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|err| format!("Gagal membaca TTL siswa lama: {err}"))?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+
+    if !rows.is_empty() {
+        let mut upd = conn
+            .prepare("UPDATE students SET birth_place = $1, birth_date = $2 WHERE id = $3;")
+            .map_err(|err| format!("Gagal menyiapkan migrasi TTL siswa: {err}"))?;
+        for (sid, raw_ttl) in rows {
+            let (place, date) = split_birth_place_date_str(&raw_ttl);
+            upd.execute(rightkit_db::rusqlite::params![place, date, sid])
+                .map_err(|err| format!("Gagal memigrasikan TTL siswa #{sid}: {err}"))?;
+        }
+    }
 
     Ok(())
 }
@@ -1880,7 +2097,7 @@ fn bind_json_params(
     Ok(())
 }
 
-const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 29] = [
+const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 31] = [
     (
         "school_settings",
         &[
@@ -1897,7 +2114,9 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 29] = [
         "students",
         &[
             "id", "nisn", "nis", "full_name", "gender", "class_name", "grade_level",
-            "cohort_year", "birth_place_date", "address", "parent_name", "parent_phone",
+            "cohort_year", "birth_place_date", "birth_place", "birth_date", "address",
+            "parent_name", "parent_phone", "father_or_guardian_name", "mother_name",
+            "father_or_guardian_wa", "mother_wa", "parent_status", "living_with",
             "family_condition", "is_kip", "risk_flag", "status", "graduation_year",
             "intervention_status", "intervention_updated_at", "synced_at", "created_at",
             "updated_at", "sync_uuid", "deleted_at",
@@ -2126,6 +2345,21 @@ const BACKUP_TABLE_SCHEMAS: [(&str, &[&str]); 29] = [
             "is_active", "shared_parent_note", "share_parent_note", "created_at", "updated_at",
         ],
     ),
+    (
+        "student_promotion_batches",
+        &[
+            "id", "action_type", "academic_year_before", "academic_year_after",
+            "summary_label", "affected_count", "created_at", "rolled_back_at",
+        ],
+    ),
+    (
+        "student_promotion_snapshots",
+        &[
+            "id", "batch_id", "student_id", "previous_class", "previous_grade_level",
+            "previous_status", "previous_academic_year", "previous_graduation_year",
+            "new_class", "new_status", "new_graduation_year", "previous_portal_active",
+        ],
+    ),
 ];
 
 pub fn restore_snapshot_on_conn(
@@ -2180,8 +2414,13 @@ pub fn restore_snapshot_on_conn(
                 }
                 let placeholders: Vec<String> =
                     (1..=cols.len()).map(|idx| format!("${idx}")).collect();
+                let insert_verb = if *table == *"attendance_logs" {
+                    "INSERT OR REPLACE INTO"
+                } else {
+                    "INSERT INTO"
+                };
                 let sql = format!(
-                    "INSERT INTO {table} ({}) VALUES ({});",
+                    "{insert_verb} {table} ({}) VALUES ({});",
                     cols.join(", "),
                     placeholders.join(", ")
                 );
@@ -3163,6 +3402,140 @@ mod tests {
                 .filter_map(Result::ok)
                 .any(|c| c == "share_with_parent");
             assert!(share_col_exists);
+        }
+    }
+
+    #[test]
+    fn deduplicate_attendance_logs_keeps_latest_valid_and_enforces_unique_index() {
+        let dir = TempDirGuard::new("att_dedup");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+        let conn = slot.as_ref().unwrap();
+
+        conn.execute(
+            "INSERT INTO students (nisn, full_name, class_name, status, sync_uuid)
+             VALUES ('1001', 'Andi', 'X-A', 'active', 'stu-and-1');",
+            [],
+        )
+        .unwrap();
+        let sid = conn.last_insert_rowid();
+
+        // Simulate legacy table without unique constraint by dropping unique indexes and recreating without UNIQUE
+        conn.execute_batch(
+            "DROP TABLE attendance_logs;
+             CREATE TABLE attendance_logs (
+                id TEXT PRIMARY KEY,
+                student_id INTEGER NOT NULL,
+                student_uuid TEXT NOT NULL,
+                academic_year TEXT NOT NULL,
+                log_date TEXT NOT NULL,
+                check_in_time TEXT,
+                status TEXT NOT NULL,
+                recorded_by_counselor_id TEXT,
+                recorded_by_device TEXT NOT NULL DEFAULT 'desktop',
+                notes TEXT,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT
+             );
+             INSERT INTO attendance_logs (id, student_id, student_uuid, academic_year, log_date, status, updated_at, deleted_at)
+             VALUES ('a-old', 1, 'stu-and-1', '2025/2026', '2026-10-01', 'alpa', '2026-10-01T07:00:00.000Z', NULL),
+                    ('a-new', 1, 'stu-and-1', '2025/2026', '2026-10-01', 'hadir', '2026-10-01T08:00:00.000Z', NULL),
+                    ('a-del', 1, 'old-uuid', '2025/2026', '2026-10-01', 'sakit', '2026-10-01T09:00:00.000Z', '2026-10-01T09:00:00.000Z');",
+        )
+        .unwrap();
+
+        ensure_sync_ready_schema(conn).unwrap();
+
+        let (cnt, kept_id, kept_status): (i64, String, String) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM attendance_logs WHERE student_id = ?1 AND log_date = '2026-10-01'),
+                        id, status
+                 FROM attendance_logs WHERE student_id = ?1 AND log_date = '2026-10-01';",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(kept_id, "a-new");
+        assert_eq!(kept_status, "hadir");
+
+        let dup_insert = conn.execute(
+            "INSERT INTO attendance_logs (id, student_id, student_uuid, academic_year, log_date, status, updated_at)
+             VALUES ('a-dup', ?1, 'stu-and-1', '2025/2026', '2026-10-01', 'izin', '2026-10-01T10:00:00.000Z');",
+            [sid],
+        );
+        assert!(dup_insert.is_err());
+    }
+
+    #[test]
+    fn migrates_legacy_students_table_with_13_fields_and_promotion_tables() {
+        let dir = TempDirGuard::new("migrate_students_v15");
+        let paths = DbPaths::from_dir(&dir.0);
+        let mut slot: Option<Connection> = None;
+        setup_pin_with_paths(&mut slot, &paths, "123456".to_string()).unwrap();
+
+        {
+            let conn = slot.as_ref().unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DROP TABLE IF EXISTS student_promotion_snapshots;
+                 DROP TABLE IF EXISTS student_promotion_batches;
+                 DROP TABLE students;
+                 CREATE TABLE students (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    nisn TEXT NOT NULL DEFAULT '',
+                    full_name TEXT NOT NULL,
+                    gender TEXT NOT NULL DEFAULT 'L',
+                    class_name TEXT NOT NULL,
+                    grade_level TEXT NOT NULL DEFAULT '',
+                    birth_place_date TEXT NOT NULL DEFAULT '',
+                    address TEXT NOT NULL DEFAULT '',
+                    parent_name TEXT NOT NULL DEFAULT '',
+                    parent_phone TEXT NOT NULL DEFAULT '',
+                    family_condition TEXT NOT NULL DEFAULT '',
+                    is_kip INTEGER NOT NULL DEFAULT 0,
+                    risk_flag INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 INSERT INTO students (nisn, full_name, gender, class_name, grade_level, birth_place_date, address, parent_name, parent_phone, is_kip, status)
+                 VALUES ('0071234567', 'Siswa Lawas', 'L', 'XI-A', 'XI', 'Surabaya, 12-05-2010', 'Jl. Lawas', 'Pak Agus', '08123456789', 1, 'active');
+                 PRAGMA user_version = 8;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+
+            // Run twice to verify full idempotency
+            ensure_schema_columns(conn).unwrap();
+            ensure_schema_columns(conn).unwrap();
+
+            let ver: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, CURRENT_DB_SCHEMA_VERSION);
+
+            let (bp, bd, fnm, fwa, pstat, liv): (String, String, String, String, String, String) = conn
+                .query_row(
+                    "SELECT birth_place, birth_date, father_or_guardian_name, father_or_guardian_wa, parent_status, living_with
+                     FROM students WHERE nisn = '0071234567';",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .unwrap();
+            assert_eq!(bp, "Surabaya");
+            assert_eq!(bd, "2010-05-12");
+            assert_eq!(fnm, "Pak Agus");
+            assert_eq!(fwa, "08123456789");
+            assert_eq!(pstat, "");
+            assert_eq!(liv, "");
+
+            let batch_tbl_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('student_promotion_batches', 'student_promotion_snapshots');",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(batch_tbl_cnt, 2);
         }
     }
 }

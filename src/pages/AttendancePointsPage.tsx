@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import {
   AlertTriangle,
   Award,
+  CalendarDays,
   CheckCheck,
   Printer,
   QrCode,
@@ -16,8 +17,10 @@ import { PrintLetterhead } from '../components/PrintLetterhead';
 import {
   Card,
   EmptyState,
+  Modal,
   SectionHeader,
   StatusBadge,
+  btnDanger,
   btnPrimary,
   btnSecondary,
   inputCls,
@@ -25,6 +28,7 @@ import {
 import type { SqlExecutor } from '../db/client';
 import {
   addBehaviorPoint,
+  deleteAttendance,
   deleteBehaviorPoint,
   getAttendancePointsSummary,
   listAttendance,
@@ -51,7 +55,53 @@ import type {
   StudentQrCard,
 } from '../types/models';
 
-type PageTab = 'absensi' | 'poin' | 'kartu_qr';
+type PageTab = 'absensi' | 'bulanan' | 'poin' | 'kartu_qr';
+
+const MONTH_NAMES_ID = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+
+const MATRIX_BADGE_STYLE: Record<
+  AttendanceStatus,
+  { code: string; label: string; cls: string }
+> = {
+  hadir: {
+    code: 'H',
+    label: 'Hadir',
+    cls: 'border-emerald-200 bg-emerald-100 text-emerald-800 hover:bg-emerald-200/80',
+  },
+  terlambat: {
+    code: 'T',
+    label: 'Terlambat',
+    cls: 'border-amber-200 bg-amber-100 text-amber-800 hover:bg-amber-200/80',
+  },
+  sakit: {
+    code: 'S',
+    label: 'Sakit',
+    cls: 'border-sky-200 bg-sky-100 text-sky-800 hover:bg-sky-200/80',
+  },
+  izin: {
+    code: 'I',
+    label: 'Izin',
+    cls: 'border-indigo-200 bg-indigo-100 text-indigo-800 hover:bg-indigo-200/80',
+  },
+  alpa: {
+    code: 'A',
+    label: 'Alpa',
+    cls: 'border-rose-200 bg-rose-100 text-rose-800 hover:bg-rose-200/80',
+  },
+};
 
 interface DraftAttendanceRow {
   status: AttendanceStatus;
@@ -141,6 +191,21 @@ export function AttendancePointsPage({
   const [qrSvgMap, setQrSvgMap] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
 
+  const [matrixClass, setMatrixClass] = useState<string>('');
+  const [matrixMonth, setMatrixMonth] = useState<number>(() => new Date().getMonth() + 1);
+  const [matrixYear, setMatrixYear] = useState<number>(() => new Date().getFullYear());
+  const [matrixLogs, setMatrixLogs] = useState<AttendanceLog[]>([]);
+  const [matrixLoading, setMatrixLoading] = useState(false);
+  const [cellEdit, setCellEdit] = useState<{
+    student: Student;
+    date: string;
+    existing: AttendanceLog | null;
+    status: AttendanceStatus;
+    checkInTime: string;
+    notes: string;
+  } | null>(null);
+  const [savingCell, setSavingCell] = useState(false);
+
   const activeStudents = useMemo(
     () =>
       students
@@ -182,6 +247,16 @@ export function AttendancePointsPage({
       setSelectedClass('ALL');
     }
   }, [classOptions, selectedClass]);
+
+  useEffect(() => {
+    if (classOptions.length === 0) {
+      setMatrixClass('');
+      return;
+    }
+    if (!matrixClass || !classOptions.includes(matrixClass)) {
+      setMatrixClass(classOptions[0]);
+    }
+  }, [classOptions, matrixClass]);
 
   useEffect(() => {
     if (activeStudents.length === 0) {
@@ -258,6 +333,100 @@ export function AttendancePointsPage({
   useEffect(() => {
     void loadTabData();
   }, [loadTabData]);
+
+  const matrixDaysInMonth = useMemo(
+    () => new Date(matrixYear, matrixMonth, 0).getDate(),
+    [matrixYear, matrixMonth],
+  );
+
+  const matrixStudents = useMemo(() => {
+    if (!matrixClass) return [];
+    const target = normalizeClassToken(matrixClass);
+    return activeStudents.filter((s) => normalizeClassToken(s.class_name) === target);
+  }, [activeStudents, matrixClass]);
+
+  const loadMatrixData = useCallback(async () => {
+    if (!matrixClass) {
+      setMatrixLogs([]);
+      return;
+    }
+    setMatrixLoading(true);
+    try {
+      const mm = String(matrixMonth).padStart(2, '0');
+      const ddMax = String(new Date(matrixYear, matrixMonth, 0).getDate()).padStart(2, '0');
+      const rows = await listAttendance(db, {
+        startDate: `${matrixYear}-${mm}-01`,
+        endDate: `${matrixYear}-${mm}-${ddMax}`,
+        className: matrixClass,
+        counselorId: activeCounselorId,
+      });
+      setMatrixLogs(rows);
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal memuat matriks absensi bulanan.'));
+    } finally {
+      setMatrixLoading(false);
+    }
+  }, [db, matrixClass, matrixMonth, matrixYear, activeCounselorId, notify]);
+
+  useEffect(() => {
+    if (tab === 'bulanan') {
+      void loadMatrixData();
+    }
+  }, [tab, loadMatrixData]);
+
+  const matrixLogMap = useMemo(() => {
+    const map = new Map<string, AttendanceLog>();
+    for (const row of matrixLogs) {
+      map.set(`${row.studentId}|${row.logDate}`, row);
+    }
+    return map;
+  }, [matrixLogs]);
+
+  async function handleSaveMatrixCell(e: React.FormEvent) {
+    e.preventDefault();
+    if (!cellEdit) return;
+    setSavingCell(true);
+    try {
+      await recordAttendance(db, [
+        {
+          studentId: cellEdit.student.id,
+          academicYear,
+          logDate: cellEdit.date,
+          checkInTime: cellEdit.checkInTime.trim() || null,
+          status: cellEdit.status,
+          recordedByCounselorId: activeCounselorId,
+          recordedByDevice: 'desktop',
+          notes: cellEdit.notes.trim() || null,
+        },
+      ]);
+      notify('success', `Absensi ${cellEdit.student.full_name} (${cellEdit.date}) diperbarui.`);
+      setCellEdit(null);
+      await loadMatrixData();
+      await loadTabData();
+      await onReload();
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal menyimpan status kehadiran.'));
+    } finally {
+      setSavingCell(false);
+    }
+  }
+
+  async function handleDeleteMatrixCell() {
+    if (!cellEdit?.existing) return;
+    setSavingCell(true);
+    try {
+      await deleteAttendance(db, cellEdit.existing.id);
+      notify('info', `Catatan absensi ${cellEdit.student.full_name} (${cellEdit.date}) dihapus.`);
+      setCellEdit(null);
+      await loadMatrixData();
+      await loadTabData();
+      await onReload();
+    } catch (err) {
+      notify('error', formatInvokeError(err, 'Gagal menghapus catatan kehadiran.'));
+    } finally {
+      setSavingCell(false);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -445,11 +614,17 @@ export function AttendancePointsPage({
           actions={
             <button
               type="button"
-              onClick={() => void loadTabData()}
+              onClick={() => {
+                void loadTabData();
+                if (tab === 'bulanan') void loadMatrixData();
+              }}
               className={`${btnSecondary} py-1.5 text-xs`}
-              disabled={loading}
+              disabled={loading || matrixLoading}
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loading || matrixLoading ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
               <span>Muat Ulang</span>
             </button>
           }
@@ -463,6 +638,7 @@ export function AttendancePointsPage({
           {(
             [
               { key: 'absensi', label: 'Absensi Harian', icon: UserCheck },
+              { key: 'bulanan', label: 'Matriks Bulanan', icon: CalendarDays },
               { key: 'poin', label: 'Poin Kedisiplinan & Prestasi', icon: Award },
               { key: 'kartu_qr', label: 'Cetak Kartu QR Siswa', icon: QrCode },
             ] as const
@@ -718,7 +894,341 @@ export function AttendancePointsPage({
         </div>
       )}
 
-      {/* TAB 2: POIN KEDISIPLINAN & PRESTASI */}
+      {/* TAB 2: MATRIKS ABSENSI BULANAN PER KELAS */}
+      {tab === 'bulanan' && (
+        <div className="space-y-4">
+          <Card className="p-4 print:hidden">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label htmlFor="matrix-class" className="mb-1 block text-xs font-medium text-[#475569]">
+                    Kelas
+                  </label>
+                  <select
+                    id="matrix-class"
+                    className={`${inputCls} w-auto min-w-[160px]`}
+                    value={matrixClass}
+                    onChange={(e) => setMatrixClass(e.target.value)}
+                    disabled={classOptions.length === 0}
+                  >
+                    {classOptions.length === 0 ? (
+                      <option value="">Belum ada kelas aktif</option>
+                    ) : (
+                      classOptions.map((cls) => (
+                        <option key={cls} value={cls}>
+                          {cls}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="matrix-month" className="mb-1 block text-xs font-medium text-[#475569]">
+                    Bulan
+                  </label>
+                  <select
+                    id="matrix-month"
+                    className={`${inputCls} w-auto min-w-[140px]`}
+                    value={matrixMonth}
+                    onChange={(e) => setMatrixMonth(Number(e.target.value))}
+                  >
+                    {MONTH_NAMES_ID.map((name, idx) => (
+                      <option key={name} value={idx + 1}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="matrix-year" className="mb-1 block text-xs font-medium text-[#475569]">
+                    Tahun
+                  </label>
+                  <select
+                    id="matrix-year"
+                    className={`${inputCls} w-auto min-w-[100px] tabular-nums`}
+                    value={matrixYear}
+                    onChange={(e) => setMatrixYear(Number(e.target.value))}
+                  >
+                    {Array.from({ length: 5 }, (_, i) => new Date().getFullYear() - 2 + i).map((yr) => (
+                      <option key={yr} value={yr}>
+                        {yr}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#475569]">
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-emerald-200 bg-emerald-100 font-bold text-emerald-800">
+                    H
+                  </span>
+                  <span>Hadir</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-amber-200 bg-amber-100 font-bold text-amber-800">
+                    T
+                  </span>
+                  <span>Terlambat</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-sky-200 bg-sky-100 font-bold text-sky-800">
+                    S
+                  </span>
+                  <span>Sakit</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-indigo-200 bg-indigo-100 font-bold text-indigo-800">
+                    I
+                  </span>
+                  <span>Izin</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex h-5 w-5 items-center justify-center rounded border border-rose-200 bg-rose-100 font-bold text-rose-800">
+                    A
+                  </span>
+                  <span>Alpa</span>
+                </span>
+              </div>
+            </div>
+          </Card>
+
+          {matrixStudents.length === 0 ? (
+            <EmptyState
+              icon={<CalendarDays className="h-6 w-6" />}
+              title="Belum Ada Siswa Aktif di Kelas Ini"
+              description="Pilih kelas yang memiliki siswa aktif, atau tambahkan siswa aktif pada menu Data Siswa."
+            />
+          ) : (
+            <Card className="overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] px-4 py-2.5 text-xs text-[#475569]">
+                <span>
+                  Matriks <strong>{matrixClass}</strong> •{' '}
+                  <strong>
+                    {MONTH_NAMES_ID[matrixMonth - 1]} {matrixYear}
+                  </strong>{' '}
+                  ({matrixStudents.length} siswa aktif)
+                </span>
+                <span>Klik sel tanggal untuk lihat detail atau ubah status (H rekap = Hadir + Terlambat).</span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold text-[#475569]">
+                      <th className="sticky left-0 z-20 min-w-[200px] border-r border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2.5 shadow-[2px_0_4px_-2px_rgba(15,23,42,0.08)]">
+                        Nama Siswa
+                      </th>
+                      {Array.from({ length: matrixDaysInMonth }, (_, i) => i + 1).map((day) => (
+                        <th
+                          key={day}
+                          className="min-w-[32px] px-1 py-2 text-center font-semibold tabular-nums"
+                        >
+                          {day}
+                        </th>
+                      ))}
+                      <th className="border-l border-[#E2E8F0] bg-emerald-50/70 px-2 py-2 text-center text-emerald-800">
+                        H
+                      </th>
+                      <th className="bg-sky-50/70 px-2 py-2 text-center text-sky-800">S</th>
+                      <th className="bg-indigo-50/70 px-2 py-2 text-center text-indigo-800">I</th>
+                      <th className="bg-rose-50/70 px-2 py-2 text-center text-rose-800">A</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2E8F0]">
+                    {matrixStudents.map((s) => {
+                      let countH = 0;
+                      let countS = 0;
+                      let countI = 0;
+                      let countA = 0;
+                      const mm = String(matrixMonth).padStart(2, '0');
+                      return (
+                        <tr key={s.id} className="hover:bg-[#F8FAFC]">
+                          <td className="sticky left-0 z-10 border-r border-[#E2E8F0] bg-white px-3 py-2 shadow-[2px_0_4px_-2px_rgba(15,23,42,0.06)]">
+                            <div className="truncate font-medium text-[#0F172A]" title={s.full_name}>
+                              {s.full_name}
+                            </div>
+                            <div className="text-[10px] text-[#64748B] tabular-nums">
+                              {s.nisn || '-'}
+                            </div>
+                          </td>
+                          {Array.from({ length: matrixDaysInMonth }, (_, i) => i + 1).map((day) => {
+                            const dd = String(day).padStart(2, '0');
+                            const dateStr = `${matrixYear}-${mm}-${dd}`;
+                            const log = matrixLogMap.get(`${s.id}|${dateStr}`) ?? null;
+                            if (log) {
+                              if (log.status === 'hadir' || log.status === 'terlambat') countH += 1;
+                              else if (log.status === 'sakit') countS += 1;
+                              else if (log.status === 'izin') countI += 1;
+                              else if (log.status === 'alpa') countA += 1;
+                            }
+                            const badge = log
+                              ? MATRIX_BADGE_STYLE[log.status as AttendanceStatus] ?? MATRIX_BADGE_STYLE.hadir
+                              : null;
+                            return (
+                              <td key={day} className="px-0.5 py-1.5 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCellEdit({
+                                      student: s,
+                                      date: dateStr,
+                                      existing: log,
+                                      status: (log?.status as AttendanceStatus) || 'hadir',
+                                      checkInTime: log?.checkInTime ?? '',
+                                      notes: log?.notes ?? '',
+                                    })
+                                  }
+                                  title={
+                                    log
+                                      ? `${s.full_name} (${dateStr}): ${badge?.label}${log.checkInTime ? ` • ${log.checkInTime}` : ''}${log.notes ? ` • ${log.notes}` : ''}`
+                                      : `${s.full_name} (${dateStr}): Belum dicatat — klik untuk isi`
+                                  }
+                                  aria-label={`Absensi ${s.full_name} tanggal ${dateStr}: ${badge?.label ?? 'Belum dicatat'}`}
+                                  className={`inline-flex h-6 w-6 items-center justify-center rounded border text-[11px] font-bold transition ${
+                                    badge
+                                      ? badge.cls
+                                      : 'border-slate-200 bg-slate-50 text-slate-400 hover:border-teal-300 hover:text-teal-700'
+                                  }`}
+                                >
+                                  {badge ? badge.code : '·'}
+                                </button>
+                              </td>
+                            );
+                          })}
+                          <td className="border-l border-[#E2E8F0] bg-emerald-50/40 px-2 py-2 text-center font-bold text-emerald-800 tabular-nums">
+                            {countH}
+                          </td>
+                          <td className="bg-sky-50/40 px-2 py-2 text-center font-bold text-sky-800 tabular-nums">
+                            {countS}
+                          </td>
+                          <td className="bg-indigo-50/40 px-2 py-2 text-center font-bold text-indigo-800 tabular-nums">
+                            {countI}
+                          </td>
+                          <td className="bg-rose-50/40 px-2 py-2 text-center font-bold text-rose-800 tabular-nums">
+                            {countA}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+        </div>
+      )}
+
+      {/* MODAL DETAIL / EDIT SEL MATRIKS ABSENSI */}
+      <Modal
+        open={Boolean(cellEdit)}
+        onClose={() => !savingCell && setCellEdit(null)}
+        title={cellEdit ? `Detail Absensi — ${cellEdit.student.full_name}` : 'Detail Absensi'}
+        maxWidthClass="max-w-md"
+      >
+        {cellEdit && (
+          <form onSubmit={(e) => void handleSaveMatrixCell(e)} className="space-y-3.5">
+            <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs text-[#334155]">
+              <p>
+                <strong>Tanggal:</strong> <span className="tabular-nums">{cellEdit.date}</span> •{' '}
+                <strong>Kelas:</strong> {cellEdit.student.class_name}
+              </p>
+              <p className="mt-1 text-[#64748B]">
+                {cellEdit.existing
+                  ? `Sumber: ${cellEdit.existing.recordedByDevice} • Diperbarui: ${cellEdit.existing.updatedAt.slice(0, 19).replace('T', ' ')}`
+                  : 'Belum ada catatan kehadiran pada tanggal ini.'}
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="cell-status" className="mb-1 block text-xs font-medium text-[#475569]">
+                Status Kehadiran
+              </label>
+              <select
+                id="cell-status"
+                className={inputCls}
+                value={cellEdit.status}
+                onChange={(e) =>
+                  setCellEdit((prev) =>
+                    prev ? { ...prev, status: e.target.value as AttendanceStatus } : prev,
+                  )
+                }
+              >
+                {STATUS_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="cell-time" className="mb-1 block text-xs font-medium text-[#475569]">
+                Jam Masuk (opsional)
+              </label>
+              <input
+                id="cell-time"
+                type="text"
+                placeholder="07:00:00"
+                className={`${inputCls} tabular-nums`}
+                value={cellEdit.checkInTime}
+                onChange={(e) =>
+                  setCellEdit((prev) => (prev ? { ...prev, checkInTime: e.target.value } : prev))
+                }
+              />
+            </div>
+
+            <div>
+              <label htmlFor="cell-notes" className="mb-1 block text-xs font-medium text-[#475569]">
+                Catatan
+              </label>
+              <input
+                id="cell-notes"
+                type="text"
+                placeholder="Keterangan singkat..."
+                className={inputCls}
+                value={cellEdit.notes}
+                onChange={(e) =>
+                  setCellEdit((prev) => (prev ? { ...prev, notes: e.target.value } : prev))
+                }
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              {cellEdit.existing ? (
+                <button
+                  type="button"
+                  disabled={savingCell}
+                  onClick={() => void handleDeleteMatrixCell()}
+                  className={btnDanger}
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  <span>Hapus</span>
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingCell}
+                  onClick={() => setCellEdit(null)}
+                  className={btnSecondary}
+                >
+                  Batal
+                </button>
+                <button type="submit" disabled={savingCell} className={btnPrimary}>
+                  <Save className="h-4 w-4" aria-hidden="true" />
+                  <span>{savingCell ? 'Menyimpan...' : 'Simpan'}</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* TAB 3: POIN KEDISIPLINAN & PRESTASI */}
       {tab === 'poin' && (
         <div className="space-y-5">
           <Card className="border-[#FECACA] bg-[#FEF2F2]/60 p-4">
